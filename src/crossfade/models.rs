@@ -412,10 +412,20 @@ fn load_session(
     Ok(Loaded::cpu(session))
 }
 
+#[cfg(windows)]
+fn create_environment() -> Result<ort::environment::Environment> {
+    super::windows_runtime::environment()
+}
+
+#[cfg(not(windows))]
+fn create_environment() -> Result<ort::environment::Environment> {
+    ort::init().build().map_err(|error| error.to_string())
+}
+
 fn environment() -> Result<&'static ort::environment::Environment> {
     static ENVIRONMENT: OnceLock<Result<ort::environment::Environment>> = OnceLock::new();
     ENVIRONMENT
-        .get_or_init(|| ort::init().build().map_err(|error| error.to_string()))
+        .get_or_init(create_environment)
         .as_ref()
         .map_err(Clone::clone)
 }

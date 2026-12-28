@@ -120,6 +120,7 @@ jobs:
                 if ($missing.Count -eq 0) { break }
               } while ([DateTime]::UtcNow -lt $deadline)
               if (!$window -or $missing.Count -gt 0) { throw "Sign-in screen missing ($mode): $missing" }
+              if ($app.Modules | Where-Object { $_.ModuleName -like 'onnxruntime*.dll' }) { throw "Studio loaded before opt-in" }
               $app.Kill()
               $app.WaitForExit()
             }

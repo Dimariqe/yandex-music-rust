@@ -10,6 +10,8 @@ mod listening;
 mod meter;
 mod dynamics;
 pub(crate) mod models;
+#[cfg(windows)]
+mod windows_runtime;
 mod rhythm;
 mod spectral;
 pub(crate) mod tempo;

@@ -24,6 +24,11 @@ fn main() {
     )
     .unwrap();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=tools/windows-runtime.ps1");
+        let status = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", include_str!("tools/windows-runtime.ps1")])
+            .status().expect("Windows PowerShell");
+        assert!(status.success(), "Не удалось подготовить ONNX Runtime");
         resources::embed();
     }
 }
