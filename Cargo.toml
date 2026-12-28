@@ -15,7 +15,7 @@ tempfile = "3"
 skia-safe = { version = "0.153.3", default-features = false }
 slint = { version = "1.18", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-skia", "unstable-fontique-011", "unstable-winit-030"] }
 rodio = { version = "0.20", default-features = false, features = ["symphonia-mp3", "symphonia-aac", "symphonia-isomp4"] }
-symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "aac", "isomp4"] }
+symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "aac", "isomp4", "flac", "alac", "ogg", "vorbis", "wav", "pcm"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "gzip"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -84,7 +84,6 @@ rustix = { version = "1", features = ["fs", "process"] }
 souvlaki = { version = "0.8", default-features = false }
 
 [dev-dependencies]
-symphonia = { version = "0.5.5", default-features = false, features = ["wav", "pcm"] }
 i-slint-backend-testing = "=1.18.1"
 
 [build-dependencies]

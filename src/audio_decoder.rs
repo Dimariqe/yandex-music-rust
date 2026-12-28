@@ -175,3 +175,42 @@ impl Source for Decoder {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use symphonia::core::codecs::{
+        CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_PCM_S16LE,
+        CODEC_TYPE_VORBIS,
+    };
+
+    #[test]
+    fn offline_formats_have_registered_decoders() {
+        let registry = symphonia::default::get_codecs();
+        for codec in [
+            CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3,
+            CODEC_TYPE_PCM_S16LE, CODEC_TYPE_VORBIS,
+        ] {
+            assert!(registry.get_codec(codec).is_some(), "{codec:?}");
+        }
+    }
+
+    #[test]
+    fn downloaded_flac_reaches_the_last_sample() {
+        let data = [
+            102, 76, 97, 67, 128, 0, 0, 34, 3, 114, 3, 114, 0, 0, 13, 0, 0, 13, 10, 196, 64,
+            240, 0, 0, 3, 114, 181, 35, 186, 47, 68, 62, 176, 139, 132, 132, 186, 34, 35, 73,
+            150, 104, 255, 248, 121, 8, 0, 3, 113, 14, 0, 0, 0, 1, 224,
+        ];
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Проверка.flac");
+        std::fs::write(&path, data).unwrap();
+        let audio = crate::stream::Buf::local(&path).unwrap();
+        let mut decoder = Decoder::new(audio.reader()).unwrap();
+        assert_eq!(decoder.channels(), 1);
+        assert_eq!(decoder.sample_rate(), 44_100);
+        assert_eq!(decoder.total_duration(), Some(Duration::from_millis(20)));
+        assert_eq!(decoder.by_ref().count(), 882);
+        assert!(!decoder.failed());
+    }
+}
