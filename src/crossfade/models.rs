@@ -1,4 +1,6 @@
-use ort::{session::Session, value::Tensor};
+use ort::{session::Session, value::TensorRef};
+#[cfg(target_os = "macos")]
+use ort::value::Tensor;
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, io::{Read, Write}, path::PathBuf, sync::{Mutex, OnceLock, atomic::{AtomicBool, AtomicU64, Ordering}}, time::Duration};
 
@@ -66,9 +68,9 @@ pub(super) fn mel()->Result<&'static Filters>{
     FILTERS.get().ok_or_else(||"Нет частотного банка".into())
 }
 pub(super) fn beats(spect:Vec<f32>)->Result<(Vec<f32>,Vec<f32>)>{
-    let input=Tensor::from_array(([1,1500,128],spect)).map_err(|e|e.to_string())?;
     run(&TRACKER,|s|{
-        let outputs=s.run(ort::inputs![&input]).map_err(|e|e.to_string())?;
+        let input=TensorRef::from_array_view(([1usize,1500,128],spect.as_slice())).map_err(|e|e.to_string())?;
+        let outputs=s.run(ort::inputs![input]).map_err(|e|e.to_string())?;
         let read=|name:&str|->Result<Vec<f32>>{
             let (shape,data)=outputs.get(name).ok_or("Нет выхода Beat This")?.try_extract_tensor::<f32>().map_err(|e|e.to_string())?;
             if shape.as_ref()!=[1,1500] || data.iter().any(|x|!x.is_finite()){return Err("Неверная сетка Beat This".into());}
@@ -79,20 +81,20 @@ pub(super) fn beats(spect:Vec<f32>)->Result<(Vec<f32>,Vec<f32>)>{
 }
 const MODELS:[&Model;8]=[&EVENTS,&VOCALS,&BASS,&DRUMS,&OTHER,&HYBRID,&BANK,&TRACKER];
 
-pub(super) fn hybrid(input:Vec<f32>,spectrum:Vec<f32>)->Result<(Vec<f32>,Vec<f32>)>{
-    if input.iter().chain(&spectrum).any(|x|!x.is_finite()){return Err("Неверный вход HTDemucs".into());}
+pub(super) fn hybrid<R>(input:&[f32],spectrum:&[f32],decode:impl Fn(&[f32], &[f32])->R)->Result<R>{
+    if input.iter().chain(spectrum).any(|x|!x.is_finite()){return Err("Неверный вход HTDemucs".into());}
     let generation=GENERATION.load(Ordering::Acquire);
-    let mix=Tensor::from_array(([1,2,343980],input)).map_err(|e|e.to_string())?;
-    let mag=Tensor::from_array(([1,4,2048,336],spectrum)).map_err(|e|e.to_string())?;
     run(&HYBRID,|session|{
-        let outputs=session.run(ort::inputs!["mix"=>&mix,"mag"=>&mag]).map_err(|e|e.to_string())?;
-        let read=|name:&str,dims:&[i64]|->Result<Vec<f32>>{
+        let mix=TensorRef::from_array_view(([1usize,2,343980],input)).map_err(|e|e.to_string())?;
+        let mag=TensorRef::from_array_view(([1usize,4,2048,336],spectrum)).map_err(|e|e.to_string())?;
+        let outputs=session.run(ort::inputs!["mix"=>mix,"mag"=>mag]).map_err(|e|e.to_string())?;
+        let read=|name:&str,dims:&[i64]|->Result<&[f32]>{
             let output=outputs.get(name).ok_or("Нет выхода HTDemucs")?;
             let (shape,data)=output.try_extract_tensor::<f32>().map_err(|e|e.to_string())?;
             if shape.as_ref()!=dims || data.iter().any(|v|!v.is_finite()){return Err(format!("Повреждён выход HTDemucs {name}, {shape:?}, нечисловых значений {}",data.iter().filter(|x|!x.is_finite()).count()));}
-            Ok(data.to_vec())
+            Ok(data)
         };
-        Ok((read("xt",&[1,4,2,343980])?,read("xs",&[1,4,4,2048,336])?))
+        Ok(decode(read("xt",&[1,4,2,343980])?,read("xs",&[1,4,4,2048,336])?))
     }).inspect_err(|error|unavailable(generation,error))
 }
 
@@ -134,7 +136,7 @@ fn report(generation: u64, message: String) {
 }
 
 pub(crate) fn set_enabled(enabled: bool) {
-    ENABLED.store(enabled, Ordering::Release);
+    if ENABLED.swap(enabled, Ordering::AcqRel) == enabled && (!enabled || ready()) { return; }
     let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     READY.store(0, Ordering::Release);
     if !enabled {
@@ -147,10 +149,23 @@ pub(crate) fn set_enabled(enabled: bool) {
     }
     report(generation, "Подготовка моделей…".into());
     std::thread::spawn(move || {
-        match prepare(generation) {
+        static PREPARING: Mutex<()> = Mutex::new(());
+        let result = {
+            let _guard = PREPARING.lock().unwrap();
+            active(generation).and_then(|_| prepare(generation))
+        };
+        match result {
             Ok(()) if active(generation).is_ok() => {
                 READY.store(generation, Ordering::Release);
                 if hybrid_ready(){report(generation, "Готово".into());}
+                while active(generation).is_ok() {
+                    std::thread::sleep(Duration::from_secs(10));
+                    if let Ok(mut loaded) = sessions().try_lock() {
+                        if active(generation).is_ok() {
+                            release_idle(&mut loaded, std::time::Instant::now());
+                        }
+                    }
+                }
             }
             Err(error) if active(generation).is_ok() => {
                 let mut loaded = sessions().lock().unwrap();
@@ -165,16 +180,31 @@ pub(crate) fn set_enabled(enabled: bool) {
     });
 }
 
+const IDLE: Duration = Duration::from_secs(60);
+
+fn release_idle(loaded: &mut HashMap<&'static str, Loaded>, now: std::time::Instant) {
+    if loaded.values().all(|model| now.saturating_duration_since(model.used) >= IDLE) {
+        #[cfg(target_os = "macos")]
+        loaded.retain(|_, model| model.fallback.is_some());
+        #[cfg(not(target_os = "macos"))]
+        loaded.clear();
+    }
+}
+
 struct Loaded {
     session: Session,
+    used: std::time::Instant,
+    cpu_threads: usize,
     #[cfg(target_os = "macos")]
     fallback: Option<PathBuf>,
 }
 
 impl Loaded {
-    fn cpu(session: Session) -> Self {
+    fn cpu(session: Session, cpu_threads: usize) -> Self {
         Self {
             session,
+            cpu_threads,
+            used: std::time::Instant::now(),
             #[cfg(target_os = "macos")]
             fallback: None,
         }
@@ -182,7 +212,7 @@ impl Loaded {
 
     #[cfg(target_os = "macos")]
     fn accelerated(session: Session, path: &std::path::Path) -> Self {
-        Self { session, fallback: Some(path.to_path_buf()) }
+        Self { session, cpu_threads: 0, used: std::time::Instant::now(), fallback: Some(path.to_path_buf()) }
     }
 }
 
@@ -191,33 +221,55 @@ fn sessions() -> &'static Mutex<HashMap<&'static str, Loaded>> {
     SESSIONS.get_or_init(Mutex::default)
 }
 
+fn model_dir() -> PathBuf {
+    std::env::var_os("MUSIC_MODELS_DIR").map(PathBuf::from)
+        .unwrap_or_else(|| crate::config::cache_dir().join("models"))
+}
+
+fn valid_file(path: &std::path::Path, model: &Model) -> bool {
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    if !file.metadata().is_ok_and(|m| m.is_file() && m.len() == model.size as u64) { return false; }
+    let mut digest = Sha256::new();
+    std::io::copy(&mut file.take(model.size as u64 + 1), &mut digest)
+        .is_ok_and(|n| n == model.size as u64 && format!("{:x}", digest.finalize()) == model.sha)
+}
+
 fn path(model: &Model, generation: u64, completed: usize) -> Result<PathBuf> {
     active(generation)?;
-    let root = std::env::var_os("MUSIC_MODELS_DIR").map(PathBuf::from)
-        .unwrap_or_else(|| crate::config::cache_dir().join("models"));
+    let root = model_dir();
     let path = root.join(model.name);
-    if std::fs::read(&path).is_ok_and(|bytes| verify(&bytes, model)) { return Ok(path); }
+    if valid_file(&path, model) { return Ok(path); }
     std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
     let client = reqwest::blocking::Client::builder().user_agent("music-rust")
         .connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(180))
         .build().map_err(|error| error.to_string())?;
     let mut response = client.get(model.url).send().and_then(|response| response.error_for_status()).map_err(|error| error.to_string())?;
-    let mut bytes = Vec::with_capacity(model.size);
+    let mut file = tempfile::NamedTempFile::new_in(&root).map_err(|error| error.to_string())?;
+    let mut digest = Sha256::new();
+    let mut received = 0;
+    let total = MODELS.iter().map(|m| m.size).sum::<usize>();
+    let mut progress = None;
     let mut chunk = [0; 65536];
     loop {
         active(generation)?;
         let count = response.read(&mut chunk).map_err(|error| error.to_string())?;
         if count == 0 { break; }
-        if bytes.len() + count > model.size { return Err("Превышен размер модели".into()); }
-        bytes.extend_from_slice(&chunk[..count]);
-        let percent = 100 * (completed + bytes.len()) / MODELS.iter().map(|m| m.size).sum::<usize>();
-        let mb=MODELS.iter().map(|m| m.size).sum::<usize>().div_ceil(1_000_000);
-        report(generation, format!("Загрузка моделей: {percent}% · {mb} МБ"));
+        received += count;
+        if received > model.size { return Err("Превышен размер модели".into()); }
+        file.write_all(&chunk[..count]).map_err(|e| e.to_string())?;
+        digest.update(&chunk[..count]);
+        let percent = 100 * (completed + received) / total;
+        if progress != Some(percent) {
+            progress = Some(percent);
+            let mb = total.div_ceil(1_000_000);
+            report(generation, format!("Загрузка моделей: {percent}% · {mb} МБ"));
+        }
     }
-    if !verify(&bytes, model) { return Err(format!("Контрольная сумма модели {} не совпала", model.name)); }
+    if received != model.size || format!("{:x}", digest.finalize()) != model.sha {
+        return Err(format!("Контрольная сумма модели {} не совпала", model.name));
+    }
     active(generation)?;
-    let mut file = tempfile::NamedTempFile::new_in(&root).map_err(|error| error.to_string())?;
-    file.write_all(&bytes).and_then(|_| file.as_file().sync_all()).map_err(|error| error.to_string())?;
+    file.as_file().sync_all().map_err(|error| error.to_string())?;
     file.persist(&path).map_err(|error| error.to_string())?;
     Ok(path)
 }
@@ -306,13 +358,18 @@ fn load_session(
     model: &Model,
     generation: u64,
     cpu_only: bool,
+    cpu_threads: usize,
 ) -> Result<Loaded> {
     let build = |accelerate: bool| -> Result<Session> {
         let mut builder = Session::builder(environment)
             .map_err(|e| e.to_string())?
-            .with_intra_threads(2)
+            .with_intra_threads(if accelerate { 2 } else { cpu_threads })
             .map_err(|e| e.to_string())?
             .with_inter_threads(1)
+            .map_err(|e| e.to_string())?
+            .with_intra_op_spinning(false)
+            .map_err(|e| e.to_string())?
+            .with_inter_op_spinning(false)
             .map_err(|e| e.to_string())?;
         #[cfg(target_os = "macos")]
         if accelerate {
@@ -329,8 +386,6 @@ fn load_session(
             builder = builder
                 .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)
                 .map_err(|e| e.to_string())?;
-        }
-        if model.name==TRACKER.name && !accelerate{
             let cpu=ort::ep::CPU::default().with_arena_allocator(false).build();
             builder=builder.with_memory_pattern(false).map_err(|e|e.to_string())?
                 .with_execution_providers([cpu]).map_err(|e|e.to_string())?;
@@ -346,11 +401,11 @@ fn load_session(
     let cpu_only = cpu_only || std::env::var("MUSIC_TEST_CPU_ONLY").as_deref()==Ok("1");
     if cpu_only {
         active(generation)?;
-        return build(false).map(Loaded::cpu);
+        return build(false).map(|s| Loaded::cpu(s, cpu_threads));
     }
     #[cfg(target_os = "macos")]
     if model.name==HYBRID.name || model.name==TRACKER.name{
-        return build(true).map(|s| Loaded::accelerated(s, path)).or_else(|_| build(false).map(Loaded::cpu));
+        return build(true).map(|s| Loaded::accelerated(s, path)).or_else(|_| build(false).map(|s| Loaded::cpu(s, cpu_threads)));
     }
     let session = build(false)?;
     active(generation)?;
@@ -409,7 +464,7 @@ fn load_session(
         }
         session
     };
-    Ok(Loaded::cpu(session))
+    Ok(Loaded::cpu(session, cpu_threads))
 }
 
 #[cfg(windows)]
@@ -445,12 +500,14 @@ fn prepare(generation: u64) -> Result<()> {
                     (w>0.0).then_some((i,w))
                 }).collect()
             }).collect());
+        } else if [VOCALS.name, BASS.name, DRUMS.name, OTHER.name].contains(&model.name) {
+            path(model, generation, completed)?;
         }else if !sessions().lock().unwrap().contains_key(model.name) {
             #[cfg(test)]
             let started = std::time::Instant::now();
             let load=path(model,generation,completed).and_then(|path|{
                 report(generation,"Подготовка моделей…".into());
-                load_session(environment,&path,model,generation,model.name == TRACKER.name)
+                load_session(environment,&path,model,generation,model.name == TRACKER.name,2)
             });
             #[cfg(test)]
             println!("session {} {:?}", model.name, started.elapsed());
@@ -471,25 +528,62 @@ fn prepare(generation: u64) -> Result<()> {
     active(generation)
 }
 
+fn separation_threads(left: Option<Duration>, seconds: u8) -> usize {
+    let reserve = Duration::from_secs(12 + 10 * u64::from(seconds.max(6)));
+    if left.is_none_or(|time| time >= reserve) { 1 } else { 2 }
+}
+
+pub(super) fn schedule_separation(left: Option<Duration>, seconds: u8) {
+    let generation = GENERATION.load(Ordering::Acquire);
+    if !hybrid_ready() { return; }
+    let threads = separation_threads(left, seconds);
+    let mut loaded = sessions().lock().unwrap();
+    if active(generation).is_err() { return; }
+    if let Some(session) = loaded.get(HYBRID.name) {
+        if session.cpu_threads == 0 || session.cpu_threads == threads || left.is_some_and(|t| t < Duration::from_secs(5)) {
+            return;
+        }
+    }
+    let file = model_dir().join(HYBRID.name);
+    loaded.remove(HYBRID.name);
+    let result = environment().and_then(|env| load_session(env, &file, &HYBRID, generation, true, threads));
+    if active(generation).is_err() { return; }
+    match result {
+        Ok(model) => { loaded.insert(HYBRID.name, model); }
+        Err(error) => unavailable(generation, &error),
+    }
+}
+
 fn run<T>(model: &'static Model, mut operation: impl FnMut(&mut Session) -> Result<T>) -> Result<T> {
     let generation = GENERATION.load(Ordering::Acquire);
     if !ready() { return Err("Расширенный автомикс не готов".into()); }
     let mut sessions = sessions().lock().map_err(|error| error.to_string())?;
     active(generation)?;
-    let loaded = sessions.get_mut(model.name).ok_or("Модель не загружена")?;
+    let loaded = match sessions.entry(model.name) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let file = model_dir().join(model.name);
+            if !valid_file(&file, model) { return Err(format!("Неверная модель {}", model.name)); }
+            let loaded = load_session(environment()?, &file, model, generation, model.name == TRACKER.name, 2)?;
+            active(generation)?;
+            entry.insert(loaded)
+        }
+    };
     let result = operation(&mut loaded.session);
+    loaded.used = std::time::Instant::now();
     #[cfg(target_os = "macos")]
     if let Err(error) = &result {
         if let Some(path) = loaded.fallback.take() {
             active(generation)?;
             crate::config::log(format!("{} CoreML: {error}. Повтор на CPU", model.name));
             sessions.remove(model.name);
-            if !std::fs::read(&path).is_ok_and(|bytes| verify(&bytes, model)) {
+            if !valid_file(&path, model) {
                 return Err(format!("Неверная модель {}", model.name));
             }
-            let mut cpu = load_session(environment()?, &path, model, generation, true)?;
+            let mut cpu = load_session(environment()?, &path, model, generation, true, 2)?;
             active(generation)?;
             let retry = operation(&mut cpu.session);
+            cpu.used = std::time::Instant::now();
             active(generation)?;
             sessions.insert(model.name, cpu);
             return retry;
@@ -509,11 +603,11 @@ pub(super) struct Tags {
 
 pub(super) fn events(mono: &[f32]) -> Result<Vec<Tags>> {
     run(&EVENTS, |session| {
-        let tensor = Tensor::from_array(([mono.len()], mono.to_vec())).map_err(|error| error.to_string())?;
+        let tensor = TensorRef::from_array_view(([mono.len()], mono)).map_err(|error| error.to_string())?;
         let outputs = session.run(ort::inputs![tensor]).map_err(|error| error.to_string())?;
-        let embeddings = outputs.iter().find_map(|(_,o)| {
-            let (shape, data) = o.try_extract_tensor::<f32>().ok()?;
-            (shape.last() == Some(&1024) && data.iter().all(|v| v.is_finite())).then(|| data.to_vec())
+        let embeddings = outputs.keys().find_map(|key| {
+            let (shape, data) = outputs.get(key)?.try_extract_tensor::<f32>().ok()?;
+            (shape.last() == Some(&1024) && data.iter().all(|v| v.is_finite())).then_some(data)
         });
         for (_, output) in outputs.iter() {
             let Ok((shape, data)) = output.try_extract_tensor::<f32>() else { continue };
@@ -537,16 +631,16 @@ pub(super) fn events(mono: &[f32]) -> Result<Vec<Tags>> {
 pub(super) fn sources(magnitude: &[f32], frames: usize, active: &impl Fn() -> bool) -> Result<[Vec<f32>;4]> {
     let extract = |model| {
         if !active() { return Err("Подготовка сведения отменена".into()); }
-        estimate(model,magnitude.to_vec(),frames)
+        estimate(model,magnitude,frames)
     };
     Ok([extract(&VOCALS)?,extract(&BASS)?,extract(&OTHER)?,extract(&DRUMS)?])
 }
 
-fn estimate(model: &'static Model, magnitude: Vec<f32>, frames: usize) -> Result<Vec<f32>> {
+fn estimate(model: &'static Model, magnitude: &[f32], frames: usize) -> Result<Vec<f32>> {
     if magnitude.len() != 2 * 2049 * frames { return Err("Неверный размер спектрограммы".into()); }
-    let tensor = Tensor::from_array(([1, 2, 2049, frames], magnitude)).map_err(|error| error.to_string())?;
     run(model, |session| {
-        let outputs = session.run(ort::inputs![&tensor]).map_err(|error| error.to_string())?;
+        let tensor = TensorRef::from_array_view(([1, 2, 2049, frames], magnitude)).map_err(|error| error.to_string())?;
+        let outputs = session.run(ort::inputs![tensor]).map_err(|error| error.to_string())?;
         let (shape, data) = outputs[0].try_extract_tensor::<f32>().map_err(|error| error.to_string())?;
         if shape.as_ref() != [1, 2, 2049, frames as i64] || data.iter().any(|value| !value.is_finite()) {
             return Err("Неверный выход модели разделения".into());
@@ -596,6 +690,7 @@ mod tests {
         while !ready() && started.elapsed() < Duration::from_secs(180) { std::thread::sleep(Duration::from_millis(20)); }
         assert!(ready(), "{}", status());
         assert!(hybrid_ready(),"{}",status());
+        assert!(!sessions().lock().unwrap().contains_key(VOCALS.name));
         let pcm:Vec<_>=(0..44100*2).map(|i|0.1*((i/2) as f32*0.065).sin()).collect();
         let layers=super::super::spectral::stems(&pcm,44100,2,&||true,None).unwrap();
         assert!(hybrid_ready(),"{}",status());
@@ -609,7 +704,7 @@ mod tests {
             assert!(!accelerated);
             let generation=GENERATION.load(Ordering::Acquire);
             let file=path(&TRACKER,generation,0).unwrap();
-            let candidate=load_session(environment().unwrap(),&file,&TRACKER,generation,false).unwrap();
+            let candidate=load_session(environment().unwrap(),&file,&TRACKER,generation,false,2).unwrap();
             let accelerated=candidate.fallback.is_some();
             if accelerated { sessions().lock().unwrap().insert(TRACKER.name,candidate); }
             if accelerated {
@@ -655,6 +750,19 @@ mod tests {
         for frames in [12, 24] {
             for output in sources(&vec![0.0; 2 * 2049 * frames], frames,&|| true).unwrap() { assert_eq!(output.len(), 2 * 2049 * frames); }
         }
+        {
+            let mut loaded = sessions().lock().unwrap();
+            let last = loaded.values().map(|m| m.used).max().unwrap();
+            release_idle(&mut loaded, last + IDLE - Duration::from_secs(1));
+            assert!(loaded.contains_key(DRUMS.name));
+            release_idle(&mut loaded, last + IDLE);
+            assert!(!loaded.contains_key(EVENTS.name));
+            assert!(!loaded.contains_key(TRACKER.name));
+        }
+        assert!(ready());
+        let resumed = events(&vec![0.0; 48_000]).unwrap();
+        assert_eq!(tags[0].embedding, resumed[0].embedding);
+        assert!(sessions().lock().unwrap().contains_key(EVENTS.name));
         set_enabled(false);
         assert!(!ready() && events(&[0.0;1600]).is_err());
         set_enabled(true);
@@ -687,10 +795,20 @@ mod tests {
     }
 
     #[test]
+    fn separation_uses_spare_time_but_keeps_parallelism_for_late_or_long_mixes() {
+        assert_eq!(separation_threads(None, 24), 1);
+        assert_eq!(separation_threads(Some(Duration::from_secs(90)), 6), 1);
+        assert_eq!(separation_threads(Some(Duration::from_secs(90)), 16), 2);
+        assert_eq!(separation_threads(Some(Duration::from_secs(12)), 6), 2);
+    }
+
+    #[test]
     fn ordinary_mode_never_initializes_or_downloads_models() {
         assert!(!ready());
         assert!(sessions().lock().unwrap().is_empty());
         assert!(events(&[0.0; 1600]).is_err());
+        assert!(beats(vec![]).is_err());
+        assert!(sources(&[], 0, &|| true).is_err());
         assert!(sessions().lock().unwrap().is_empty());
         assert!(status().is_empty());
     }
@@ -701,5 +819,11 @@ mod tests {
         assert!(verify(b"abc", &test));
         assert!(!verify(b"ab", &test));
         assert!(!verify(b"abd", &test));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(test.name);
+        for content in ["ab", "abd", "abc", "abcd"] {
+            std::fs::write(&path, content).unwrap();
+            assert_eq!(valid_file(&path, &test), content == "abc");
+        }
     }
 }

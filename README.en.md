@@ -7,7 +7,7 @@
   <img src="docs/showcase/hero.gif" width="100%" alt="Yandex Music Rust for Windows, macOS and Linux">
 </picture>
 
-**[Version 1.4.0](https://github.com/rnqg/yandex-music-rust/releases/tag/v1.4.0)** · [Install and sign in](#install-and-sign-in) · [What's new](#whats-new-in-137) · [Source code](https://github.com/rnqg/yandex-music-rust/tree/v1.4.0)
+**[Version 1.4.1](https://github.com/rnqg/yandex-music-rust/releases/tag/v1.4.1)** · [Install and sign in](#install-and-sign-in) · [What's new](#whats-new-in-141) · [Source code](https://github.com/rnqg/yandex-music-rust/tree/v1.4.1)
 
 <a href="https://github.com/rnqg/yandex-music-rust/releases/latest/download/music-rust-windows-x64-portable.zip"><img src="docs/showcase/windows.svg" width="32%" alt="Download ZIP for Windows x64"></a>
 <a href="https://github.com/rnqg/yandex-music-rust/releases/latest/download/music-rust-macos-arm64.dmg"><img src="docs/showcase/macos.svg" width="32%" alt="Download DMG for Apple Silicon"></a>
@@ -22,6 +22,11 @@
 An independent Yandex Music desktop player for **Windows, macOS and Linux**. Mix songs on the beat, look for original recordings and lyrics, and tune My Wave recommendations.
 
 [AutoMix](#automix) · [Uncensored tracks](#uncensored-tracks) · [My Wave](#my-wave) · [Collection](#collection-and-queue) · [Equalizer](#equalizer) · [Quick actions](#quick-actions)
+
+## What's new in 1.4.1
+
+- **Windows**. Fixed startup error `0xc000001d` on processors without BMI2. The player loads the Studio runtime only when you enable Studio.
+- **AutoMix Studio**. The player frees idle CPU models after about a minute and reloads them from disk on demand. Model weights and quality settings stay the same.
 
 ## What's new in 1.4.0
 
@@ -208,15 +213,17 @@ The test measured all processes for each player using Mikhail Krug’s “Вла
 
 ## Build from source
 
-To reproduce [version 1.4.0](https://github.com/rnqg/yandex-music-rust/tree/v1.4.0), check out the release tag. You need Rust 1.92 or newer. The [build workflow](https://github.com/rnqg/yandex-music-rust/blob/v1.4.0/.github/workflows/build.yml) lists dependencies and commands for each platform.
+To reproduce [version 1.4.1](https://github.com/rnqg/yandex-music-rust/tree/v1.4.1), check out the release tag. You need Rust 1.92 or newer. The [build workflow](https://github.com/rnqg/yandex-music-rust/blob/v1.4.1/.github/workflows/build.yml) lists dependencies and commands for each platform.
 
 ```sh
-git clone --branch v1.4.0 --depth 1 https://github.com/rnqg/yandex-music-rust.git
+git clone --branch v1.4.1 --depth 1 https://github.com/rnqg/yandex-music-rust.git
 cd yandex-music-rust
 ```
 
 <details>
 <summary>Windows · EXE</summary>
+
+The first build needs GitHub access to download ONNX Runtime 1.31.0. The build script checks SHA-256 hashes for both the archive and the DLL.
 
 Install Visual Studio Build Tools with C++ support, Rust for MSVC and LLVM with libclang.
 

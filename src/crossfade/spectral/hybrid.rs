@@ -289,6 +289,7 @@ fn pass(audio: &[f32], active: &impl Fn() -> bool) -> Result<[Vec<f32>; 3], Stri
     let win = window();
     let steps = n.saturating_sub(N).div_ceil(3 * N / 4);
     let mut end = 0usize;
+    let mut input = vec![0.0; N * 2];
     for k in 0..=steps {
         if !active() {
             return Err("Подготовка сведения отменена".into());
@@ -305,19 +306,18 @@ fn pass(audio: &[f32], active: &impl Fn() -> bool) -> Result<[Vec<f32>; 3], Stri
             / segment.len() as f64)
             .sqrt()
             .max(0.0001) as f32;
-        let mut input = vec![0.0; N * 2];
         for i in 0..len {
             for ch in 0..2 {
                 input[ch * N + offset + i] = (segment[i * 2 + ch] - avg) / std;
             }
         }
         let mag = encode(&input, &fft, &win);
-        let (xt, xs) = models::hybrid(input, mag)?;
-        if !active() {
-            return Err("Подготовка сведения отменена".into());
-        }
-        let stems: [Vec<f32>; 4] =
-            std::array::from_fn(|s| decode(&xt[s * 2 * N..], &xs[s * 4 * PLANE..], &fft, &win));
+        let stems: [Vec<f32>; 4] = models::hybrid(&input, &mag, |xt, xs| {
+            active().then(|| {
+                std::array::from_fn(|s| decode(&xt[s * 2 * N..], &xs[s * 4 * PLANE..], &fft, &win))
+            })
+        })?
+        .ok_or("Подготовка сведения отменена")?;
         for i in 0..len {
             let phase = (i as f32 / end.saturating_sub(at).max(1) as f32).min(1.0);
             let blend = if at == 0 {

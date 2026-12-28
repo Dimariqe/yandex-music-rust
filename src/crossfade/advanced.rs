@@ -714,6 +714,9 @@ pub(crate) fn render_route(
         last_input.closing = check_closing.is_some();
         let in_time = || active() && clock().is_some_and(|p| p.position <= plan.start);
         let remaining = || clock().map_or(Some(Duration::ZERO), |p| p.remaining(plan.start));
+        if tried.len() == 1 {
+            super::models::schedule_separation(remaining(), seconds);
+        }
         match render_pair(current, next, plan, style, (&a,&b), &mut last_input, (&in_time, &remaining)) {
             Ok((mix, mut cost, context)) => {
                 let VocalContext { lead, wait, decay, reply, pickup, space, last_line, .. } = context;

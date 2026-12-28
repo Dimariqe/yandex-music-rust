@@ -219,12 +219,12 @@ pub(super) fn stems(pcm: &[f32], rate: u32, channels: usize, active: &impl Fn() 
     if let Some(path) = replay.as_ref().filter(|p| p.exists()) {
         return reference::replay(path, pcm.len());
     }
-    let stereo: Vec<_> = if channels == 1 {
-        pcm.iter().flat_map(|&x| [x, x]).collect()
+    let stereo = if channels == 1 {
+        std::borrow::Cow::Owned(pcm.iter().flat_map(|&x| [x, x]).collect::<Vec<_>>())
     } else {
-        pcm.to_vec()
+        std::borrow::Cow::Borrowed(pcm)
     };
-    let audio = resample(&stereo, 2, rate, 44_100);
+    let audio = if rate == 44_100 { stereo } else { std::borrow::Cow::Owned(resample(&stereo, 2, rate, 44_100)) };
     let started = std::time::Instant::now();
     let layers=if super::models::hybrid_ready(){
         hybrid::split(&audio,active,budget).or_else(|error|{
@@ -265,7 +265,7 @@ pub(super) fn stems(pcm: &[f32], rate: u32, channels: usize, active: &impl Fn() 
         }
     }
     let [voice,bass,other]=layers.map(|track| {
-        let mut result = resample(&track, 2, 44_100, rate);
+        let mut result = if rate == 44_100 { track } else { resample(&track, 2, 44_100, rate) };
         result.resize(pcm.len() * 2 / channels, 0.0);
         if channels == 1 {
             result.as_chunks::<2>().0.iter().map(|p| (p[0] + p[1]) * 0.5).collect()
