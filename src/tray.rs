@@ -10,7 +10,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
 };
-use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
+use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const CLASS: &str = "music_rust_tray";
@@ -73,11 +73,17 @@ fn notify_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
     nid
 }
 
-fn add_icon(hwnd: HWND, icon: HICON) {
-    let nid = notify_data(hwnd, icon);
-    unsafe {
-        Shell_NotifyIconW(NIM_ADD, &nid);
+fn register_icon(hwnd: HWND, icon: HICON) -> bool {
+    if icon.is_null() {
+        return false;
     }
+    let nid = notify_data(hwnd, icon);
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 || Shell_NotifyIconW(NIM_ADD, &nid) != 0 }
+}
+
+pub fn ensure_icon() -> bool {
+    let handles = TRAY.with(|t| t.borrow().as_ref().map(|t| (t.hwnd, t.icon)));
+    handles.is_some_and(|(hwnd, icon)| register_icon(hwnd, icon))
 }
 
 /// Создаёт значок. События приходят в основной поток через очередь Slint,
@@ -98,7 +104,9 @@ pub fn install(on_event: impl Fn(Event) + 'static, state: impl Fn() -> MenuState
         let icon = load_icon();
         let msg = wide("TaskbarCreated");
         let taskbar_created = RegisterWindowMessageW(msg.as_ptr());
-        add_icon(hwnd, icon);
+        if !register_icon(hwnd, icon) {
+            crate::config::log("Не удалось добавить значок в область уведомлений");
+        }
         TRAY.with(|t| {
             *t.borrow_mut() = Some(Tray { hwnd, icon, taskbar_created, on_event: Rc::new(on_event), state: Box::new(state) })
         });
@@ -136,7 +144,9 @@ pub fn wake_existing() -> bool {
         if h.is_null() {
             return false;
         }
-        PostMessageW(h, WM_WAKE, 0, 0);
+        if PostMessageW(h, WM_WAKE, 0, 0) == 0 {
+            return false;
+        }
         // Иначе Windows не даст чужому окну выйти на передний план.
         windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX);
         true
@@ -229,7 +239,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         _ => {
             let recreate = TRAY.with(|t| t.borrow().as_ref().filter(|t| t.taskbar_created == msg && msg != 0).map(|t| t.icon));
             if let Some(icon) = recreate {
-                add_icon(hwnd, icon);
+                if !register_icon(hwnd, icon) {
+                    emit(Event::Show);
+                }
                 return 0;
             }
             DefWindowProcW(hwnd, msg, wp, lp)

@@ -540,6 +540,13 @@ export component SettingsPage inherits Rectangle {
                 on: App.autostart;
                 clicked => { App.setting("autostart"); }
             }
+            if App.windows: SettingItem {
+                title: T.t("Сворачивать в трей при закрытии");
+                desc: T.t("Крестик скроет окно, музыка продолжит играть");
+                toggle: true;
+                on: App.close-to-tray;
+                clicked => { App.setting("close-to-tray"); }
+            }
             if App.updates-available: SettingItem {
                 title: T.t("Проверять обновления");
                 desc: T.t("Раз в полчаса спрашивать GitHub, нет ли новой версии");

@@ -2,6 +2,52 @@ use super::*;
 use slint::platform::{PointerEventButton, WindowEvent};
 
 #[test]
+fn windows_caption_mini_player_and_system_close_share_the_tray_preference() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = AppWindow::new().unwrap();
+    let app = ui.global::<App>();
+    app.set_windows(true);
+    app.set_macos(false);
+    app.set_motion(false);
+    app.set_page(Page::Wave);
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let result = actions.clone();
+    let available = Rc::new(Cell::new(false));
+    let icon = available.clone();
+    bind_windows_close(&ui, move || icon.get(), move |_, action| result.borrow_mut().push(action));
+    ui.show().unwrap();
+    for mini in [false, true] {
+        app.set_mini(mini);
+        let (width, height, x) = if mini { (400., 120., 18.) } else { (1280., 800., 1257.) };
+        ui.window().set_size(slint::LogicalSize::new(width, height));
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(1));
+        slint::platform::update_timers_and_animations();
+        for playing in [false, true] {
+            app.set_playing(playing);
+            for (enabled, working, expected) in [
+                (false, true, CloseAction::Quit),
+                (true, true, CloseAction::Hide),
+                (true, false, CloseAction::Minimize),
+                (false, false, CloseAction::Quit),
+            ] {
+                app.set_close_to_tray(enabled);
+                available.set(working);
+                let position = slint::LogicalPosition::new(x, 16.);
+                let button = PointerEventButton::Left;
+                ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+                ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+                ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+                ui.window().dispatch_event(WindowEvent::CloseRequested);
+                let received = actions.take();
+                assert_eq!(received.len(), 2, "mini={mini} playing={playing}");
+                assert!(received.iter().all(|a| a == &expected));
+            }
+        }
+    }
+    ui.hide().unwrap();
+}
+
+#[test]
 fn wave_cards_receive_mouse_clicks_on_each_desktop_platform() {
     i_slint_backend_testing::init_no_event_loop();
     for (macos, windows, window_width) in [(false, true), (true, false), (false, false)].into_iter()

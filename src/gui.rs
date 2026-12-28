@@ -2071,6 +2071,7 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
     );
     app.set_discord_on(cfg.discord_enabled);
     app.set_autostart(sys::autostart_enabled());
+    app.set_close_to_tray(cfg.close_to_tray);
     app.set_check_updates(cfg.check_updates);
     app.set_updates_available(crate::update::AVAILABLE);
     app.set_project_repository(crate::update::REPOSITORY.into());
@@ -2477,23 +2478,15 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
             ui.window().set_minimized(true);
         }
     });
-    // Как у оригинала на Windows: пока играет трек, окно прячется в трей, иначе приложение закрывается.
-    // На Linux трея пока нет, там закрытие всегда выход.
     #[cfg(windows)]
     let media = {
-        let weak = ui.as_weak();
-        let p = player.clone();
-        app.on_close(move || {
-            if p.state().playing {
-                if let Some(ui) = weak.upgrade() {
-                    if sys::created(ui.window()) {
-                        sys::hide(ui.window());
-                        sys::trim_memory();
-                        return;
-                    }
-                }
+        bind_windows_close(&ui, crate::tray::ensure_icon, |ui, action| match action {
+            CloseAction::Quit => quit(),
+            CloseAction::Hide => {
+                sys::hide(ui.window());
+                sys::trim_memory();
             }
-            quit();
+            CloseAction::Minimize => ui.window().set_minimized(true),
         });
         let hwnd = install_tray(&ui, &player);
         let media = hwnd.and_then(|hwnd| crate::media::install(&ui, &player, Some(hwnd)));
@@ -2613,6 +2606,8 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
         });
     });
 
+    #[cfg(windows)]
+    let start_hidden = start_hidden && crate::tray::ensure_icon();
     if !start_hidden {
         reveal(&ui);
     }
@@ -2685,6 +2680,43 @@ fn install_mpris(ui: &AppWindow, player: &Player) {
                 Event::Quit => quit(),
             }
         });
+    });
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum CloseAction {
+    Quit,
+    Hide,
+    Minimize,
+}
+
+#[cfg(any(windows, test))]
+fn bind_windows_close(
+    ui: &AppWindow,
+    ensure_icon: impl Fn() -> bool + 'static,
+    apply: impl Fn(&AppWindow, CloseAction) + 'static,
+) {
+    let weak = ui.as_weak();
+    ui.global::<App>().on_close(move || {
+        let Some(ui) = weak.upgrade() else { return quit() };
+        let action = if !ui.global::<App>().get_close_to_tray() {
+            CloseAction::Quit
+        } else if ensure_icon() {
+            CloseAction::Hide
+        } else {
+            CloseAction::Minimize
+        };
+        apply(&ui, action);
+    });
+    let weak = ui.as_weak();
+    ui.window().on_close_requested(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.global::<App>().invoke_close();
+        } else {
+            quit();
+        }
+        slint::CloseRequestResponse::KeepWindowShown
     });
 }
 
@@ -3715,6 +3747,13 @@ impl Ctx {
                 self.discord.cfg.lock().unwrap().enabled = on;
                 let mut st = self.st.borrow_mut();
                 st.cfg.discord_enabled = on;
+                st.cfg.save();
+            }
+            "close-to-tray" => {
+                let on = !app.get_close_to_tray();
+                app.set_close_to_tray(on);
+                let mut st = self.st.borrow_mut();
+                st.cfg.close_to_tray = on;
                 st.cfg.save();
             }
             "autostart" => {
