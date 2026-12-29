@@ -10,6 +10,7 @@ mod auth;
 mod client;
 mod config;
 mod discord;
+mod downloads;
 mod eq;
 mod crossfade;
 mod audio_decoder;

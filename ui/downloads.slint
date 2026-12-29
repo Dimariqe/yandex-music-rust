@@ -1,0 +1,274 @@
+import { App, T, TrackItem } from "state.slint";
+import { Theme } from "theme.slint";
+import { Cover, Field, Icon, Icons, NavArrows, PillButton } from "widgets.slint";
+
+component DownloadRow inherits Rectangle {
+    in property <TrackItem> item;
+    in property <int> index;
+    in property <bool> current: App.has-track && item.id == App.track-id;
+    property <bool> hot: area.has-hover || folder.has-hover || next.has-hover;
+    property <color> ink: Theme.controls-color-primary-text-enabled-variant;
+    property <color> muted: Theme.controls-color-primary-text-enabled;
+    property <bool> album: self.width >= 630px && item.local-album != "";
+    height: 56px;
+    border-radius: Theme.radius-size-m;
+    background: hot || current ? Theme.controls-color-secondary-default-disabled : transparent;
+    accessible-role: button;
+    accessible-label: item.artists + " — " + item.title + " " + item.version + " " + item.local-format;
+    accessible-action-default => { App.download-pick(index, "play"); }
+    area := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { App.download-pick(root.index, "play"); }
+    }
+    Cover {
+        width: 40px; height: 40px; x: 8px; y: 8px;
+        source: root.item.cover;
+        radius: Theme.radius-size-s;
+        if root.item.cover.width == 0 && !root.hot && !root.current: Icon {
+            source: Icons.download-small;
+            size: 20px;
+            colorize: root.muted;
+        }
+        if root.hot || root.current: Rectangle {
+            background: #00000066;
+            Icon {
+                source: root.current && App.playing ? Icons.pause-filled-xs : Icons.play-filled-xs;
+                colorize: #fff;
+                size: 24px;
+            }
+        }
+    }
+    VerticalLayout {
+        x: 60px; y: 8px; height: 40px;
+        width: (root.album ? parent.width * 0.53 : parent.width - 188px) - self.x;
+        Text {
+            text: root.item.title + (root.item.version != "" ? " (" + root.item.version + ")" : "");
+            font-size: Theme.font-size-label-m;
+            font-weight: 500;
+            color: root.ink;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.item.artists;
+            font-size: Theme.font-size-label-m;
+            color: root.muted;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+    }
+    if root.album: Text {
+        x: parent.width * 0.53 + 12px;
+        width: parent.width - self.x - 188px;
+        text: root.item.local-album;
+        color: root.muted;
+        font-size: Theme.font-size-label-m;
+        overflow: elide;
+    }
+    if !hot: Rectangle {
+        x: parent.width - 152px; width: 54px; height: 22px;
+        border-width: 1px;
+        border-color: Theme.controls-color-secondary-outline-selected;
+        border-radius: Theme.radius-size-s;
+        Text {
+            text: root.item.local-format;
+            font-size: 11px;
+            font-weight: 700;
+            color: root.muted;
+        }
+    }
+    if !hot: Text {
+        x: parent.width - self.width - 12px;
+        text: root.item.duration == "00:00" ? "—" : root.item.duration;
+        font-size: Theme.font-size-label-m;
+        color: root.muted;
+    }
+    next := TouchArea {
+        width: 94px; height: 36px;
+        x: parent.width - 182px;
+        enabled: App.has-track && !root.current;
+        accessible-role: button;
+        accessible-enabled: self.enabled;
+        accessible-label: T.t("Играть следующим");
+        accessible-action-default => { if self.enabled { App.download-pick(root.index, "next"); } }
+        mouse-cursor: pointer;
+        clicked => { App.download-pick(root.index, "next"); }
+        if root.hot && next.enabled: Rectangle {
+            border-radius: 18px;
+            background: next.has-hover ? Theme.controls-color-secondary-default-hovered : Theme.controls-color-secondary-default-enabled;
+            HorizontalLayout {
+                alignment: center; spacing: 4px;
+                Icon { source: Icons.m-play-next; size: 18px; colorize: root.ink; y: 9px; }
+                Text { text: T.t("Далее"); font-size: Theme.font-size-label-m; color: root.ink; vertical-alignment: center; }
+            }
+        }
+    }
+    folder := TouchArea {
+        width: 74px; height: 36px;
+        x: parent.width - 82px;
+        mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: T.t("Открыть папку трека");
+        accessible-action-default => { App.download-pick(root.index, "folder"); }
+        clicked => { App.download-pick(root.index, "folder"); }
+        if root.hot: Rectangle {
+            border-radius: 18px;
+            background: folder.has-hover ? Theme.controls-color-secondary-default-hovered : Theme.controls-color-secondary-default-enabled;
+            Text { text: T.t("Папка"); color: root.ink; font-size: Theme.font-size-label-m; }
+        }
+    }
+}
+
+export component DownloadsPage inherits Rectangle {
+    property <color> ink: Theme.controls-color-primary-text-enabled-variant;
+    property <color> muted: Theme.controls-color-primary-text-enabled;
+    property <length> pad: 24px;
+    property <int> revision: App.download-revision;
+    property <bool> empty: App.downloads.length == 0;
+    property <bool> scanning: App.download-scan != "";
+    property <bool> status: App.transfer-active || App.downloads-status != "" || (App.download-error != "" && !empty);
+    property <length> rows-y: status ? 204px : 154px;
+    changed revision => { rows.content-y = 0px; }
+    HorizontalLayout {
+        x: root.pad; y: 20px; width: parent.width - 2 * root.pad; height: 40px; spacing: 8px;
+        if !App.logged-out: NavArrows { }
+        Text {
+            text: T.t("Скачанное");
+            color: root.ink;
+            font-family: "YS Music Headline";
+            font-weight: 700;
+            font-size: Theme.font-size-headline-l;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        PillButton { text: App.rate-label; clicked => { App.setting("speed"); } }
+        PillButton {
+            text: T.t("Обновить"); opacity: root.scanning ? 0.5 : 1;
+            clicked => { App.download-action("refresh"); }
+        }
+        PillButton { text: T.t("Выбрать папку"); clicked => { App.download-action("folder"); } }
+        PillButton { text: T.t("Закрыть"); clicked => { App.download-action("close"); } }
+    }
+    folder := TouchArea {
+        x: root.pad; y: 64px; height: 28px;
+        width: parent.width - 2 * root.pad - summary.width - 20px;
+        mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: T.t("Открыть папку") + " " + App.download-dir;
+        accessible-action-default => { App.download-action("open"); }
+        clicked => { App.download-action("open"); }
+        Text {
+            x: 0; width: parent.width;
+            color: folder.has-hover ? root.ink : root.muted;
+            text: App.download-dir;
+            overflow: elide;
+            font-size: Theme.font-size-label-m;
+        }
+    }
+    summary := Text {
+        x: parent.width - root.pad - self.width; y: 64px; height: 28px;
+        width: min(self.preferred-width, parent.width * 0.59);
+        text: root.scanning ? App.download-scan : App.download-summary;
+        font-size: Theme.font-size-label-m;
+        color: root.muted;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    HorizontalLayout {
+        x: root.pad; y: 100px; height: 40px; width: parent.width - 2 * root.pad; spacing: 8px;
+        if !root.empty: PillButton {
+            primary: true; icon: Icons.play-small; has-icon: true;
+            text: T.t("Слушать");
+            clicked => { App.download-pick(0, "all"); }
+        }
+        if !root.empty || App.download-query != "": PillButton {
+            text: App.download-order == 0 ? T.t("Сначала новые") : App.download-order == 1 ? T.t("По исполнителю") : T.t("По папкам");
+            clicked => { App.download-action("sort"); }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: Theme.radius-size-l;
+            background: Theme.controls-color-secondary-default-enabled;
+            border-width: input.has-focus ? 1px : 0px;
+            border-color: Theme.controls-color-primary-outline-selected-stroke;
+            Icon { x: 12px; size: 20px; source: Icons.search; colorize: root.muted; }
+            if App.download-query == "": Text {
+                x: 40px; width: parent.width - 52px;
+                text: T.t("Найти в папке загрузок");
+                overflow: elide; color: root.muted; font-size: Theme.font-size-label-m;
+            }
+            input := Field {
+                x: 40px; height: parent.height;
+                width: parent.width - (App.download-query == "" ? 54px : 78px);
+                accessible-label: T.t("Найти в папке загрузок");
+                text <=> App.download-query;
+                single-line: true;
+                color: root.ink;
+                font-size: Theme.font-size-label-m;
+                vertical-alignment: center;
+                edited => { App.download-action("filter"); }
+                accepted => { App.download-action("search"); }
+                escape => { App.download-query = ""; App.download-action("search"); }
+            }
+            if App.download-query != "": clear := TouchArea {
+                x: parent.width - 38px; width: 38px;
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: T.t("Очистить поиск");
+                accessible-action-default => { App.download-query = ""; App.download-action("search"); }
+                Icon { source: Icons.close-small; size: 16px; colorize: clear.has-hover ? root.ink : root.muted; }
+                clicked => { App.download-query = ""; App.download-action("search"); input.focus(); }
+            }
+        }
+        PillButton { text: T.t("Найти"); clicked => { App.download-action("search"); } }
+    }
+    if root.status: HorizontalLayout {
+        x: root.pad; y: 150px; height: 40px; width: parent.width - 2 * root.pad; spacing: 8px;
+        Text {
+            horizontal-stretch: 1;
+            text: App.download-error != "" && !App.transfer-active ? App.download-error : App.downloads-status;
+            overflow: elide; color: root.ink; vertical-alignment: center;
+            font-size: Theme.font-size-label-m;
+        }
+        if App.transfer-active: PillButton { text: T.t("Остановить"); clicked => { App.download-action("cancel"); } }
+    }
+    if root.empty: Rectangle {
+        y: root.rows-y; height: parent.height - self.y;
+        VerticalLayout {
+            alignment: center; spacing: 8px;
+            Icon { source: Icons.download-small; size: 40px; colorize: root.muted; x: (parent.width - self.width) / 2; }
+            Text {
+                text: root.scanning ? App.download-scan : App.download-error != "" ? T.t("Не удалось открыть папку") : App.download-query == "" ? T.t("Здесь пока нет музыки") : T.t("Ничего не найдено");
+                color: root.ink;
+                horizontal-alignment: center;
+                font-weight: 700;
+                font-size: Theme.font-size-headline-m;
+            }
+            Text {
+                text: root.scanning ? "" : App.download-error != "" ? App.download-error : App.download-query != "" ? T.t("Измените запрос или очистите поиск") : App.logged-out ? T.t("Выберите папку с музыкой на устройстве") : T.t("Нажмите «Скачать» в меню трека или выберите папку с музыкой");
+                horizontal-alignment: center;
+                color: root.muted;
+                font-size: Theme.font-size-label-m;
+            }
+        }
+    }
+    rows := Flickable {
+        x: root.pad - 8px;
+        y: root.rows-y;
+        width: parent.width - 2 * self.x;
+        height: parent.height - self.y - 12px;
+        content-height: max(self.height, App.downloads.length * 56px);
+        property <int> first: max(0, floor(-self.content-y / 56px));
+        property <int> count: max(0, min(App.downloads.length - first, ceil(self.height / 56px) + 2));
+        for k in count: DownloadRow {
+            index: rows.first + k;
+            width: rows.width;
+            y: self.index * 56px;
+            item: App.downloads[self.index];
+            property <int> version: root.revision;
+            init => { App.download-cover(self.index); }
+            changed index => { App.download-cover(self.index); }
+            changed version => { App.download-cover(self.index); }
+        }
+    }
+}

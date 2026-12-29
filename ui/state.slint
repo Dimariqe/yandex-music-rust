@@ -1,7 +1,7 @@
 // Общее состояние интерфейса (глобал App), структуры строк и карточек, переводы (T).
 // Rust пишет сюда данные и подписывается на колбэки.
 
-export enum Page { wave, search, trends, concerts, nonmusic, collection, list, artist, artists, settings, grid, chart, history }
+export enum Page { wave, search, trends, concerts, nonmusic, collection, list, artist, artists, settings, grid, chart, history, downloads }
 
 export struct TrackItem {
     id: string,
@@ -14,6 +14,8 @@ export struct TrackItem {
     explicit: bool,
     available: bool,
     artist-names: [string],
+    local-album: string,
+    local-format: string,
 }
 
 export struct PinItem {
@@ -197,6 +199,16 @@ export global App {
     in property <bool> library-next;
     in property <bool> library-prev;
     in property <string> downloads-status;
+    in property <[TrackItem]> downloads;
+    in-out property <string> download-query;
+    in property <string> download-summary;
+    in property <string> download-error;
+    in property <string> download-scan;
+    in property <int> download-order;
+    in property <int> download-revision;
+    callback download-action(string);
+    callback download-pick(int, string);
+    callback download-cover(int);
     in property <bool> transfer-active;
     in property <bool> local-track;
     callback library(int);

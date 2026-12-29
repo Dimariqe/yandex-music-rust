@@ -1,11 +1,9 @@
 use super::*;
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
 
 const PAGE: usize = 50;
 
 enum Action {
-    File(PathBuf),
     Wave(Vec<String>),
     Clip(String),
     Genre(String),
@@ -45,73 +43,6 @@ pub(super) struct State {
     query: String,
     genre: String,
     pub(super) cancel: Arc<AtomicBool>,
-}
-
-fn supported(p: &Path) -> bool {
-    p.extension().and_then(|s| s.to_str()).is_some_and(|e| {
-        matches!(
-            e.to_ascii_lowercase().as_str(),
-            "mp3" | "flac" | "m4a" | "aac" | "ogg" | "wav"
-        )
-    })
-}
-
-fn scan(root: &Path, query: &str, stop: &AtomicBool) -> Result<Vec<Row>, String> {
-    let mut pending = vec![(root.to_owned(), 0u8)];
-    let mut rows = Vec::new();
-    let query = query.to_lowercase();
-    while let Some((dir, depth)) = pending.pop() {
-        if stop.load(Ordering::Relaxed) {
-            return Err("Отменено".into());
-        }
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(e) if depth == 0 && e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(format!("Не удалось открыть папку: {e}"))
-            }
-            Err(_) => continue,
-        };
-        for item in entries.flatten() {
-            if stop.load(Ordering::Relaxed) {
-                return Err("Отменено".into());
-            }
-            let Ok(kind) = item.file_type() else { continue };
-            if item.file_name().to_string_lossy().starts_with('.') {
-                continue;
-            }
-            if kind.is_dir() && depth < 12 {
-                pending.push((item.path(), depth + 1));
-            } else if kind.is_file()
-                && supported(&item.path())
-                && item.metadata().is_ok_and(|m| m.len() > 0)
-            {
-                let p = item.path();
-                let label = p.strip_prefix(root).unwrap_or(&p).display().to_string();
-                if query.is_empty() || label.to_lowercase().contains(&query) {
-                    rows.push(Row::new(label, Action::File(p)));
-                }
-            }
-        }
-    }
-    rows.sort_unstable_by(|a, b| a.label.cmp(&b.label));
-    Ok(rows)
-}
-
-fn local_track(p: &Path) -> Option<Track> {
-    use sha2::{Digest, Sha256};
-    let id = format!(
-        "local-{:x}",
-        Sha256::digest(p.as_os_str().as_encoded_bytes())
-    );
-    let stem = p.file_stem()?.to_string_lossy();
-    let (artist, title) = stem
-        .split_once(" — ")
-        .or_else(|| stem.split_once(" - "))
-        .unwrap_or(("На устройстве", &stem));
-    let mut track = crate::api::parse_track(&json!({"id":id,"title":title,"artists":[]}))?;
-    track.artists = artist.into();
-    track.local = Some(Arc::new(p.to_owned()));
-    Some(track)
 }
 
 fn id(v: &Value) -> Option<String> {
@@ -378,6 +309,17 @@ pub(super) fn bind(app: &App<'_>) {
 
 impl Ctx {
     pub(super) fn library_open(self: &Rc<Self>, tab: i32) {
+        if tab == 0 {
+            self.library_open(-1);
+            let ui = self.ui();
+            let app = ui.global::<App>();
+            app.set_menu_open(false);
+            app.set_account_open(false);
+            app.set_eq_open(false);
+            app.set_fullscreen(false);
+            self.navigate(Page::Downloads, None, !app.get_logged_out());
+            return;
+        }
         let ui = self.ui();
         let app = ui.global::<App>();
         if tab > 0 && app.get_logged_out() {
@@ -412,7 +354,7 @@ impl Ctx {
         app.set_menu_open(false);
         app.set_account_open(false);
         app.set_eq_open(false);
-        if from_search || matches!(tab, 0 | 1 | 3 | 5) {
+        if from_search || matches!(tab, 1 | 3 | 5) {
             self.library_action("search")
         }
     }
@@ -434,7 +376,6 @@ impl Ctx {
         app.set_library_next((lib.page + 1) * PAGE < lib.rows.len());
         let message = if lib.rows.is_empty() {
             match app.get_library_tab() {
-                0 => "Файлов нет. Проверьте папку загрузок",
                 1 => "Клипов не найдено",
                 2 => "Яндекс не предложил волну. Измените описание",
                 _ => "Нет результатов",
@@ -465,24 +406,10 @@ impl Ctx {
         if !app.get_library_open() {
             return;
         }
-        if action == "cancel" {
-            self.st
-                .borrow()
-                .library
-                .cancel
-                .store(true, Ordering::Release);
-            app.set_downloads_status("Останавливаем после текущего файла…".into());
-            return;
-        }
         if app.get_library_busy() {
             return;
         }
         match action {
-            "folder" => {
-                self.setting("download-dir");
-                self.library_open(0);
-                return;
-            }
             "next" | "prev" => {
                 let mut st = self.st.borrow_mut();
                 let lib = &mut st.library;
@@ -513,14 +440,14 @@ impl Ctx {
             return;
         }
         let token = Arc::new(AtomicBool::new(false));
-        let (net, dir, genre) = {
+        let (net, genre) = {
             let mut st = self.st.borrow_mut();
             st.library.token.store(true, Ordering::Release);
             st.library.token = token.clone();
             st.library.page = 0;
             st.library.query = query.clone();
             st.library.rows.clear();
-            (st.net.clone(), music_dir(&st.cfg), st.library.genre.clone())
+            (st.net.clone(), st.library.genre.clone())
         };
         app.set_clip_collection(tab == 1 && query.is_empty());
         app.set_library_message("Загрузка…".into());
@@ -529,9 +456,7 @@ impl Ctx {
         app.set_library_prev(false);
         app.set_library_busy(true);
         let work = move || {
-            let result = if tab == 0 {
-                scan(&dir, &query, &token)
-            } else if let Some(net) = &net {
+            let result = if let Some(net) = &net {
                 fetch(net, tab, &query, &genre, &token)
             } else {
                 Err("Войдите в аккаунт".into())
@@ -544,7 +469,7 @@ impl Ctx {
                     let ui = c.ui();
                     let app = ui.global::<App>();
                     app.set_library_busy(false);
-                    if tab != 0 && !net.as_ref().is_some_and(|n| c.current_session(n)) {
+                    if !net.as_ref().is_some_and(|n| c.current_session(n)) {
                         c.library_open(-1);
                         return;
                     }
@@ -636,32 +561,6 @@ impl Ctx {
             return;
         };
         match &row.action {
-            Action::File(_) => {
-                let tracks: Arc<[Track]> = lib
-                    .rows
-                    .iter()
-                    .filter_map(|r| {
-                        if let Action::File(p) = &r.action {
-                            local_track(p)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                drop(st);
-                self.player.send(Cmd::PlayList {
-                    source: Source::List {
-                        kind: ListKind::Tracks,
-                        id: "local".into(),
-                        title: "Скачанное".into(),
-                    },
-                    tracks,
-                    start: index,
-                    selected: true,
-                    after: After::Loop,
-                });
-                self.start();
-            }
             Action::Wave(seeds) => {
                 let source = Source::Wheel {
                     seeds: seeds.clone(),
@@ -769,32 +668,6 @@ impl Ctx {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn scan_ignores_links_empty_files_and_hidden_items() {
-        let d = tempfile::tempdir().unwrap();
-        let base = d.path();
-        std::fs::create_dir(base.join("folder")).unwrap();
-        let file = base.join("folder/Artist — Track.MP3");
-        std::fs::write(&file, b"file").unwrap();
-        for name in [".extra.wav", "notes.txt", "song.mp3.part"] {
-            std::fs::write(base.join(name), b"x").unwrap();
-        }
-        std::fs::write(base.join("empty.flac"), []).unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&file, base.join("link.mp3")).unwrap();
-        let stop = AtomicBool::new(false);
-        assert_eq!(scan(base, "", &stop).unwrap().len(), 1);
-        assert_eq!(scan(base, "ARTIST", &stop).unwrap().len(), 1);
-        assert!(scan(base, "nothing", &stop).unwrap().is_empty());
-        let t = local_track(&file).unwrap();
-        assert_eq!(t.artists, "Artist");
-        assert_eq!(t.title, "Track");
-        assert!(t.id.starts_with("local-"));
-        assert!(!t.id.contains("Artist"));
-        stop.store(true, Ordering::Release);
-        assert!(scan(base, "", &stop).is_err());
-    }
 
     #[test]
     fn nested_clips_waves_and_unavailable_entries() {

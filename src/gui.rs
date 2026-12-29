@@ -3,6 +3,7 @@
 slint::include_modules!();
 
 mod library;
+mod downloads;
 mod history_ui;
 mod landing_ui;
 mod multivibe;
@@ -138,6 +139,7 @@ struct State {
     trailer: Option<Trailer>,
     downloading: bool,
     library: library::State,
+    downloads: downloads::State,
 }
 
 /// Трейлер: треки звучат по 12,5 с с середины, потом следующий.
@@ -444,10 +446,10 @@ impl Ctx {
             }
             self.update_artist_current();
             app.set_cover(Image::default());
-            if let Some(url) = t.cover_url(self.size_for(96.0)) {
+            {
                 let weak = self.ui.clone();
                 let id = t.id.clone();
-                self.images.get(&url, self.size_for(96.0), move |img| {
+                self.images.track(&t, self.size_for(96.0), false, move |img| {
                     with_ctx(|c| {
                         if c.st.borrow().track_id.as_deref() == Some(id.as_str()) {
                             if let Some(ui) = weak.upgrade() {
@@ -765,6 +767,7 @@ impl Ctx {
                 self.refresh_list();
             }
             Page::Collection => self.refresh_collection(),
+            Page::Downloads => self.refresh_downloads(),
             Page::Settings => app.set_catalog_count(crate::anticensor::count() as i32),
             Page::Search => {
                 self.refresh_search();
@@ -1096,6 +1099,9 @@ impl Ctx {
             liked: player.is_liked(&t.id),
             explicit: t.explicit,
             available: true,
+            local_album: if t.local.is_some() { t.album_title.as_str().into() } else { SharedString::new() },
+            local_format: t.local.as_ref().and_then(|p| p.extension()).and_then(|s| s.to_str())
+                .map(|s| SharedString::from(s.to_ascii_uppercase())).unwrap_or_default(),
             artist_names: ModelRc::from(Rc::new(VecModel::from(
                 t.artist_list.iter().map(|a| SharedString::from(a.name.as_str())).collect::<Vec<_>>(),
             ))),
@@ -2187,12 +2193,22 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
             trailer: None,
             downloading: false,
             library: Default::default(),
+            downloads: Default::default(),
         }),
     });
     CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
 
     let p = player.clone();
     app.on_play_pause(move || {
+        let downloads = CTX.with(|c| c.borrow().as_ref().is_some_and(|c| {
+            let ui = c.ui();
+            let app = ui.global::<App>();
+            app.get_page() == Page::Downloads && !app.get_has_track()
+        }));
+        if downloads {
+            with_ctx(|c| c.download_pick(0, "all"));
+            return;
+        }
         let started = CTX.with(|c| c.borrow().as_ref().map(|c| c.st.borrow().started)).unwrap_or(true);
         if started {
             p.send(Cmd::PlayPause);
@@ -3710,6 +3726,10 @@ impl Ctx {
                 });
             }
             "download-dir" => {
+                if self.st.borrow().downloading {
+                    self.toast("Сначала остановите скачивание");
+                    return;
+                }
                 let cur = music_dir(&self.st.borrow().cfg).display().to_string();
                 let Some(dir) = sys::pick_folder(ui.window(), &crate::i18n::tr("Папка для скачивания"), &cur) else { return };
                 app.set_download_dir(dir.clone().into());
@@ -4277,10 +4297,9 @@ impl Ctx {
     fn load_cover_big(self: &Rc<Self>) {
         let Some(t) = self.player.state().track else { return };
         let size = self.size_for(400.0);
-        let Some(url) = t.cover_url(size) else { return };
         let w = self.ui.clone();
         let id = t.id.clone();
-        self.images.get(&url, size, move |img| {
+        self.images.track(&t, size, false, move |img| {
             with_ctx(|c| {
                 if c.st.borrow().track_id.as_deref() == Some(id.as_str()) {
                     if let Some(ui) = w.upgrade() {
@@ -4596,6 +4615,10 @@ impl Ctx {
         let app = ui.global::<App>();
         let mut st = self.st.borrow_mut();
         match page {
+            Page::Downloads => {
+                drop(st);
+                self.leave_downloads();
+            }
             Page::List => {
                 st.list_shown = None;
                 app.set_familiar_albums(ModelRc::default());
@@ -4865,7 +4888,7 @@ impl Ctx {
                 let app = ui.global::<App>();
                 app.set_transfer_active(false);
                 app.set_downloads_status(format!("Сохранено {ok} из {total} · ошибок {failed}").into());
-                if app.get_library_open() && app.get_library_tab() == 0 { c.library_open(0); }
+                if app.get_page() == Page::Downloads { c.refresh_downloads(); }
             }));
         });
     }
@@ -5195,6 +5218,7 @@ fn register_extra(app: &App) {
     });
     app.on_menu_action(|id| with_ctx(|c| c.menu_action(&id)));
     library::bind(app);
+    downloads::bind(app);
     app.on_login_start(|| with_ctx(|c| c.login_or_retry()));
     app.on_list_open_artist(|i| {
         with_ctx(|c| {
@@ -5246,7 +5270,12 @@ fn register_extra(app: &App) {
     });
     app.on_open_current_album(|| {
         with_ctx(|c| {
-            if let Some(a) = c.player.state().track.and_then(|t| t.album_id) {
+            let track = c.player.state().track;
+            if track.as_ref().is_some_and(|t| t.local.is_some()) {
+                c.library_open(0);
+                return;
+            }
+            if let Some(a) = track.and_then(|t| t.album_id) {
                 c.ui().global::<App>().set_fullscreen(false);
                 c.navigate(Page::List, Some(format!("album:{a}")), true);
             }

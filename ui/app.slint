@@ -3,6 +3,7 @@
 import { Theme } from "theme.slint";
 import { Icons, Icon, IconButton, CircleButton, PillButton, Cover, Shimmer, Fade } from "widgets.slint";
 import { Library } from "library.slint";
+import { DownloadsPage } from "downloads.slint";
 import { Navbar } from "navbar.slint";
 import { QuickActions } from "quick-actions.slint";
 import { PlayerBar, MiniPlayer } from "playerbar.slint";
@@ -85,6 +86,7 @@ export component AppWindow inherits Window {
     background: Theme.background-color-primary-enabled-basic;
 
     property <bool> new-vibe: App.page == Page.wave;
+    property <bool> offline: App.logged-out && App.page == Page.downloads;
     out property <bool> can-show-star-prompt: !App.library-open && App.project-repository != "" && App.update-version == "" && App.toast == ""
         && !App.logged-out && !App.mini && !App.fullscreen && !App.quick-open && !App.cover-open
         && !App.menu-open && !App.account-open && !App.eq-open && !App.about-open
@@ -112,7 +114,7 @@ export component AppWindow inherits Window {
             App.vibe-stops[12] 54%, App.vibe-stops[13] 60%, App.vibe-stops[14] 67%, App.vibe-stops[15] 75%);
     }
     navbar := Navbar {
-        visible: !App.mini;
+        visible: !App.mini && !root.offline;
         x: pad;
         y: App.macos ? 36px : top - 16px;
         width: navbar-w;
@@ -121,7 +123,7 @@ export component AppWindow inherits Window {
 
     content := Rectangle {
         visible: !App.mini;
-        x: pad + navbar-w + gap;
+        x: root.offline ? pad : pad + navbar-w + gap;
         y: new-vibe ? (App.macos ? 0px : 20px) : top;
         width: parent.width - self.x - pad-r;
         height: new-vibe ? parent.height - self.y : parent.height - top - pad-r - (bar-h > 0 ? bar-h + gap : 0px);
@@ -132,6 +134,7 @@ export component AppWindow inherits Window {
         // На волне пятно выходит за край контента: обрезка дала бы видимую границу.
         clip: !new-vibe;
 
+        if App.page == Page.downloads: Fade { rise: 8px; DownloadsPage { } }
         if App.page == Page.list: Fade { rise: 8px; ListPage { } }
         if App.page == Page.collection: Fade { rise: 8px; CollectionPage { } }
         if App.page == Page.wave: Fade { rise: 8px; WavePage { } }
@@ -143,7 +146,7 @@ export component AppWindow inherits Window {
         if App.page == Page.trends || App.page == Page.concerts || App.page == Page.nonmusic: Fade { rise: 8px; LandingPage { } }
         if App.page == Page.chart: Fade { rise: 8px; ChartPage { } }
         if App.page == Page.history: Fade { rise: 8px; HistoryPage { } }
-        if App.page != Page.list && App.page != Page.collection && App.page != Page.wave && App.page != Page.search && App.page != Page.artist && App.page != Page.artists && App.page != Page.settings && App.page != Page.grid && App.page != Page.trends && App.page != Page.concerts && App.page != Page.nonmusic && App.page != Page.chart && App.page != Page.history: Text {
+        if App.page != Page.list && App.page != Page.collection && App.page != Page.wave && App.page != Page.search && App.page != Page.artist && App.page != Page.artists && App.page != Page.settings && App.page != Page.grid && App.page != Page.trends && App.page != Page.concerts && App.page != Page.nonmusic && App.page != Page.chart && App.page != Page.history && App.page != Page.downloads: Text {
             text: T.t("Раздел в разработке");
             color: Theme.controls-color-primary-text-enabled;
             font-size: Theme.font-size-headline-xs;
@@ -247,7 +250,7 @@ export component AppWindow inherits Window {
 
     if App.about-open: AboutDialog { }
 
-    if App.logged-out: LoginScreen {
+    if App.logged-out && !root.offline: LoginScreen {
         x: 0;
         y: 0;
         width: parent.width;

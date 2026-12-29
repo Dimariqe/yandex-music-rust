@@ -84,7 +84,7 @@ component QueueRow inherits Rectangle {
         font-weight: 500;
         color: #ffffff80;
     }
-    if current: Icon {
+    if current && !App.local-track: Icon {
         x: parent.width - 92px;
         y: 18px;
         source: App.liked ? Icons.liked-small : Icons.like-small;
@@ -174,7 +174,7 @@ component Poster inherits Rectangle {
                 ink: App.fs-mode == 2 ? #ffffff : #ffffff80;
                 clicked => { App.fs-mode = App.fs-mode == 2 ? 0 : 2; }
             }
-            RoundButton { x: 320px; y: 320px; icon: App.liked ? Icons.liked-m : Icons.like-m; clicked => { App.like(); } }
+            if !App.local-track: RoundButton { x: 320px; y: 320px; icon: App.liked ? Icons.liked-m : Icons.like-m; clicked => { App.like(); } }
         }
         }
     }
@@ -202,7 +202,15 @@ component Poster inherits Rectangle {
         }
         if App.track-explicit: ExplicitMark { y: 0; size: 24px; ink: #ffffff80; }
     }
-    ArtistLinks {
+    if App.local-track: Text {
+        y: 448px; x: 0;
+        width: parent.width; height: 24px;
+        text: App.artists; color: #ffffff80;
+        font-size: Theme.font-size-label-l;
+        horizontal-alignment: center;
+        overflow: elide;
+    }
+    if !App.local-track: ArtistLinks {
         y: 448px;
         width: min(self.content-width, parent.width);
         x: (parent.width - self.width) / 2;

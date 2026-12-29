@@ -10,7 +10,7 @@ component NavLink inherits Rectangle {
     in property <string> text;
     in property <Page> page;
     in property <bool> downloads;
-    property <bool> selected: downloads ? App.library-open : App.page == page;
+    property <bool> selected: downloads ? App.page == Page.downloads : App.page == page;
     accessible-role: button;
     accessible-label: root.text;
     accessible-enabled: !App.logged-out && !App.mini && !App.fullscreen;

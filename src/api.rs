@@ -49,7 +49,7 @@ struct PlaylistSlot {
     album: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Track {
     pub local: Option<std::sync::Arc<std::path::PathBuf>>,
     pub queue_index: Option<usize>,
@@ -80,6 +80,17 @@ pub struct Track {
 }
 
 impl Track {
+    pub(crate) fn on_device(path: std::path::PathBuf, title: String, artists: String) -> Self {
+        use sha2::{Digest, Sha256};
+        Self {
+            id: format!("local-{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes())),
+            local: Some(std::sync::Arc::new(path)),
+            title,
+            artists,
+            ..Default::default()
+        }
+    }
+
     /// "trackId:albumId" — такой формат ждут лайки и фидбек волны.
     pub fn full_id(&self) -> String {
         match &self.album_id {

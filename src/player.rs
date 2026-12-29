@@ -1036,6 +1036,7 @@ impl Engine {
     /// Фидбек волне. Пропуск, дизлайк и «дослушал» при `defer` ждут следующего запроса треков
     /// и уходят вместе с ним, как у оригинала; «назад» он отправляет сразу.
     fn send_feedback(&mut self, kind: &'static str, track: Option<&Track>, played: Option<f64>, defer: bool) {
+        if track.is_some_and(|t| t.local.is_some()) { return; }
         let Some(station) = self.source.station().map(String::from) else { return };
         let Some(api) = self.api.clone() else { return };
         if self.session.is_empty() && kind == "radioStarted" {
@@ -1215,7 +1216,7 @@ impl Engine {
     /// что заиграл после него. Всю историю оригинал туда не кладёт.
     fn rotor_queue(&self) -> Vec<String> {
         let mut q: Vec<String> = self.history.last().filter(|t| !t.batch_id.is_empty()).map(|t| t.full_id()).into_iter().collect();
-        if let Some(c) = &self.current {
+        if let Some(c) = self.current.as_ref().filter(|t| t.local.is_none()) {
             q.push(c.full_id());
         }
         q.extend(self.filtered_cursor.iter().cloned());
@@ -2137,7 +2138,7 @@ impl Engine {
 
     fn record_wave_play(&mut self) {
         if self.recorded_current || !self.loaded || self.paused || self.list.is_some() || self.source.private_wave() { return; }
-        if let Some(track) = self.current.as_ref().filter(|t| !t.user_requested) {
+        if let Some(track) = self.current.as_ref().filter(|t| !t.user_requested && t.local.is_none()) {
             self.recorded_current = true;
             if let Err(error) = self.wave_history.record(&track.id, crate::config::now_secs()) {
                 self.error(format!("Не удалось сохранить историю Волны: {error}"));
@@ -3285,6 +3286,26 @@ mod tests {
         assert_eq!(e.speed,1.25);
         e.cmd(Cmd::Speed(1.0));
         assert_eq!(e.health.speed,1.0);
+    }
+
+    #[test]
+    fn local_tracks_in_the_wave_queue_stay_on_device() {
+        let mut engine = test_engine();
+        engine.api = Some(Api::new(""));
+        engine.session = "fixture".into();
+        let track = Track::on_device("library/test.mp3".into(), "Test".into(), "Artist".into());
+        engine.current = Some(track.clone());
+        assert!(engine.rotor_queue().is_empty());
+        engine.feedback("skip", Some(&track), Some(1.0));
+        assert!(engine.deferred.is_empty());
+        engine.begin_listen(&track, false);
+        assert!(engine.listen.is_none());
+        let next = test_song(7);
+        engine.current = Some(next.clone());
+        assert_eq!(engine.rotor_queue(), [next.full_id()]);
+        engine.feedback("skip", Some(&next), Some(1.0));
+        assert_eq!(engine.deferred.len(), 1);
+        engine.deferred.clear();
     }
 
     fn test_engine() -> Engine {

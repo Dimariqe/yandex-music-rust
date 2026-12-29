@@ -17,7 +17,14 @@ const TRIMMED: [usize; 2] = [10 << 20, 4 << 20];
 const WORKERS: usize = 4;
 
 /// (адрес, размер, можно отменить при уходе со страницы)
-type Queue = Arc<(Mutex<Vec<(String, u32, bool)>>, Condvar)>;
+struct Request {
+    key: String,
+    px: u32,
+    cancel: bool,
+    file: Option<Arc<std::path::PathBuf>>,
+}
+
+type Queue = Arc<(Mutex<Vec<Request>>, Condvar)>;
 type Waiter = (bool, Box<dyn FnOnce(&Image)>);
 
 struct Entry {
@@ -57,18 +64,32 @@ fn decode(bytes: &[u8], px: u32) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
 fn worker(http: Client, queue: Queue) {
     let mut turns=0u8;
     loop {
-        let (url, px) = {
+        let Request { key: url, px, file, .. } = {
             let (lock, cv) = &*queue;
             let mut q = lock.lock().unwrap();
             while q.is_empty() {
                 q = cv.wait(q).unwrap();
             }
             turns=turns.wrapping_add(1);
-            let (url,px,_)=if turns.is_multiple_of(8){q.remove(0)}else{q.pop().unwrap()};
-            (url, px)
+            if turns.is_multiple_of(8) { q.remove(0) } else { q.pop().unwrap() }
         };
-        let src = url.rsplit_once('#').map_or(url.as_str(), |(u, _)| u);
-        let buf = http
+        let buf = match file {
+            Some(path) => crate::downloads::artwork(&path).and_then(|bytes| decode(&bytes, px)),
+            None => fetch_cover(&http, &url, px),
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            CURRENT.with(|c| {
+                if let Some(images) = c.borrow().as_ref() {
+                    images.done(url, buf);
+                }
+            })
+        });
+    }
+}
+
+fn fetch_cover(http: &Client, url: &str, px: u32) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
+    let src = url.rsplit_once('#').map_or(url, |(u, _)| u);
+    http
             .get(src)
             .send()
             .and_then(|r| r.error_for_status())
@@ -82,15 +103,7 @@ fn worker(http: Client, queue: Queue) {
                 r.take(CAP+1).read_to_end(&mut bytes).ok()?;
                 if bytes.len() as u64>CAP{return None;}
                 decode(&bytes,px)
-            });
-        let _ = slint::invoke_from_event_loop(move || {
-            CURRENT.with(|c| {
-                if let Some(images) = c.borrow().as_ref() {
-                    images.done(url, buf);
-                }
             })
-        });
-    }
 }
 
 impl Images {
@@ -116,7 +129,19 @@ impl Images {
         self.request(url, px, true, f)
     }
 
+    pub fn track(&self, track: &crate::api::Track, px: u32, cancellable: bool, f: impl FnOnce(&Image) + 'static) {
+        if let Some(path) = track.local.as_ref() {
+            self.enqueue(&format!("disk:{}", track.id), px, cancellable, Some(path.clone()), f);
+        } else if let Some(url) = track.cover_url(px) {
+            self.request(&url, px, cancellable, f);
+        }
+    }
+
     fn request(&self, url: &str, px: u32, cancellable: bool, f: impl FnOnce(&Image) + 'static) {
+        self.enqueue(url, px, cancellable, None, f);
+    }
+
+    fn enqueue(&self, url: &str, px: u32, cancellable: bool, file: Option<Arc<std::path::PathBuf>>, f: impl FnOnce(&Image) + 'static) {
         if url.trim_start_matches("https://").is_empty() {
             return;
         }
@@ -140,18 +165,18 @@ impl Images {
         if first {
             let mut queue=lock.lock().unwrap();
             if queue.len()>=1024 {
-                if let Some(idx)=queue.iter().position(|v|v.2) {
+                if let Some(idx)=queue.iter().position(|v|v.cancel) {
                     let dropped=queue.remove(idx);
-                    self.inner.borrow_mut().waiting.remove(&dropped.0);
+                    self.inner.borrow_mut().waiting.remove(&dropped.key);
                 } else if cancellable {
                     self.inner.borrow_mut().waiting.remove(url);
                     return;
                 }
             }
-            queue.push((url.to_string(),px,cancellable));
+            queue.push(Request { key: url.to_string(), px, cancel: cancellable, file });
             cv.notify_one();
         } else if !cancellable {
-            if let Some(entry)=lock.lock().unwrap().iter_mut().find(|e|e.0==url){entry.2=false;}
+            if let Some(entry)=lock.lock().unwrap().iter_mut().find(|e|e.key==url){entry.cancel=false;}
         }
     }
 
@@ -159,8 +184,8 @@ impl Images {
     pub fn cancel_pending(&self) {
         let (lock, _) = &*self.queue;
         let mut q = lock.lock().unwrap();
-        let dropped: Vec<String> = q.iter().filter(|e| e.2).map(|e| e.0.clone()).collect();
-        q.retain(|e| !e.2);
+        let dropped: Vec<String> = q.iter().filter(|e| e.cancel).map(|e| e.key.clone()).collect();
+        q.retain(|e| !e.cancel);
         drop(q);
         let mut inner = self.inner.borrow_mut();
         for group in inner.waiting.values_mut(){group.retain(|(cancel,_)| !cancel);}

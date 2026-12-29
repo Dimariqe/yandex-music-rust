@@ -245,30 +245,51 @@ fn windows_wave_renders_continuously_and_accepts_native_mouse_clicks() {
 #[test]
 fn offline_library_accepts_clicks_above_login_on_desktop() {
     i_slint_backend_testing::init_no_event_loop();
-    for (mac,win) in [(true,false),(false,true),(false,false)] {
-        let ui=AppWindow::new().unwrap();
-        let app=ui.global::<App>();
-        app.set_macos(mac);
-        app.set_windows(win);
-        app.set_motion(false);
-        app.set_logged_out(true);
-        app.set_library_open(true);
-        app.set_library_tab(0);
-        app.set_library_rows(ModelRc::from(Rc::new(VecModel::from(vec![SharedString::from("A.wav"),SharedString::from("B.wav")]))));
-        let clicked=Rc::new(Cell::new(-1));
-        let result=clicked.clone();
-        app.on_library_pick(move |i,_| result.set(i));
-        ui.window().set_size(slint::LogicalSize::new(960.0,640.0));
-        ui.show().unwrap();
-        i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(1));
-        slint::platform::update_timers_and_animations();
-        for i in 0..2 {
-            let position=slint::LogicalPosition::new(245.0,218.0+i as f32*48.0);
-            ui.window().dispatch_event(WindowEvent::PointerMoved{position});
-            ui.window().dispatch_event(WindowEvent::PointerPressed{position,button:PointerEventButton::Left});
-            ui.window().dispatch_event(WindowEvent::PointerReleased{position,button:PointerEventButton::Left});
-            assert_eq!(clicked.get(),i,"mac={mac} windows={win}");
+    for (mac, win) in [(true, false), (false, true), (false, false)] {
+        for offline in [true, false] {
+            let ui = AppWindow::new().unwrap();
+            let app = ui.global::<App>();
+            app.set_macos(mac);
+            app.set_windows(win);
+            app.set_motion(false);
+            app.set_logged_out(offline);
+            app.set_page(Page::Downloads);
+            app.set_downloads(ModelRc::from(Rc::new(VecModel::from(
+                (0..120).map(|i| TrackItem {
+                    id: format!("local-{i}").into(),
+                    title: format!("Запись {i}").into(),
+                    available: true,
+                    ..Default::default()
+                }).collect::<Vec<_>>(),
+            ))));
+            let clicked = Rc::new(RefCell::new(Vec::new()));
+            let result = clicked.clone();
+            app.on_download_pick(move |i, action| result.borrow_mut().push((i, action.to_string())));
+            ui.window().set_size(slint::LogicalSize::new(960.0, 640.0));
+            ui.show().unwrap();
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(1));
+            slint::platform::update_timers_and_animations();
+            let top = if mac { 12.0 } else { 32.0 };
+            let x = if offline { 245.0 } else { 387.0 };
+            let click = |x, y| {
+                let position = slint::LogicalPosition::new(x, y);
+                let button = PointerEventButton::Left;
+                ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+                ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+                ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+            };
+            for i in 0..2 {
+                click(x, top + 182.0 + i as f32 * 56.0);
+                assert_eq!(clicked.take(), [(i, "play".into())], "mac={mac} windows={win} offline={offline}");
+            }
+            app.set_has_track(true);
+            app.set_transfer_active(true);
+            slint::platform::update_timers_and_animations();
+            click(x, top + 232.0);
+            click(800.0, top + 232.0);
+            click(888.0, top + 232.0);
+            assert_eq!(clicked.take(), [(0, "play".into()), (0, "next".into()), (0, "folder".into())]);
+            ui.hide().unwrap();
         }
-        ui.hide().unwrap();
     }
 }
