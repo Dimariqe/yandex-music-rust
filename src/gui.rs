@@ -411,6 +411,8 @@ impl Ctx {
         self.sync_lyric_timer(showing_lyrics && s.playing && visible);
         let Some(t) = s.track.filter(|_| started) else {
             self.st.borrow_mut().track_id=None;
+            app.set_list_current(-1);
+            app.set_ar_current(-1);
             if !app.get_track_id().is_empty() {
                 self.set_player_artwork(None);
             }
@@ -462,8 +464,11 @@ impl Ctx {
                 app.set_accent(Color::from_rgb_u8(255, 255, 0));
             }
             self.set_player_artwork(Some(&t));
-            self.update_artist_current();
-            self.update_list_current();
+        }
+        match app.get_page() {
+            Page::List => self.show_list_current(&s.source, Some(&t)),
+            Page::Artist => self.show_artist_current(&s.source, Some(&t)),
+            _ => {}
         }
     }
 
@@ -738,7 +743,7 @@ impl Ctx {
                     || history.iter().any(|(page, key)| *page == Page::Grid && key.as_ref() == Some(name))
             });
         }
-        if page != Page::List {
+        if from != page {
             self.images.cancel_pending();
         }
         app.set_page(page);
@@ -764,6 +769,7 @@ impl Ctx {
                         st.list_shown = None;
                         drop(st);
                         self.tracks.clear();
+                        app.set_list_current(-1);
                         app.set_familiar_albums(ModelRc::default());
                         app.set_list_filter(SharedString::new());
                         app.set_list_edit(0);
@@ -1005,11 +1011,13 @@ impl Ctx {
     fn show_collection(self: &Rc<Self>, c: &Collection) {
         let ui = self.ui();
         let app = ui.global::<App>();
+        self.images.cancel_pending();
+        app.set_likes_cover(Image::default());
         app.set_likes_subtitle(tracks_word(c.likes_count).into());
         if let Some(uri) = &c.likes_cover {
             let size = self.size_for(58.0);
             let w = self.ui.clone();
-            self.images.get(&crate::api::pic(uri, size), size, move |img| {
+            self.images.get_cancellable(&crate::api::pic(uri, size), size, move |img| {
                 if let Some(ui) = w.upgrade() {
                     ui.global::<App>().set_likes_cover(img.clone());
                 }
@@ -1158,6 +1166,8 @@ impl Ctx {
     fn show_list_header(self: &Rc<Self>, l: &ListData) {
         let ui = self.ui();
         let app = ui.global::<App>();
+        self.images.cancel_pending();
+        app.set_list_cover(Image::default());
         let soft = |c: [u8; 3]| Color::from_argb_u8(38, c[0], c[1], c[2]);
         app.set_list_desc(SharedString::new());
         app.set_list_year(SharedString::new());
@@ -1173,8 +1183,8 @@ impl Ctx {
                 app.set_list_meta(app.get_login());
                 app.set_list_tint(Color::from_rgb_u8(217, 217, 217));
             }
-            ListKind::Artist => {
-                let familiar = self.st.borrow().list_key.as_ref().is_some_and(|k| k.starts_with("familiar:"));
+            ListKind::Artist | ListKind::Familiar => {
+                let familiar = l.kind == ListKind::Familiar;
                 app.set_list_kind(if familiar { "familiar" } else { "artist" }.into());
                 app.set_list_kind_label(crate::i18n::tr(if familiar { "Знакомое вам" } else { "Популярные треки" }).into());
                 app.set_familiar_albums(self.card_model("familiar-albums", &l.familiar_albums, 160.0));
@@ -1200,7 +1210,7 @@ impl Ctx {
                 if let Some(uri) = a.and_then(|a| a.artist_cover.clone()) {
                     let size = self.size_for(20.0);
                     let w = self.ui.clone();
-                    self.images.get(&crate::api::pic(&uri, size), size, move |img| {
+                    self.images.get_cancellable(&crate::api::pic(&uri, size), size, move |img| {
                         if let Some(ui) = w.upgrade() {
                             ui.global::<App>().set_list_artist_cover(img.clone());
                         }
@@ -1251,7 +1261,7 @@ impl Ctx {
             let size = self.size_for(204.0);
             let weak = self.ui.clone();
             let key = self.st.borrow().list_key.clone();
-            self.images.get(&crate::api::pic(uri, size), size, move |img| {
+            self.images.get_cancellable(&crate::api::pic(uri, size), size, move |img| {
                 with_ctx(|c| {
                     if c.st.borrow().list_key == key {
                         if let Some(ui) = weak.upgrade() {
@@ -1268,7 +1278,11 @@ impl Ctx {
     }
 
     fn apply_filter(self: &Rc<Self>) {
-        self.tracks.set_query(&self.ui().global::<App>().get_list_filter());
+        let ui = self.ui();
+        let app = ui.global::<App>();
+        self.images.keep_rows(0..0);
+        self.tracks.set_query(&app.get_list_filter());
+        app.set_list_revision(app.get_list_revision().wrapping_add(1));
         self.update_list_current();
     }
 
@@ -1288,42 +1302,53 @@ impl Ctx {
         }
     }
 
-    fn update_list_current(&self) {
-        let ui = self.ui();
-        let app = ui.global::<App>();
-        let s = self.player.state();
-        let cur = (|| {
-            let data = self.list()?;
-            let Data::List(l) = &*data else { return None };
-            let Source::List { id, .. } = &s.source else { return None };
-            if *id != Self::list_id(l) {
-                return None;
-            }
-            let tid = &s.track.as_ref()?.id;
-            self.tracks.position(tid)
-        })();
-        app.set_list_current(cur.map(|i| i as i32).unwrap_or(-1));
+    fn current_list_row(&self, list: &ListData, source: &Source, track: Option<&Track>) -> Option<usize> {
+        let Source::List { kind, id, .. } = source else { return None };
+        let track = track?;
+        if *kind != list.kind || *id != Self::list_id(list) {
+            return None;
+        }
+        self.tracks.position(track)
     }
 
-    fn request_cover(self: &Rc<Self>, i: usize) {
-        let Some(row) = self.tracks.row_data(i) else { return };
-        if row.cover.size().width > 0 {
-            return;
-        }
-        let Some(t) = self.view_track(i) else { return };
-        let size = self.size_for(40.0);
-        let Some(url) = t.cover_url(size) else { return };
-        let model = self.tracks.clone();
-        self.images.get_cancellable(&url, size, move |img| {
-            with_ctx(|c| {
-                if c.view_track(i).is_some_and(|x| x.id == t.id) {
-                    if let Some(mut row) = model.row_data(i) {
-                        row.cover = img.clone();
-                        model.set_row_data(i, row);
-                    }
-                }
-            })
+    fn show_list_current(&self, source: &Source, track: Option<&Track>) {
+        let cur = self.list().and_then(|data| {
+            let Data::List(list) = &*data else { return None };
+            self.current_list_row(list, source, track)
         });
+        let ui = self.ui();
+        let app = ui.global::<App>();
+        let index = cur.map_or(-1, |i| i as i32);
+        if app.get_list_current() != index { app.set_list_current(index); }
+    }
+
+    fn update_list_current(&self) {
+        let s = self.player.state();
+        self.show_list_current(&s.source, s.track.as_ref());
+    }
+
+    fn visible_list(&self, first: i32, last: i32) {
+        if self.ui().global::<App>().get_page() != Page::List { return; }
+        let Some(data) = self.list() else { return };
+        let Data::List(list) = &*data else { return };
+        let start = first.max(0) as usize;
+        let end = (last.max(first).max(0) as usize).min(self.tracks.row_count());
+        self.images.keep_rows(start..end);
+        let size = self.size_for(40.0);
+        for i in start..end {
+            let Some(row) = self.tracks.row_data(i) else { continue };
+            if row.cover.size().width > 0 { continue; }
+            let Some(track) = self.tracks.index(i).and_then(|idx| list.tracks.get(idx)) else { continue };
+            let Some(url) = track.cover_url(size) else { continue };
+            let model = self.tracks.clone();
+            let id = row.id;
+            self.images.row(i, &url, size, move |img| {
+                if let Some(mut row) = model.row_data(i).filter(|r| r.id == id) {
+                    row.cover = img.clone();
+                    model.set_row_data(i, row);
+                }
+            });
+        }
     }
 
     fn request_list(self: &Rc<Self>, key: String, selected: Option<String>) {
@@ -1368,14 +1393,14 @@ impl Ctx {
         let i = row.max(0) as usize;
         let Some(data) = self.list() else { return };
         let Data::List(l) = &*data else { return };
-        if l.tracks.is_empty() {
-            return;
+        let Some(start) = self.tracks.index(i) else { return };
+        if row >= 0 {
+            let s = self.player.state();
+            if self.current_list_row(l, &s.source, s.track.as_ref()) == Some(i) {
+                self.player.send(Cmd::PlayPause);
+                return;
+            }
         }
-        if row >= 0 && self.ui().global::<App>().get_list_current() == row {
-            self.player.send(Cmd::PlayPause);
-            return;
-        }
-        let start = self.tracks.index(i).unwrap_or(0);
         let wave = match (&l.playlist, &l.album, &l.artist) {
             (Some(p), _, _) => Source::Seed { station: p.seed(), header: "Моя волна по плейлисту".into(), title: p.title.clone() },
             (_, Some(a), _) => Source::Seed { station: format!("album:{}", a.id), header: "Моя волна по альбому".into(), title: a.title.clone() },
@@ -2400,7 +2425,7 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
             c.like(t);
         })
     });
-    app.on_request_cover(|i| with_ctx(|c| c.request_cover(i as usize)));
+    app.on_visible_list(|first, last| with_ctx(|c| c.visible_list(first, last)));
     app.on_filter_changed(|_| with_ctx(|c| c.apply_filter()));
 
     register_extra(&app);
@@ -3560,6 +3585,8 @@ impl Ctx {
                 }
                 self.st.borrow_mut().artist_shown = Some(data.clone());
                 let Data::Artist(a) = &*data else { return };
+                self.images.cancel_pending();
+                app.set_ar_cover(Image::default());
                 app.set_ar_name(a.name.clone().into());
                 app.set_ar_listeners(a.listeners.map(crate::net::listeners_word).unwrap_or_default().into());
                 app.set_ar_tint(a.color.map(|c| Color::from_argb_u8(178, c[0], c[1], c[2])).unwrap_or(Color::from_argb_u8(0, 0, 0, 0)));
@@ -3586,7 +3613,7 @@ impl Ctx {
                     let size = self.size_for(204.0);
                     let w = self.ui.clone();
                     let k = key.clone();
-                    self.images.get(&crate::api::pic(uri, size), size, move |img| {
+                    self.images.get_cancellable(&crate::api::pic(uri, size), size, move |img| {
                         with_ctx(|c| {
                             if c.st.borrow().artist_key.as_deref() == Some(k.as_str()) {
                                 if let Some(ui) = w.upgrade() {
@@ -3597,7 +3624,8 @@ impl Ctx {
                     });
                 }
                 self.st.borrow_mut().artist_tracks = a.popular.clone();
-                self.update_artist_current();
+                let s = self.player.state();
+                self.show_artist_current(&s.source, s.track.as_ref());
             }
         }
     }
@@ -3608,17 +3636,28 @@ impl Ctx {
         Some((a.id.clone(), a.name.clone()))
     }
 
-    fn update_artist_current(&self) {
-        let s = self.player.state();
-        let cur = s.track.as_ref().and_then(|t| self.st.borrow().artist_tracks.iter().position(|x| x.id == t.id));
-        self.ui().global::<App>().set_ar_current(cur.map(|i| i as i32).unwrap_or(-1));
+    fn artist_row(&self, source: &Source, track: Option<&Track>) -> Option<usize> {
+        let Source::List { kind: ListKind::Artist, id, .. } = source else { return None };
+        let track = track?;
+        let st = self.st.borrow();
+        let Data::Artist(artist) = st.artist_shown.as_deref()? else { return None };
+        if artist.id != *id { return None; }
+        st.artist_tracks.iter().position(|x| x.id == track.id)
+    }
+
+    fn show_artist_current(&self, source: &Source, track: Option<&Track>) {
+        let index = self.artist_row(source, track).map_or(-1, |i| i as i32);
+        let ui = self.ui();
+        let app = ui.global::<App>();
+        if app.get_ar_current() != index { app.set_ar_current(index); }
     }
 
     fn play_tracks(self: &Rc<Self>, tracks: Vec<Track>, start: usize, kind: ListKind, id: &str, title: &str) {
-        if tracks.is_empty() {
-            return;
-        }
-        if self.player.state().track.as_ref().map(|t| t.id.as_str()) == tracks.get(start).map(|t| t.id.as_str()) {
+        let Some(next) = tracks.get(start) else { return };
+        let s = self.player.state();
+        if matches!(&s.source, Source::List { kind: k, id: key, .. } if *k == kind && key == id)
+            && s.track.as_ref().is_some_and(|t| t.id == next.id && t.queue_index.is_none_or(|i| i == start))
+        {
             self.player.send(Cmd::PlayPause);
             return;
         }
@@ -4655,7 +4694,7 @@ impl Ctx {
             Source::List { kind, title, .. } => (
                 match kind {
                     ListKind::Album => "альбом",
-                    ListKind::Artist => "исполнитель",
+                    ListKind::Artist | ListKind::Familiar => "исполнитель",
                     _ => "плейлист",
                 }
                 .to_string(),
@@ -4786,6 +4825,7 @@ impl Ctx {
             Page::List => {
                 st.list_shown = None;
                 app.set_familiar_albums(ModelRc::default());
+                app.set_list_current(-1);
                 drop(st);
                 self.tracks.clear();
                 app.set_list_cover(Image::default());
@@ -5206,7 +5246,7 @@ fn register_extra(app: &App) {
     app.on_play_chart(|i| {
         with_ctx(|c| {
             let tracks = c.st.borrow().chart.clone();
-            c.play_tracks(tracks, i.max(0) as usize, ListKind::Playlist, "414787002:1076", "Чарт");
+            c.play_tracks(tracks, i as usize, ListKind::Playlist, "414787002:1076", "Чарт");
         })
     });
     app.on_like_chart(|i| {
@@ -5217,8 +5257,11 @@ fn register_extra(app: &App) {
     });
     app.on_play_result(|i| {
         with_ctx(|c| {
-            let Some(track) = c.st.borrow().results.get(i.max(0) as usize).cloned() else { return };
-            if c.player.state().track.as_ref().is_some_and(|current| current.id == track.id) {
+            let Some(track) = c.st.borrow().results.get(i as usize).cloned() else { return };
+            let s = c.player.state();
+            if s.source.station().and_then(|key| key.strip_prefix("track:")) == Some(track.id.as_str())
+                && s.track.as_ref().is_some_and(|current| current.id == track.id)
+            {
                 c.player.send(Cmd::PlayPause);
             } else {
                 c.player.send(Cmd::TrackWave(track));
@@ -5243,8 +5286,9 @@ fn register_extra(app: &App) {
     app.on_artist_play_track(|i| {
         with_ctx(|c| {
             let Some((id, _)) = c.current_artist() else { return };
-            let Some(track) = c.st.borrow().artist_tracks.get(i.max(0) as usize).cloned() else { return };
-            if c.player.state().track.as_ref().is_some_and(|current| current.id == track.id) {
+            let Some(track) = c.st.borrow().artist_tracks.get(i as usize).cloned() else { return };
+            let s = c.player.state();
+            if c.artist_row(&s.source, s.track.as_ref()) == Some(i as usize) {
                 c.player.send(Cmd::PlayPause);
             } else {
                 c.request_list(format!("artist-tracks:{id}"), Some(track.id));

@@ -73,7 +73,15 @@ export component ListPage inherits Rectangle {
     flick := Flickable {
         content-height: rows-y + App.tracks.length * row-h + (album && App.list-label != "" ? 80px : 32px);
         property <int> first: max(0, floor((-self.content-y - rows-y) / row-h));
-        property <int> shown-rows: min(App.tracks.length - first, ceil(self.height / row-h) + 2);
+        property <int> shown-rows: max(0, min(App.tracks.length - first, ceil(self.height / row-h) + 2));
+        property <int> revision: App.list-revision;
+        function update-range() {
+            if !root.album { App.visible-list(self.first, self.first + self.shown-rows); }
+        }
+        init => { self.update-range(); }
+        changed first => { self.update-range(); }
+        changed shown-rows => { self.update-range(); }
+        changed revision => { self.update-range(); }
 
         Cover {
             x: pad;
@@ -410,14 +418,22 @@ export component ListPage inherits Rectangle {
             }
         }
 
-        for k in max(0, shown-rows): Rectangle {
+        if !App.list-loading && App.tracks.length == 0 && App.list-filter != "": Text {
+            x: row-x;
+            y: rows-y;
+            height: row-h;
+            text: T.t("Ничего не нашлось");
+            color: Theme.controls-color-primary-text-enabled;
+            font-size: Theme.font-size-label-m;
+            vertical-alignment: center;
+        }
+
+        for k in shown-rows: Rectangle {
             property <int> idx: flick.first + k;
             x: row-x;
             y: rows-y + idx * row-h;
             width: parent.width - row-x - 33px;
             height: row-h;
-            init => { App.request-cover(idx); }
-            changed idx => { App.request-cover(idx); }
             if !album: TrackRow {
                 width: parent.width;
                 item: App.tracks[idx];

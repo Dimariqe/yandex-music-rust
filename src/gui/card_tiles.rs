@@ -68,6 +68,7 @@ impl Tiles {
 
 impl Ctx {
     pub(super) fn set_tiles(&self, block: &'static str, cards: Rc<[Card]>) {
+        self.images.keep_rows(0..0);
         let tiles = Tiles::new(block, cards);
         let model = ModelRc::from(tiles.rows.clone());
         self.st.borrow_mut().tiles = Some(tiles);
@@ -88,7 +89,7 @@ impl Ctx {
         let Some(range) = tiles.set_range(first, last) else {
             return;
         };
-        self.images.cancel_pending();
+        self.images.keep_rows(range.clone());
         let px = self.size_for(if block == "grid" { 204.0 } else { 178.0 });
         for i in range {
             let Some(uri) = tiles.cards[i].covers.first().filter(|s| !s.is_empty()) else {
@@ -103,7 +104,7 @@ impl Ctx {
             }
             let weak = Rc::downgrade(&tiles);
             self.images
-                .get_cancellable(&crate::api::pic(uri, px), px, move |img| {
+                .row(i, &crate::api::pic(uri, px), px, move |img| {
                     if let Some(tiles) = weak.upgrade() {
                         tiles.apply(i, img);
                     }

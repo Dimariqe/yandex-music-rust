@@ -30,6 +30,7 @@ enum Recipient {
     Model(std::rc::Weak<dyn std::any::Any>),
     Persistent,
     Page,
+    Row(usize),
     Download(usize),
 }
 
@@ -256,6 +257,10 @@ impl Images {
         self.track_for(track, px, Recipient::model(model), f);
     }
 
+    pub fn row(&self, row: usize, url: &str, px: u32, f: impl FnOnce(&Image) + 'static) {
+        self.enqueue(url, px, Recipient::Row(row), None, f);
+    }
+
     pub fn download_row(&self, track: &crate::api::Track, px: u32, row: usize, f: impl FnOnce(&Image) + 'static) {
         self.track_for(track, px, Recipient::Download(row), f);
     }
@@ -299,6 +304,11 @@ impl Images {
             return;
         }
         let group = inner.waiting.entry(key.clone()).or_default();
+        if let Recipient::Row(i) = &recipient {
+            if group.callbacks.iter().any(|(r, _)| matches!(r, Recipient::Row(j) if i == j)) {
+                return;
+            }
+        }
         let first = group.callbacks.is_empty();
         let cancellable = !matches!(recipient, Recipient::Persistent);
         group.callbacks.push((recipient, Box::new(f)));
@@ -325,6 +335,10 @@ impl Images {
 
     pub fn cancel_pending(&self) {
         self.retain(|recipient| matches!(recipient, Recipient::Persistent | Recipient::Model(_)));
+    }
+
+    pub fn keep_rows(&self, visible: std::ops::Range<usize>) {
+        self.retain(|recipient| !matches!(recipient, Recipient::Row(i) if !visible.contains(i)));
     }
 
     pub fn keep_downloads(&self, visible: std::ops::Range<usize>) {
@@ -677,4 +691,41 @@ fn replacing_search_models_keeps_shared_artwork_for_the_player() {
     images.trim();
     assert_eq!(pending(), vec![("shared#40".into(), 1)]);
     assert_eq!(images.queue.0.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn scrolling_keeps_overlapping_requests_and_delivers_each_visible_cover_once() {
+    let images=Images::isolated();
+    let painted=Rc::new(RefCell::new(Vec::new()));
+    let add=|i:usize| {
+        let sink=painted.clone();
+        let url=format!("cover{}", i/2);
+        images.row(i,&url,40,move |_| sink.borrow_mut().push(i));
+    };
+    let player=painted.clone();
+    images.get("cover0",40,move |_| player.borrow_mut().push(0));
+    for start in 0..501 {
+        let visible=start..start+20;
+        images.keep_rows(visible.clone());
+        for i in visible { add(i); }
+        let inner=images.inner.borrow();
+        assert_eq!(inner.waiting.values().map(|p|p.callbacks.len()).sum::<usize>(),21);
+    }
+    let work=std::mem::take(&mut *images.queue.0.lock().unwrap());
+    assert_eq!(work.len(),11);
+    for task in work { task.finish(&images, Some(SharedPixelBuffer::new(40,40))); }
+    let mut actual=painted.borrow_mut();
+    actual.sort_unstable();
+    assert_eq!(*actual,std::iter::once(0).chain(500..520).collect::<Vec<_>>());
+    assert!(images.inner.borrow().waiting.is_empty());
+}
+
+#[cfg(test)]
+impl Images {
+    pub(crate) fn paint_pending(&self) {
+        let work=std::mem::take(&mut *self.queue.0.lock().unwrap());
+        for task in work {
+            task.finish(self, Some(SharedPixelBuffer::new(1,1)));
+        }
+    }
 }

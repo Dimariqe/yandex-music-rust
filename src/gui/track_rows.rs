@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, HashSet};
 #[derive(Default)]
 struct Rows {
     tracks: TrackSequence,
-    search: Vec<String>,
+    search: String,
+    ends: Vec<usize>,
+    query: String,
     view: Option<Vec<usize>>,
     cache: BTreeMap<usize, TrackItem>,
 }
@@ -19,26 +21,78 @@ impl Rows {
         }
     }
 
-    fn filter(&mut self, text: &str) {
-        let q = text.to_lowercase();
-        self.view = if q.is_empty() {
-            None
-        } else {
-            if self.search.is_empty() {
-                self.search = self
-                    .tracks
-                    .iter()
-                    .map(|t| format!("{}\n{}", t.title, t.artists).to_lowercase())
-                    .collect();
+    fn folded(out: &mut String, value: &str) {
+        for ch in value.chars() {
+            match ch {
+                'ё' | 'Ё' => out.push('е'),
+                ch if ch.is_ascii() => out.push(ch.to_ascii_lowercase()),
+                'а'..='я' => out.push(ch),
+                _ => out.extend(ch.to_lowercase()),
             }
-            Some(
-                self.search
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, s)| s.contains(&q).then_some(i))
-                    .collect(),
-            )
+        }
+    }
+
+    fn filter(&mut self, text: &str) {
+        let mut query = String::with_capacity(text.len());
+        for term in text
+            .split_whitespace()
+            .filter(|p| !matches!(*p, "—" | "–" | "-"))
+        {
+            if !query.is_empty() {
+                query.push(' ');
+            }
+            Self::folded(&mut query, term);
+        }
+        if query.is_empty() {
+            query.push_str(text.trim());
+        }
+        if query == self.query {
+            return;
+        }
+        if query.is_empty() {
+            self.query.clear();
+            self.view = None;
+            return;
+        }
+        if self.ends.is_empty() {
+            self.ends.reserve(self.tracks.len() + 1);
+            self.ends.push(0);
+            for t in self.tracks.iter() {
+                for field in [&t.title, &t.artists, &t.version, &t.album_title] {
+                    if !field.is_empty() {
+                        Self::folded(&mut self.search, field);
+                        self.search.push('\n');
+                    }
+                }
+                self.ends.push(self.search.len());
+            }
+        }
+        if query.contains(' ') {
+            let exact = (0..self.tracks.len())
+                .filter(|&i| self.search[self.ends[i]..self.ends[i + 1]].contains(&query))
+                .collect::<Vec<_>>();
+            if !exact.is_empty() {
+                self.view = Some(exact);
+                self.query = query;
+                return;
+            }
+        }
+        let mut parts = query.split_whitespace().collect::<Vec<_>>();
+        parts.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
+        let matches = |i: usize| {
+            let s = &self.search[self.ends[i]..self.ends[i + 1]];
+            parts.iter().all(|part| s.contains(part))
         };
+        if let Some(view) = self
+            .view
+            .as_mut()
+            .filter(|_| !self.query.contains(' ') && query.starts_with(&self.query))
+        {
+            view.retain(|&i| matches(i));
+        } else {
+            self.view = Some((0..self.tracks.len()).filter(|&i| matches(i)).collect());
+        }
+        self.query = query;
     }
 }
 
@@ -82,8 +136,18 @@ impl TrackRows {
         self.rows.borrow().index(row)
     }
 
-    pub fn position(&self, id: &str) -> Option<usize> {
+    pub fn position(&self, track: &Track) -> Option<usize> {
         let rows = self.rows.borrow();
+        let id = track.id.as_str();
+        if let Some(index) = track
+            .queue_index
+            .filter(|&i| rows.tracks.get(i).is_some_and(|t| t.id == id))
+        {
+            return match &rows.view {
+                Some(view) => view.binary_search(&index).ok(),
+                None => Some(index),
+            };
+        }
         match &rows.view {
             Some(view) => view.iter().position(|&i| rows.tracks[i].id == id),
             None => rows.tracks.iter().position(|t| t.id == id),
@@ -179,4 +243,61 @@ fn filter_keeps_original_indices_and_reuses_the_normalized_index() {
     assert_eq!(rows.index(0), None);
     rows.filter("");
     assert_eq!(rows.index(2), Some(2));
+}
+
+#[test]
+fn editing_the_query_matches_fresh_search_and_prefers_contiguous_names() {
+    let records = [
+        ("Строка 101", "Радар", "", "Набор 003"),
+        ("Строка 102", "Лето", "", "Набор 101"),
+        ("Перевёрнутый мир", "Радар", "Acoustic", "Небо"),
+        ("Небо", "Лето", "", "Утро"),
+    ];
+    let tracks: TrackSequence = records
+        .iter()
+        .enumerate()
+        .map(|(id, &(title, artist, version, album))| {
+            let mut t = crate::api::parse_track(
+                &serde_json::json!({"id":id,"title":title,"artists":[{"name":artist}]}),
+            )
+            .unwrap();
+            t.version = version.into();
+            t.album_title = album.into();
+            t
+        })
+        .collect();
+    let new = || Rows {
+        tracks: tracks.clone(),
+        ..Default::default()
+    };
+    let mut current = new();
+    for (query, expect) in [
+        ("РАДАР", vec![0, 2]),
+        ("Радар — перевер", vec![2]),
+        ("радАр   мир  acoustic", vec![2]),
+        ("мир – РАДАР", vec![2]),
+        ("Набор 101", vec![1]),
+        ("Набор 10", vec![1]),
+        ("Набор 101 Радар", vec![0]),
+        ("Небо", vec![2, 3]),
+        ("НЕБО РАДАР", vec![2]),
+        ("нёбо Nonexistent", vec![]),
+        ("   ", vec![0, 1, 2, 3]),
+    ] {
+        for i in query
+            .char_indices()
+            .map(|(i, _)| i)
+            .skip(1)
+            .chain([query.len()])
+        {
+            let mut fresh = new();
+            current.filter(&query[..i]);
+            fresh.filter(&query[..i]);
+            assert_eq!(current.view, fresh.view, "{}", &query[..i]);
+        }
+        let result = (0..records.len())
+            .filter_map(|i| current.index(i))
+            .collect::<Vec<_>>();
+        assert_eq!(result, expect, "{query}");
+    }
 }

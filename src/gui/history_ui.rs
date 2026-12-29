@@ -129,6 +129,7 @@ impl Ctx {
         let model = Rc::new(VecModel::from(items));
         let ui = self.ui();
         let app = ui.global::<App>();
+        self.images.keep_rows(0..0);
         app.set_hist_count(0);
         app.set_hist_rows(ModelRc::from(model.clone()));
         app.set_hist_tabs(ModelRc::from(Rc::new(VecModel::from(tab_titles))));
@@ -166,9 +167,24 @@ impl Ctx {
         });
         let ui = self.ui();
         let app = ui.global::<App>();
-        if app.get_hist_first() != first as i32 || app.get_hist_count() != count as i32 {
+        let old = app.get_hist_first() as usize;
+        let old_count = app.get_hist_count() as usize;
+        if old != first || old_count != count {
+            let visible = first..first + count;
+            self.images.keep_rows(visible.clone());
+            let model = app.get_hist_rows();
+            for i in old..old + old_count {
+                if visible.contains(&i) { continue; }
+                if let Some(mut row) = model.row_data(i) {
+                    if row.cover.size().width == 0 && row.item.cover.size().width == 0 { continue; }
+                    row.cover = Image::default();
+                    row.item.cover = Image::default();
+                    model.set_row_data(i, row);
+                }
+            }
             app.set_hist_first(first as i32);
             app.set_hist_count(count as i32);
+            for i in visible { self.hist_cover(i); }
         }
         app.set_hist_tab(tab as i32);
     }
@@ -185,7 +201,7 @@ impl Ctx {
         days(&data).get(d)?.groups.get(g)?.tracks.get(t).cloned()
     }
 
-    fn hist_cover(self: &Rc<Self>, i: usize) {
+    fn hist_cover(&self, i: usize) {
         let Some((data, row)) = self.hist_row(i) else { return };
         let Some(model) = HS.with(|h| h.borrow().model.clone()) else { return };
         let has = |r: &HistRow| if r.kind == 1 { r.cover.size().width > 0 } else { r.item.cover.size().width > 0 };
@@ -199,7 +215,7 @@ impl Ctx {
             _ => return,
         };
         let Some(uri) = uri else { return };
-        self.images.get_cancellable(&crate::api::pic(&uri, size), size, move |img| {
+        self.images.row(i, &crate::api::pic(&uri, size), size, move |img| {
             if let Some(mut r) = model.row_data(i) {
                 match r.kind {
                     1 => r.cover = img.clone(),
@@ -246,11 +262,11 @@ impl Ctx {
 pub(super) fn register(app: &App) {
     app.on_hist_scrolled(|top, height| {
         with_ctx(|c| {
+            if c.ui().global::<App>().get_page() != Page::History { return; }
             HS.with(|h| h.borrow_mut().view = (top, height));
             c.hist_window();
         })
     });
-    app.on_hist_cover(|i| with_ctx(|c| c.hist_cover(i.max(0) as usize)));
     app.on_hist_play(|i| with_ctx(|c| c.hist_play(i.max(0) as usize)));
     app.on_hist_like(|i| with_ctx(|c| c.hist_like(i.max(0) as usize)));
     app.on_hist_open(|i| with_ctx(|c| c.hist_open(i.max(0) as usize)));

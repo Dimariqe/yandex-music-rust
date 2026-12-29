@@ -26,6 +26,7 @@ pub enum ListKind {
     Playlist,
     Album,
     Artist,
+    Familiar,
     Likes,
     Tracks,
 }
@@ -180,6 +181,11 @@ pub struct Player {
 }
 
 impl Player {
+    #[cfg(test)]
+    pub(crate) fn set_snapshot(&self, edit: impl FnOnce(&mut Shared)) {
+        edit(&mut self.shared.lock().unwrap());
+    }
+
     #[cfg(test)]
     pub(crate) fn recording() -> (Self, impl Fn() -> Vec<Cmd>) {
         let (tx, rx) = mpsc::channel();
@@ -1284,7 +1290,7 @@ impl Engine {
             Source::Wheel { .. } | Source::SharedWave { .. } => radio(self.rotor_from(), self.source.station().unwrap_or(WAVE)),
             Source::List { kind, id, .. } => match kind {
                 ListKind::Album => list("desktop-album-album-default", "album", Some(id.clone()), None),
-                ListKind::Artist => list("desktop-artist-artist-default", "artist", Some(id.clone()), None),
+                ListKind::Artist | ListKind::Familiar => list("desktop-artist-artist-default", "artist", Some(id.clone()), None),
                 ListKind::Playlist => list("desktop-playlist-playlist-default", "playlist", Some(id.clone()), Some(id.clone())),
                 ListKind::Likes => {
                     let likes = format!("{}:3", self.uid);

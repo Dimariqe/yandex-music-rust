@@ -204,7 +204,7 @@ fn fetch(api: &Api, uid: &str, key: &str, track: Option<&Track>, load: Option<&L
                 (api.artist_tracks(arg)?, Vec::new())
             };
             Ok(Data::List(ListData {
-                kind: ListKind::Artist,
+                kind: if kind == "familiar" { ListKind::Familiar } else { ListKind::Artist },
                 title: a.name.clone(),
                 covers: a.cover.iter().cloned().collect(),
                 tracks: tracks.into(),

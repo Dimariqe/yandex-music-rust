@@ -894,3 +894,270 @@ fn separate_searches_keep_their_own_cards_and_query_in_navigation_history() {
     ctx.navigate(Page::Wave, None, true);
     assert!(ctx.st.borrow().grids.is_empty());
 }
+
+fn tracks_page(kind: ListKind, tracks: Vec<Track>) -> Data {
+    Data::List(ListData {
+        kind,
+        title: "Музыка".into(),
+        covers: Vec::new(),
+        tracks: tracks.into(),
+        familiar_albums: Vec::new(),
+        playlist: None,
+        album: (kind == ListKind::Album).then(|| {
+            crate::api::parse_album(&serde_json::json!({"id": 42, "title": "Альбом"})).unwrap()
+        }),
+        artist: matches!(kind, ListKind::Artist | ListKind::Familiar).then(|| {
+            crate::api::parse_artist(&serde_json::json!({"id": 42, "name": "Артист"})).unwrap()
+        }),
+    })
+}
+
+#[test]
+fn lists_check_the_source_the_filtered_row_and_duplicate_occurrences_before_toggling() {
+    let (ctx, ui, net, commands) = test_view(Api::new(""));
+    let app = ui.global::<App>();
+    let tracks = vec![view_track(1), view_track(2), view_track(3), view_track(2)];
+    net.seed("album:42", Some(Ok(tracks_page(ListKind::Album, tracks))));
+    ctx.navigate(Page::List, Some("album:42".into()), true);
+    let filter = |text: &str| {
+        app.set_list_filter(text.into());
+        ctx.apply_filter();
+    };
+    filter("нет совпадений");
+    assert_eq!(app.get_tracks().row_count(), 0);
+    ctx.play_list(-1);
+    ctx.play_list(0);
+    assert!(commands().is_empty());
+    filter("");
+    let source = |kind| Source::List {
+        kind,
+        id: "42".into(),
+        title: "Музыка".into(),
+    };
+    ctx.player.set_snapshot(|s| {
+        s.source = source(ListKind::Artist);
+        s.track = Some(view_track(2));
+    });
+    ctx.update_list_current();
+    assert_eq!(app.get_list_current(), -1);
+    ctx.play_list(1);
+    assert!(matches!(
+        commands().first(),
+        Some(Cmd::PlayList { start: 1, .. })
+    ));
+    ctx.player.set_snapshot(|s| {
+        s.source = source(ListKind::Album);
+        s.track.as_mut().unwrap().queue_index = Some(3);
+    });
+    ctx.sync_player();
+    assert_eq!(app.get_list_current(), 3);
+    filter("Трек 2");
+    assert_eq!(app.get_list_current(), 1);
+    ctx.play_list(1);
+    assert!(matches!(commands().as_slice(), [Cmd::PlayPause]));
+    ctx.play_list(0);
+    assert!(matches!(
+        commands().first(),
+        Some(Cmd::PlayList { start: 1, .. })
+    ));
+    ctx.player
+        .set_snapshot(|s| s.track.as_mut().unwrap().queue_index = Some(1));
+    ctx.sync_player();
+    assert_eq!(app.get_list_current(), 0);
+    ctx.player.set_snapshot(|s| s.track = None);
+    ctx.sync_player();
+    assert_eq!(app.get_list_current(), -1);
+}
+
+#[test]
+fn artist_preview_plays_the_full_list_and_an_older_selection_cannot_replace_the_next_one() {
+    let (ctx, ui, net, commands) = test_view(Api::new(""));
+    let app = ui.global::<App>();
+    let artist = crate::api::ArtistFull {
+        id: "42".into(),
+        name: "Артист".into(),
+        popular: (11..16).map(view_track).collect(),
+        familiar_tracks: 2,
+        ..Default::default()
+    };
+    net.seed("artist:42", Some(Ok(Data::Artist(artist))));
+    let list = || {
+        Some(Ok(tracks_page(
+            ListKind::Artist,
+            (10..35).map(view_track).collect(),
+        )))
+    };
+    net.seed("artist-tracks:42", list());
+    net.seed(
+        "familiar:42",
+        Some(Ok(tracks_page(
+            ListKind::Familiar,
+            vec![view_track(15), view_track(20)],
+        ))),
+    );
+    ctx.player.set_snapshot(|s| {
+        s.track = Some(view_track(15));
+        s.source = Source::Wave;
+    });
+    ctx.navigate(Page::Artist, Some("artist:42".into()), true);
+    assert_eq!(app.get_ar_current(), -1);
+    app.invoke_artist_play_track(4);
+    let messages = commands();
+    let Some(Cmd::PlayList {
+        tracks,
+        start,
+        after: After::Loop,
+        ..
+    }) = messages.first()
+    else {
+        panic!()
+    };
+    assert_eq!(tracks.len(), 25);
+    assert_eq!(tracks[*start].id, "15");
+    assert_eq!(tracks[*start + 1].id, "16");
+    net.seed("artist-tracks:42", None);
+    app.invoke_artist_play_track(0);
+    ctx.player.send(Cmd::Next);
+    net.seed("artist-tracks:42", list());
+    ctx.refresh();
+    assert!(matches!(commands().as_slice(), [Cmd::Next]));
+    ctx.player.set_snapshot(|s| {
+        s.source = Source::List {
+            kind: ListKind::Artist,
+            id: "42".into(),
+            title: "Артист".into(),
+        };
+    });
+    ctx.sync_player();
+    assert_eq!(app.get_ar_current(), 4);
+    app.invoke_artist_play_track(4);
+    assert!(matches!(commands().as_slice(), [Cmd::PlayPause]));
+    app.invoke_artist_familiar();
+    assert_eq!(app.get_list_kind(), "familiar");
+    assert_eq!(app.get_tracks().row_count(), 2);
+    assert_eq!(app.get_list_current(), -1);
+    assert!(commands().is_empty());
+    ctx.play_list(0);
+    assert!(matches!(
+        commands().first(),
+        Some(Cmd::PlayList {
+            source: Source::List {
+                kind: ListKind::Familiar,
+                ..
+            },
+            ..
+        })
+    ));
+}
+
+#[test]
+fn history_keeps_only_visible_artwork_and_reopens_the_selected_group() {
+    use crate::history::{Day, Group, Kind};
+    let (ctx, ui, net, commands) = test_view(Api::new(""));
+    let app = ui.global::<App>();
+    history_ui::register(&app);
+    let mut tracks = (0..400).map(view_track).collect::<Vec<_>>();
+    for t in &mut tracks {
+        t.cover = Some(format!("test/{}/%%", t.id));
+    }
+    let group = Group {
+        kind: Kind::Artist,
+        target: "artist:17".into(),
+        title: "Артист".into(),
+        subtitle: String::new(),
+        cover: Some("test/artist/%%".into()),
+        bg: None,
+        tracks,
+    };
+    net.seed(
+        "history",
+        Some(Ok(Data::History(vec![Day {
+            date: "2026-02-01".into(),
+            groups: vec![group],
+        }]))),
+    );
+    net.seed(
+        "artist:17",
+        Some(Ok(Data::Artist(crate::api::ArtistFull {
+            id: "17".into(),
+            name: "Артист".into(),
+            ..Default::default()
+        }))),
+    );
+    app.set_page(Page::History);
+    ctx.refresh_history();
+    for first in [0, 80, 199, 215, 380, 201, 85] {
+        app.invoke_hist_scrolled(176.0 + 56.0 * first as f32, 590.0);
+        ctx.images.paint_pending();
+        let initial = app.get_hist_first() as usize;
+        let len = app.get_hist_count() as usize;
+        assert!(len > 8 && len < 26);
+        for (i, r) in app.get_hist_rows().iter().enumerate() {
+            let has_image = r.cover.size().width > 0 || r.item.cover.size().width > 0;
+            assert_eq!(has_image, i > 0 && (initial..initial + len).contains(&i));
+        }
+    }
+    ctx.player.set_snapshot(|s| s.track = Some(view_track(88)));
+    app.invoke_hist_play(90);
+    assert!(
+        matches!(commands().first(), Some(Cmd::PlayList{start:88, tracks,..}) if tracks.len()==400)
+    );
+    app.invoke_hist_open(1);
+    assert_eq!(ctx.here(), (Page::Artist, Some("artist:17".into())));
+    assert_eq!(app.get_hist_rows().row_count(), 0);
+}
+
+#[test]
+fn choosing_a_search_result_after_playing_the_same_track_in_an_album_sets_the_station() {
+    let (ctx, ui, _, commands) = test_view(Api::new(""));
+    let app = ui.global::<App>();
+    ctx.st.borrow_mut().results = vec![view_track(5)];
+    ctx.player.set_snapshot(|s| {
+        s.track = Some(view_track(5));
+        s.source = Source::List {
+            kind: ListKind::Album,
+            id: "3".into(),
+            title: "Альбом".into(),
+        };
+    });
+    app.invoke_play_result(-1);
+    assert!(commands().is_empty());
+    app.invoke_play_result(0);
+    assert!(matches!(commands().first(),Some(Cmd::TrackWave(t)) if t.id=="5"));
+    ctx.player.set_snapshot(|s| {
+        s.source = Source::Seed {
+            station: "track:5".into(),
+            title: String::new(),
+            header: String::new(),
+        }
+    });
+    app.invoke_play_result(0);
+    assert!(matches!(commands().as_slice(), [Cmd::PlayPause]));
+}
+
+#[test]
+fn late_album_covers_cannot_replace_an_empty_or_new_header_on_the_same_page() {
+    let (ctx, ui, net, _) = test_view(Api::new(""));
+    let app = ui.global::<App>();
+    let set = |url: Option<&str>| {
+        let mut data = tracks_page(ListKind::Album, vec![view_track(9)]);
+        let Data::List(list) = &mut data else {
+            panic!()
+        };
+        list.covers = url.map(String::from).into_iter().collect();
+        net.seed("album:42", Some(Ok(data)));
+    };
+    set(Some("test/old/%%"));
+    ctx.navigate(Page::List, Some("album:42".into()), true);
+    set(None);
+    ctx.refresh();
+    ctx.images.paint_pending();
+    assert_eq!(app.get_list_cover().size().width, 0);
+    set(Some("test/current/%%"));
+    ctx.refresh();
+    ctx.images.paint_pending();
+    assert!(app.get_list_cover().size().width > 0);
+    set(None);
+    ctx.refresh();
+    assert_eq!(app.get_list_cover().size().width, 0);
+}
