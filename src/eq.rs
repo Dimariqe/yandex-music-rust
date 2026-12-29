@@ -157,7 +157,7 @@ pub struct Eq<S> {
     upper_alpha: f32,
     echo: Echo,
     #[cfg(any(windows, target_os = "macos"))]
-    mono: f32,
+    meter: crate::spectrum::Input,
 }
 
 impl<S: Source<Item = f32>> Eq<S> {
@@ -167,13 +167,13 @@ impl<S: Source<Item = f32>> Eq<S> {
         let upper_alpha = 1.0 - (-std::f32::consts::TAU * 2600.0 / inner.sample_rate().max(1) as f32).exp();
         let echo = Echo::new(inner.sample_rate(), inner.channels());
         let release=1.0-(-1.0/(0.18*inner.sample_rate().max(1) as f32)).exp();
+        #[cfg(any(windows, target_os = "macos"))]
+        let meter = params.spectrum.input(inner.sample_rate());
         let mut eq = Eq { pending_right: None, peak_gain:1.0,release,inner, params, version: 0, on: false, preamp: 1.0, bands: Vec::with_capacity(10), state: Vec::new(), ch: 0, count: 0, fade, frame_gain: 1.0,
             mix_low: [0.0; 8], mix_alpha, mix_upper: [0.0; 8], upper_alpha, echo,
             #[cfg(any(windows, target_os = "macos"))]
-            mono: 0.0,
+            meter,
         };
-        #[cfg(any(windows, target_os = "macos"))]
-        eq.params.spectrum.set_rate(eq.inner.sample_rate());
         eq.refresh();
         eq
     }
@@ -259,7 +259,8 @@ impl<S: Source<Item = f32>> Iterator for Eq<S> {
         if let Some(y) = self.pending_right.take() {
             return Some(y);
         }
-        let first = self.ch == 0;
+        let channel = self.ch;
+        let first = channel == 0;
         let mut y = self.process()?;
         let channels = self.state.len().max(1);
         if self.on {
@@ -275,15 +276,13 @@ impl<S: Source<Item = f32>> Iterator for Eq<S> {
             self.pending_right = right.map(|v| v * self.peak_gain);
         }
         #[cfg(any(windows, target_os = "macos"))]
-        if self.params.spectrum.active.load(Ordering::Relaxed) {
-            self.mono += y + self.pending_right.unwrap_or_default();
-            if self.ch == 0 {
-                self.params.spectrum.push(self.mono / channels as f32);
-                self.mono = 0.0;
-            }
-        } else {
-            self.mono = 0.0;
-        }
+        self.meter.sample(
+            self.params.spectrum.active.load(Ordering::Relaxed),
+            channel,
+            channels,
+            y,
+            self.pending_right,
+        );
         Some(y)
     }
 }
@@ -314,7 +313,7 @@ impl<S: Source<Item = f32>> Source for Eq<S> {
         self.mix_upper.fill(0.0);
         self.echo.milliseconds = 0;
         #[cfg(any(windows, target_os = "macos"))]
-        { self.mono = 0.0; }
+        self.meter.reset();
         self.inner.try_seek(pos)
     }
 }
@@ -323,6 +322,46 @@ impl<S: Source<Item = f32>> Source for Eq<S> {
 mod tests {
     use super::*;
     use rodio::buffer::SamplesBuffer;
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn spectrum_follows_stereo_and_filtering_without_modifying_a_single_sample() {
+        for on in [false, true] {
+            for channels in [1, 2, 6] {
+                let samples: Vec<_> = (0..4800)
+                    .flat_map(|frame| {
+                        let x = 0.2 * (std::f32::consts::TAU * frame as f32 / 48.).sin();
+                        (0..channels).map(move |i| if i % 2 == 0 { x } else { -x })
+                    })
+                    .collect();
+                let params = Arc::new(EqParams::default());
+                let mut gains = [0.; 10];
+                gains[5] = 3.;
+                params.set(on, 1.0, &gains, &FREQS, &[1.; 10]);
+                let make = || {
+                    Eq::new(
+                        SamplesBuffer::new(channels, 48000, samples.clone()),
+                        params.clone(),
+                        Default::default(),
+                    )
+                };
+                let baseline: Vec<_> = make().collect();
+                let mut stream = make();
+                params.spectrum.active.store(true, Ordering::Relaxed);
+                let half = baseline.len() / 2;
+                let output: Vec<_> = stream.by_ref().take(half).collect();
+                assert_eq!(baseline[..half], output);
+                let bands = params.spectrum.bands(1.);
+                assert!(
+                    bands[1] > 0.75 && bands[0] < 0.15 && bands[2] < 0.15,
+                    "{channels} {on} {bands:?}"
+                );
+                params.spectrum.active.store(false, Ordering::Relaxed);
+                assert_eq!(baseline[half..], stream.by_ref().collect::<Vec<_>>());
+                assert_eq!(params.spectrum.bands(1.), [0.; 3]);
+            }
+        }
+    }
 
     #[test]
     fn louder_right_channel_does_not_move_the_stereo_image() {
