@@ -37,6 +37,13 @@ impl TrackSequence {
         (0..self.len()).map(|i| &self[i])
     }
 
+    pub(crate) fn subset(&self, indices: impl Iterator<Item = usize>) -> Self {
+        let order = indices
+            .map(|i| self.order.as_ref().map_or(i, |order| order[i]))
+            .collect();
+        Self::ordered(self.source.clone(), order).for_playback()
+    }
+
     pub(super) fn for_playback(self) -> Self {
         if self.source.len() > 512 && self.len() < self.source.len() / 4 {
             self.iter().cloned().collect()

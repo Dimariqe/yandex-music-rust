@@ -2,7 +2,7 @@ mod http;
 mod validation;
 
 use super::*;
-use crate::{audio_decoder::Decoder, stream::Buf};
+use crate::{audio_decoder::Decoder, player::TrackSequence, stream::Buf};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -472,8 +472,7 @@ struct Completed {
 #[derive(Clone)]
 struct Batch {
     folder: Option<String>,
-    tracks: Arc<[Track]>,
-    offset: usize,
+    tracks: TrackSequence,
     flac: bool,
     enabled: bool,
 }
@@ -487,7 +486,7 @@ impl Batch {
     }
 
     fn len(&self) -> usize {
-        self.tracks.len() - self.offset
+        self.tracks.len()
     }
 
     fn run(
@@ -497,13 +496,13 @@ impl Batch {
         mut notify: impl FnMut(usize, f32, &str),
     ) -> Outcome {
         let mut last_update = None;
-        for (i, t) in self.tracks.iter().enumerate().skip(self.offset) {
+        for (i, t) in self.tracks.iter().enumerate() {
             let mut report = |fraction| {
                 let now = Instant::now();
                 if last_update
                     .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(150))
                 {
-                    notify(i - self.offset, fraction, &t.title);
+                    notify(i, fraction, &t.title);
                     last_update = Some(now);
                 }
             };
@@ -530,23 +529,27 @@ impl Batch {
 
     fn outcome(&self, ticket: &Ticket) -> Outcome {
         let done = ticket.completed.lock().unwrap();
-        let offset = self.offset + done.saved + done.failed.len();
+        let saved = done.saved;
+        let problem = done.problem;
+        let failed = done.failed.len();
+        let pending = if saved == self.len() {
+            None
+        } else if saved == 0 {
+            Some(self.clone())
+        } else {
+            let failures = done.failed.clone();
+            drop(done);
+            let indices = failures.into_iter().chain(saved + failed..self.len());
+            Some(Self {
+                tracks: self.tracks.subset(indices),
+                ..self.clone()
+            })
+        };
         Outcome {
-            saved: done.saved,
-            problem: done.problem,
-            remaining: (offset < self.tracks.len()).then(|| Self {
-                offset,
-                ..self.clone()
-            }),
-            failed: (!done.failed.is_empty()).then(|| Self {
-                tracks: done
-                    .failed
-                    .iter()
-                    .map(|&i| self.tracks[i].clone())
-                    .collect(),
-                offset: 0,
-                ..self.clone()
-            }),
+            saved,
+            failed,
+            problem,
+            pending,
         }
     }
 }
@@ -572,8 +575,8 @@ fn problem_label(error: &str) -> &'static str {
 #[derive(Default)]
 struct Outcome {
     saved: usize,
-    failed: Option<Batch>,
-    remaining: Option<Batch>,
+    failed: usize,
+    pending: Option<Batch>,
     problem: Option<&'static str>,
 }
 
@@ -658,12 +661,9 @@ impl State {
         let stopped = self.active.take().is_some_and(|v| v.cancelled());
         self.queue.pop_front();
         self.saved += outcome.saved;
-        if let Some(job) = outcome.failed {
-            self.failed += job.len();
-            self.retry.push_back(job);
-        }
+        self.failed += outcome.failed;
         self.problem = self.problem.or(outcome.problem);
-        if let Some(job) = outcome.remaining {
+        if let Some(job) = outcome.pending {
             self.retry.push_back(job);
         }
         if stopped {
@@ -724,8 +724,7 @@ impl Ctx {
         let count = tracks_word(tracks.len() as u64);
         st.transfers.add(Batch {
             folder: folder.map(str::to_owned),
-            tracks,
-            offset: 0,
+            tracks: tracks.into(),
             flac,
             enabled: crate::anticensor::enabled(),
         });
@@ -777,7 +776,7 @@ impl Ctx {
         let player = self.player.clone();
         let playing = player
             .current_audio()
-            .filter(|(id, _)| id == &job.tracks[job.offset].id);
+            .filter(|(id, _)| id == &job.tracks[0].id);
         let work = move || {
             let mut playing = playing.map(|(_, buf)| buf);
             let result = job.run(
@@ -897,7 +896,6 @@ mod tests {
         Batch {
             folder: None,
             tracks: (first..=last).map(task).collect(),
-            offset: 0,
             flac: false,
             enabled: false,
         }
@@ -1219,6 +1217,84 @@ mod tests {
                 root.join("4")
             ]
         );
+    }
+
+    #[test]
+    fn small_pending_tail_releases_the_completed_collection() {
+        let source: Arc<[Track]> = (1..=1024).map(task).collect();
+        let held = Arc::downgrade(&source);
+        let mut job = batch(1, 1);
+        job.tracks = source.into();
+        let mut state = State::default();
+        state.add(job);
+        let (job, flag) = state.next().unwrap();
+        let outcome = job.run(
+            &flag,
+            |track, p| match track.id.as_str() {
+                "9" => Err("Connection reset".into()),
+                "1023" => {
+                    state.stop();
+                    p.check()?;
+                    unreachable!()
+                }
+                _ => Ok(PathBuf::new()),
+            },
+            |_, _, _| {},
+        );
+        drop(job);
+        assert!(state.complete(outcome));
+        assert_eq!(state.pending(), 3);
+        assert!(held.upgrade().is_none());
+        assert!(state.resume());
+        let mut saved = Vec::new();
+        while let Some((job, flag)) = state.next() {
+            let outcome = job.run(
+                &flag,
+                |track, _| {
+                    saved.push(track.id.clone());
+                    Ok(PathBuf::new())
+                },
+                |_, _, _| {},
+            );
+            assert!(!state.complete(outcome));
+        }
+        assert_eq!(saved, ["9", "1023", "1024"]);
+    }
+
+    #[test]
+    fn repeated_retry_uses_the_indices_of_each_previous_selection() {
+        let mut state = State::default();
+        state.add(batch(1, 2048));
+        for divisor in [2, 4, 8, 24] {
+            let (job, flag) = state.next().unwrap();
+            let outcome = job.run(
+                &flag,
+                |track, _| {
+                    if track.id.parse::<u32>().unwrap().is_multiple_of(divisor) {
+                        Err("HTTP 403".into())
+                    } else {
+                        Ok(PathBuf::new())
+                    }
+                },
+                |_, _, _| {},
+            );
+            assert!(!state.complete(outcome));
+            assert_eq!(state.pending(), 2048 / divisor as usize);
+            assert!(state.resume());
+        }
+        let (job, flag) = state.next().unwrap();
+        let mut ids = Vec::new();
+        let outcome = job.run(
+            &flag,
+            |track, _| {
+                ids.push(track.id.parse::<u32>().unwrap());
+                Ok(PathBuf::new())
+            },
+            |_, _, _| {},
+        );
+        assert!(!state.complete(outcome));
+        assert_eq!(ids, (24..=2048).step_by(24).collect::<Vec<_>>());
+        assert!(!state.resume());
     }
 
     #[test]
