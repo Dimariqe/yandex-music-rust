@@ -192,7 +192,8 @@ pub(super) fn split(
     budget: super::Budget<'_>,
 ) -> Result<[Vec<f32>; 3], String> {
     let start = std::time::Instant::now();
-    let mut estimate = pass(audio, active)?;
+    let mut tail = SharedTail::mirrored(audio);
+    let mut estimate = pass(audio, active, tail.as_mut())?;
     let frames = audio.len() / 2;
     let left = || budget.and_then(|get| get());
     let mut cost = start.elapsed();
@@ -213,7 +214,8 @@ pub(super) fn split(
         dst.copy_from_slice(&[src[1], src[0]]);
     }
     let start = std::time::Instant::now();
-    let mirrored = pass(&shifted, active)?;
+    let mirrored = pass(&shifted, active, tail.as_mut())?;
+    drop(tail);
     drop(shifted);
     cost = cost.max(start.elapsed());
     let extra = can_refine(left(), cost, frames).then(|| estimate.clone());
@@ -231,7 +233,7 @@ pub(super) fn split(
     let start = std::time::Instant::now();
     let mut reversed: Vec<_> = audio.iter().map(|x| -x).collect();
     reversed.resize(audio.len() + 2 * 6679, 0.0);
-    let inverse = pass(&reversed, active)?;
+    let inverse = pass(&reversed, active, None)?;
     drop(reversed);
     for (layer, observed) in estimate.iter_mut().zip(inverse) {
         for (x, y) in layer.iter_mut().zip(observed) {
@@ -264,7 +266,7 @@ pub(super) fn split(
         };
         let mut shifted = super::resample(audio, 2, RATE, rate);
         transform(&mut shifted);
-        let observed = pass(&shifted, active)?;
+        let observed = pass(&shifted, active, None)?;
         drop(shifted);
         for (target, mut source) in varied.iter_mut().zip(observed) {
             if !active() {
@@ -279,7 +281,44 @@ pub(super) fn split(
     Ok(estimate)
 }
 
-fn pass(audio: &[f32], active: &impl Fn() -> bool) -> Result<[Vec<f32>; 3], String> {
+struct SharedTail<'a> {
+    samples: &'a [f32],
+    layers: Option<[Vec<f32>; 4]>,
+}
+
+impl<'a> SharedTail<'a> {
+    fn mirrored(audio: &'a [f32]) -> Option<Self> {
+        let start = audio.len().checked_sub(2 * N)?;
+        if !start.is_multiple_of(2) {
+            return None;
+        }
+        let samples = &audio[start..];
+        samples
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|[l, r]| l.to_bits() == r.to_bits())
+            .then_some(Self {
+                samples,
+                layers: None,
+            })
+    }
+
+    fn matches(&self, segment: &[f32]) -> bool {
+        self.samples.len() == segment.len()
+            && self
+                .samples
+                .iter()
+                .zip(segment)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+    }
+}
+
+fn pass(
+    audio: &[f32],
+    active: &impl Fn() -> bool,
+    mut tail: Option<&mut SharedTail<'_>>,
+) -> Result<[Vec<f32>; 3], String> {
     let n = audio.len() / 2;
     let mut out = std::array::from_fn::<_, 3, _>(|_| vec![0.0; audio.len()]);
     if n == 0 {
@@ -311,13 +350,22 @@ fn pass(audio: &[f32], active: &impl Fn() -> bool) -> Result<[Vec<f32>; 3], Stri
                 input[ch * N + offset + i] = (segment[i * 2 + ch] - avg) / std;
             }
         }
-        let mag = encode(&input, &fft, &win);
-        let stems: [Vec<f32>; 4] = models::hybrid(&input, &mag, |xt, xs| {
-            active().then(|| {
-                std::array::from_fn(|s| decode(&xt[s * 2 * N..], &xs[s * 4 * PLANE..], &fft, &win))
-            })
-        })?
-        .ok_or("Подготовка сведения отменена")?;
+        let mut shared = tail
+            .as_deref_mut()
+            .filter(|t| k == steps && t.matches(segment));
+        let stems = if let Some(layers) = shared.as_deref_mut().and_then(|t| t.layers.take()) {
+            layers
+        } else {
+            let mag = encode(&input, &fft, &win);
+            models::hybrid(&input, &mag, |xt, xs| {
+                active().then(|| {
+                    std::array::from_fn(|s| {
+                        decode(&xt[s * 2 * N..], &xs[s * 4 * PLANE..], &fft, &win)
+                    })
+                })
+            })?
+            .ok_or("Подготовка сведения отменена")?
+        };
         for i in 0..len {
             let phase = (i as f32 / end.saturating_sub(at).max(1) as f32).min(1.0);
             let blend = if at == 0 {
@@ -335,6 +383,9 @@ fn pass(audio: &[f32], active: &impl Fn() -> bool) -> Result<[Vec<f32>; 3], Stri
                 }
             }
         }
+        if let Some(tail) = shared {
+            tail.layers = Some(stems);
+        }
         end = at + len;
     }
     Ok(out)
@@ -343,6 +394,29 @@ fn pass(audio: &[f32], active: &impl Fn() -> bool) -> Result<[Vec<f32>; 3], Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shifted_channels_reuse_only_an_identical_complete_last_window() {
+        let mut audio = vec![0.25; 2 * N + 4];
+        audio[0] = 0.125;
+        let shared = SharedTail::mirrored(&audio).unwrap();
+        let mut swapped = vec![0.0; 2 * 11173];
+        for &[l, r] in audio.as_chunks::<2>().0 {
+            swapped.extend([r, l]);
+        }
+        let start = swapped.len() - 2 * N;
+        assert!(shared.matches(&swapped[start..]));
+        assert!(!shared.matches(&swapped[start + 2..]));
+        swapped[start + 1] = f32::from_bits(swapped[start + 1].to_bits() + 1);
+        assert!(!shared.matches(&swapped[start..]));
+        assert!(SharedTail::mirrored(&swapped).is_none());
+        assert!(SharedTail::mirrored(&audio[6..]).is_none());
+        assert!(SharedTail::mirrored(&audio[1..]).is_none());
+        assert!(SharedTail::mirrored(&audio[4..]).is_some());
+        audio[4] = -0.0;
+        audio[5] = 0.0;
+        assert!(SharedTail::mirrored(&audio).is_none());
+    }
+
     #[test]
     fn repeated_estimates_require_time_for_every_extra_window() {
         use std::time::Duration;
