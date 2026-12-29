@@ -1,7 +1,7 @@
 //! Аудио-движок: очередь, загрузка и предзагрузка треков, фидбек волне, воспроизведение.
 //! Живёт в своём потоке, UI шлёт ему команды и читает `Shared`.
 
-use crate::api::{personal_wave_seeds, Account, Api, Batch, Res, Track, WaveSession, WAVE};
+use crate::api::{personal_wave_seeds, Account, Api, Batch, Res, Track, WaveQuery, WaveSession, WAVE};
 use crate::config::log;
 use crate::eq::{Eq, EqParams};
 use crate::stream::{Buf, Load, Pending};
@@ -861,6 +861,9 @@ struct Engine {
     batch_gen: u64,
     retry_at: Option<WaveRetry>,
     refresh_pending: bool,
+    batch_request: Pending,
+    filter_request: Pending,
+    last_wave_choice: Option<Instant>,
     rules: crate::playback_rules::PlaybackRules,
     wave_history: crate::playback_rules::WaveHistory,
     recorded_current: bool,
@@ -952,6 +955,9 @@ impl Engine {
             batch_gen: 0,
             retry_at: None,
             refresh_pending: false,
+            batch_request: Pending::default(),
+            filter_request: Pending::default(),
+            last_wave_choice: None,
             rules: Default::default(),
             wave_history: Default::default(),
             recorded_current: false,
@@ -1432,6 +1438,15 @@ impl Engine {
         self.prefetch_ticket.cancel();
         self.prefetch_revision += 1;
         self.prefetch_failure = None;
+        self.invalidate_wave();
+    }
+
+    fn invalidate_wave(&mut self) {
+        self.batch_request.cancel();
+        self.filter_request.cancel();
+        self.clone_pending = false;
+        self.restore_last = None;
+        self.radio_started_pending = false;
         self.fetching = false;
         self.batch_gen += 1;
         self.retry_at = None;
@@ -1461,10 +1476,9 @@ impl Engine {
         self.history.clear();
         self.listen = None;
         self.played_station.clear();
+        self.last_wave_choice = None;
         self.wave_restored = false;
         self.personal_seeds = None;
-        self.clone_pending = false;
-        self.restore_last = None;
         self.current = None;
         self.current_buf = None;
         self.list = None;
@@ -1548,9 +1562,14 @@ impl Engine {
         }
         #[cfg(windows)]
         self.check_output();
-        if let Some(retry) = self.retry_at.filter(|retry| Instant::now() >= retry.at) {
-            self.retry_at = None;
-            self.fetch_batch_with(retry.replace);
+        if let Some(retry) = self.retry_at {
+            let remaining = retry.at.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.retry_at = None;
+                self.fetch_batch_with(retry.replace);
+            } else {
+                self.next_tick = self.next_tick.min(remaining);
+            }
         }
         if self.overlap.as_ref().is_some_and(|overlap| self.prefetch_target().is_none_or(|t| t.id != overlap.track_id)) {
             self.cancel_overlap(OverlapExit::Resume);
@@ -2121,7 +2140,14 @@ impl Engine {
         self.set_source(src);
         self.feedback("radioStarted", None, None);
         if fetch {
-            self.fetch_batch_with(true);
+            let delay = Duration::from_millis(55);
+            let now = Instant::now();
+            let rapid = self.last_wave_choice.replace(now).is_some_and(|last| now.duration_since(last) < delay);
+            if rapid && self.api.is_some() {
+                self.retry_at = Some(WaveRetry { at: now + delay, replace: true });
+            } else {
+                self.fetch_batch_with(true);
+            }
         }
     }
 
@@ -2129,7 +2155,7 @@ impl Engine {
         self.fetch_batch_with(false);
     }
 
-    fn request_wave_filters(&self, source: Source, finish: WaveFilterResult) {
+    fn request_wave_filters(&mut self, source: Source, finish: WaveFilterResult) {
         let (Some(api), Some(station)) = (self.api.clone(), source.station().map(str::to_owned)) else {
             finish(Err("Нет подключения к Яндекс Музыке".into()));
             return;
@@ -2138,8 +2164,17 @@ impl Engine {
         let queue = if self.source.private_wave() { Vec::new() } else { self.rotor_queue() };
         let gen = self.batch_gen;
         let tx = self.tx.clone();
+        let load = self.filter_request.begin();
         let _ = self.bg.send(Box::new(move || {
-            let res = api.wave_session(&station, seeds, WaveSession::New, &queue, &[], false).and_then(|batch| {
+            let query = WaveQuery {
+                station: &station,
+                selected_seeds: seeds,
+                session: WaveSession::New,
+                queue: &queue,
+                feedbacks: &[],
+                incognito: false,
+            };
+            let res = api.wave_session(query, &load).and_then(|batch| {
                 if batch.session.is_empty() { Err("Сервер не вернул сессию волны".into()) } else { Ok(batch) }
             });
             let _ = tx.send(Msg::WaveFilters { source, res, gen, finish });
@@ -2169,6 +2204,7 @@ impl Engine {
             (WaveSession::Next(self.session.clone()), self.rotor_queue())
         };
         let feedbacks = std::mem::take(&mut self.deferred);
+        let load = if feedbacks.is_empty() { self.batch_request.begin() } else { Arc::default() };
         let tx = self.tx.clone();
         let gen = self.batch_gen;
         let seeds = self.source.explicit_seeds().map(<[String]>::to_vec);
@@ -2176,12 +2212,21 @@ impl Engine {
         let incognito = self.source.private_wave();
         // В очереди фонового потока: запрос уйдёт после уже отправленных фидбеков.
         let _ = self.bg.send(Box::new(move || {
-            let (session, seeds) = if seeds.is_none() && station == WAVE {
-                choose_personal_session(session, saved_seeds, || api.wave_settings())
+            if load.cancelled() { return; }
+            let (session, selected_seeds) = if seeds.is_none() && station == WAVE {
+                choose_personal_session(session, saved_seeds, || api.wave_settings(&load))
             } else {
                 (session, seeds)
             };
-            let res = api.wave_session(&station, seeds, session, &queue, &feedbacks, incognito);
+            let query = WaveQuery {
+                station: &station,
+                selected_seeds,
+                session,
+                queue: &queue,
+                feedbacks: &feedbacks,
+                incognito,
+            };
+            let res = api.wave_session(query, &load);
             let _ = tx.send(Msg::Batch { res, feedbacks, replace, gen });
         }));
     }
@@ -2369,9 +2414,8 @@ impl Engine {
         }
         if wave {
             self.flush_feedback();
-            self.session.clear();
-            self.fetching = false;
-            self.batch_gen += 1;
+            self.invalidate_wave();
+            self.feedback("radioStarted", None, None);
         }
         if skip_current {
             self.play_from_queue();
@@ -2519,11 +2563,8 @@ impl Engine {
                         deferred: VecDeque::new(),
                         after,
                     });
-                    self.batch_gen += 1;
-                    self.fetching = false;
-                    self.retry_at = None;
                     self.flush_feedback();
-                    self.session.clear();
+                    self.invalidate_wave();
                     self.set_source(Source::List { kind: ListKind::Tracks, id: "queue".into(), title: "Очередь".into() });
                 }
                 if let (Some(list), Some(index)) = (&mut self.list, t.queue_index) {
@@ -3223,6 +3264,94 @@ mod tests {
         assert!(!engine.fetching && engine.retry_at.is_some());
     }
 
+
+    #[test]
+    fn changing_station_releases_an_unanswered_request_and_starts_the_new_one() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let limit = Duration::from_secs(5);
+        let (sent, started) = mpsc::channel();
+        let reply = thread::spawn(move || {
+            for id in ["1", "2"] {
+                let (mut socket, _) = server.accept().unwrap();
+                socket.set_read_timeout(Some(limit)).unwrap();
+                let mut input = BufReader::new(&socket);
+                let mut line = String::new();
+                input.read_line(&mut line).unwrap();
+                assert!(line.starts_with("POST /rotor/session/new "));
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert!(input.read_line(&mut line).unwrap() > 0);
+                    if line.trim().is_empty() { break; }
+                    if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = len.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                input.read_exact(&mut body).unwrap();
+                let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(data["seeds"][0], format!("artist:{id}"));
+                assert!(data.get("queue").is_none());
+                if id == "1" {
+                    sent.send(()).unwrap();
+                    match input.read(&mut [0]) {
+                        Ok(0) => {}
+                        Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted) => {}
+                        other => panic!("stale connection {other:?}"),
+                    }
+                } else {
+                    let body = r#"{"result":{"radioSessionId":"new","batchId":"b","sequence":[{"track":{"id":21,"title":"Test"}}]}}"#;
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                }
+            }
+        });
+        let (tx, rx) = mpsc::channel();
+        let mut e = test_engine();
+        e.tx = tx;
+        e.api = Some(Api::local(addr));
+        e.current = Some(test_song(7));
+        let station = |id| Cmd::Wave(Source::Seed {
+            station: format!("artist:{id}"), header: String::new(), title: String::new(),
+        });
+        e.cmd(station(1));
+        started.recv_timeout(limit).unwrap();
+        e.cmd(station(2));
+        let deadline = Instant::now() + limit;
+        while e.session != "new" {
+            assert!(Instant::now() < deadline);
+            e.tick();
+            if let Ok(msg) = rx.recv_timeout(Duration::from_millis(5)) {
+                if matches!(&msg, Msg::Batch { gen, .. } if *gen == e.batch_gen) {
+                    e.api = None;
+                }
+                e.handle(msg);
+            }
+        }
+        reply.join().unwrap();
+        assert_eq!(e.current.as_ref().unwrap().id, "21");
+        assert!(e.sh().error.is_none());
+    }
+
+    #[test]
+    fn invalidating_a_wave_clears_exhausted_filters_and_delayed_retries() {
+        let mut e = test_engine();
+        let batch = e.batch_request.begin();
+        let filters = e.filter_request.begin();
+        e.empty_batches = 4;
+        e.filtered_cursor = Some("old".into());
+        e.session = "old".into();
+        e.fetching = true;
+        e.refresh_pending = true;
+        e.retry_at = Some(WaveRetry { at: Instant::now(), replace: true });
+        e.invalidate_wave();
+        assert!(filters.cancelled() && batch.cancelled());
+        assert_eq!(e.empty_batches, 0);
+        assert!(e.filtered_cursor.is_none() && e.retry_at.is_none());
+        assert!(!e.fetching && !e.refresh_pending);
+        assert!(e.session.is_empty());
+    }
 
     #[test]
     fn retry_keeps_wave_replacement_until_the_listener_changes_source() {

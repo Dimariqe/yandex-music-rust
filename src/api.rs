@@ -297,6 +297,15 @@ pub enum WaveSession {
     Clone(String),
 }
 
+pub struct WaveQuery<'a> {
+    pub station: &'a str,
+    pub selected_seeds: Option<Vec<String>>,
+    pub session: WaveSession,
+    pub queue: &'a [String],
+    pub feedbacks: &'a [Value],
+    pub incognito: bool,
+}
+
 fn missing_wave_session(error: &str) -> bool {
     if error.starts_with("HTTP 404 ") || error.starts_with("HTTP 404:")
         || error.starts_with("HTTP 410 ") || error.starts_with("HTTP 410:") {
@@ -1966,7 +1975,7 @@ impl Api {
     }
 
     pub fn wave_filters(&self, current: Option<&[String]>) -> Res<WaveFilters> {
-        let seeds = current.map(<[String]>::to_vec).or_else(|| self.wave_settings()).unwrap_or_else(|| vec![WAVE.to_owned()]);
+        let seeds = current.map(<[String]>::to_vec).or_else(|| self.wave_settings(&Load::default())).unwrap_or_else(|| vec![WAVE.to_owned()]);
         let mut request = self.desktop_req(Method::GET, "/rotor/wave/settings");
         for seed in &seeds {
             request = request.query(&[("seeds", seed)]);
@@ -1986,12 +1995,12 @@ impl Api {
 
     // ---------- волна ----------
 
-    fn session_req(&self, path: &str, body: &Value) -> Res<Value> {
-        let mut rb = self.desktop_req(Method::POST, path).json(body);
+    fn session_req(&self, path: &str, body: &Value, load: &Load) -> Res<Value> {
+        let mut rb = self.desktop_req(Method::POST, path);
         if LESS_AI.load(std::sync::atomic::Ordering::Relaxed) {
             rb = rb.header("X-Yandex-Music-AI-Content-Rate", "reduced");
         }
-        self.send_raw(rb)
+        Self::parse_raw(load.post_json(rb, body)?)
     }
 
     /// Треки волны через сессию ротора, как у оригинала.
@@ -2001,10 +2010,8 @@ impl Api {
     /// сервер подбирал треки уже с их учётом. `Session::Clone` — продолжение волны после
     /// перезапуска: сервер заводит новую сессию с историей старой. Если сессия истекла или
     /// её нет, начинается новая.
-    pub fn wave_session(
-        &self, station: &str, selected_seeds: Option<Vec<String>>, session: WaveSession,
-        queue: &[String], feedbacks: &[Value], incognito: bool,
-    ) -> Res<Batch> {
+    pub fn wave_session(&self, query: WaveQuery<'_>, load: &Load) -> Res<Batch> {
+        let WaveQuery { station, selected_seeds, session, queue, feedbacks, incognito } = query;
         let mut previous_session = None;
         match session {
             WaveSession::Next(id) => {
@@ -2012,7 +2019,7 @@ impl Api {
                 if !feedbacks.is_empty() {
                     body["feedbacks"] = json!(feedbacks);
                 }
-                match self.session_req(&format!("/rotor/session/{id}/tracks"), &body) {
+                match self.session_req(&format!("/rotor/session/{id}/tracks"), &body, load) {
                     Ok(v) => return parse_batch(&v, id.to_string()),
                     Err(e) if missing_wave_session(&e) => {
                         crate::config::log(format!("сессия {id}: {e}, начинаем новую"));
@@ -2034,7 +2041,7 @@ impl Api {
                 if incognito {
                     body["incognito"] = json!(true);
                 }
-                match self.session_req(&format!("/rotor/session/{id}/clone"), &body) {
+                match self.session_req(&format!("/rotor/session/{id}/clone"), &body, load) {
                     Ok(v) => {
                         let id = str_of(&v, "radioSessionId");
                         return parse_batch(&v, id);
@@ -2067,7 +2074,7 @@ impl Api {
             body["queue"] = json!(queue);
         }
         carry_wave_feedback(&mut body, previous_session.as_deref(), feedbacks);
-        let v = self.session_req("/rotor/session/new", &body)?;
+        let v = self.session_req("/rotor/session/new", &body, load)?;
         let id = str_of(&v, "radioSessionId");
         let mut batch = parse_batch(&v, id)?;
         batch.seeds.get_or_insert(seeds);
@@ -2135,9 +2142,11 @@ impl Api {
 
     /// Настройки «Моей волны» («По характеру», «Под настроение», «По языку»), выбранные в любом
     /// клиенте: seeds `setting…` последней волны, если это была «Моя волна».
-    pub fn wave_settings(&self) -> Option<Vec<String>> {
-        let v = match self.get_raw("/rotor/wave/last") {
+    pub fn wave_settings(&self, load: &Load) -> Option<Vec<String>> {
+        let request = self.desktop_req(Method::GET, "/rotor/wave/last");
+        let v = match load.metadata(request).and_then(Self::parse_raw) {
             Ok(v) => v,
+            Err(_) if load.cancelled() => return None,
             Err(e) => {
                 crate::config::log(format!("rotor/wave/last: {e}"));
                 return None;
@@ -2149,7 +2158,7 @@ impl Api {
 
     /// Отправить фидбек сессии (тело из [`session_event`]).
     pub fn session_feedback(&self, session: &str, body: &Value) -> Res<()> {
-        self.session_req(&format!("/rotor/session/{session}/feedback/"), body).map(|_| ())
+        self.session_req(&format!("/rotor/session/{session}/feedback/"), body, &Load::default()).map(|_| ())
     }
 
     /// Фидбек станции: radioStarted / trackStarted / trackFinished / skip.
