@@ -35,10 +35,10 @@ pub struct Group {
 /// Больше оригинал не показывает.
 const MAX_TRACKS: usize = 1000;
 
-pub fn load(api: &Api) -> Res<Vec<Day>> {
-    let mut v = api.get_raw("/music-history?fullModelsCount=50")?;
+pub fn load(api: &Api, load: &crate::stream::Load) -> Res<Vec<Day>> {
+    let mut v = api.landing_data("/music-history?fullModelsCount=50", load)?;
     trim(&mut v);
-    fill(api, &mut v);
+    fill(api, &mut v, load);
     Ok(parse(&v))
 }
 
@@ -81,7 +81,7 @@ fn key(it: &Value) -> String {
 }
 
 /// Полные данные сервер присылает только для первых треков, остальное — запросом items.
-fn fill(api: &Api, v: &mut Value) {
+fn fill(api: &Api, v: &mut Value, load: &crate::stream::Load) {
     let mut seen = HashSet::new();
     let mut want = Vec::new();
     each(v, &mut |it| {
@@ -91,7 +91,7 @@ fn fill(api: &Api, v: &mut Value) {
     });
     let mut got = HashMap::new();
     for chunk in want.chunks(200) {
-        match api.post_raw("/music-history/items", &json!({ "items": chunk })) {
+        match api.post_landing("/music-history/items", &json!({ "items": chunk }), load) {
             Ok(r) => {
                 for it in arr(&r, "items") {
                     if let Some(fm) = it.pointer("/data/fullModel") {
@@ -100,7 +100,9 @@ fn fill(api: &Api, v: &mut Value) {
                 }
             }
             Err(e) => {
-                crate::config::log(format!("история: {e}"));
+                if !load.cancelled() {
+                    crate::config::log(format!("история: {e}"));
+                }
                 break;
             }
         }

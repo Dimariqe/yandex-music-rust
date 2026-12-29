@@ -139,21 +139,41 @@ impl Load {
         Self::read_text(query, limit).await
     }
 
+    fn post(request: reqwest::blocking::RequestBuilder) -> Result<reqwest::RequestBuilder, String> {
+        let mut req = request.build().map_err(network_error)?;
+        if req.method() != reqwest::Method::POST || req.body().is_some() {
+            return Err("Ожидался запрос POST без тела".into());
+        }
+        Ok(Self::client()?
+            .post(req.url().clone())
+            .headers(std::mem::take(req.headers_mut()))
+            .timeout(STALL))
+    }
+
     pub(crate) fn post_json(
         &self,
         request: reqwest::blocking::RequestBuilder,
         body: &serde_json::Value,
     ) -> Result<(reqwest::StatusCode, String), String> {
-        let mut req = request.build().map_err(network_error)?;
-        if req.method() != reqwest::Method::POST || req.body().is_some() {
-            return Err("Ожидался запрос POST без тела".into());
-        }
-        let query = Self::client()?
-            .post(req.url().clone())
-            .headers(std::mem::take(req.headers_mut()))
-            .json(body)
-            .timeout(STALL);
-        self.wait(Self::read_text(query, 2 << 20))
+        self.post_data(request, body, 2 << 20)
+    }
+
+    pub(crate) fn post_data(
+        &self,
+        request: reqwest::blocking::RequestBuilder,
+        body: &serde_json::Value,
+        limit: usize,
+    ) -> Result<(reqwest::StatusCode, String), String> {
+        self.wait(Self::read_text(Self::post(request)?.json(body), limit))
+    }
+
+    pub(crate) fn post_form(
+        &self,
+        request: reqwest::blocking::RequestBuilder,
+        form: &[(&str, String)],
+        limit: usize,
+    ) -> Result<(reqwest::StatusCode, String), String> {
+        self.wait(Self::read_text(Self::post(request)?.form(form), limit))
     }
 
     async fn read_text(

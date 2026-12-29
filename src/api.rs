@@ -1959,8 +1959,16 @@ impl Api {
         self.send_raw(self.desktop_req(Method::GET, path))
     }
 
+    async fn landing_section(&self, path: &str) -> Res<Value> {
+        Self::parse_raw(Load::get_text(self.desktop_req(Method::GET, path), 16 << 20).await?)
+    }
+
     pub(crate) fn landing_data(&self, path: &str, load: &Load) -> Res<Value> {
-        Self::parse_raw(load.response_text(self.desktop_req(Method::GET, path), 16 << 20)?)
+        load.wait(self.landing_section(path))
+    }
+
+    pub(crate) fn post_landing(&self, path: &str, body: &Value, load: &Load) -> Res<Value> {
+        Self::parse_raw(load.post_data(self.desktop_req(Method::POST, path), body, 16 << 20)?)
     }
 
     pub fn post_raw(&self, path: &str, body: &Value) -> Res<Value> {
@@ -2011,8 +2019,8 @@ impl Api {
     }
 
     /// Обложка «Мне нравится» — это плейлист kind 3.
-    pub fn likes_cover(&self, uid: &str) -> Option<String> {
-        Load::default().wait(self.fetch_likes_cover(uid)).ok()
+    pub fn likes_cover(&self, uid: &str, load: &Load) -> Option<String> {
+        load.wait(self.fetch_likes_cover(uid)).ok()
     }
 
     async fn fetch_likes_cover(&self, uid: &str) -> Res<String> {
@@ -2149,18 +2157,41 @@ impl Api {
         Ok(())
     }
 
-    pub fn search_suggestions(&self) -> Res<Vec<String>> {
-        let data = self.get_raw("/search/suggestions/q2v")?;
-        Ok(data.get("items").and_then(Value::as_array).into_iter().flatten()
-            .filter_map(|item| item.get("query").and_then(Value::as_str).map(str::to_owned)).collect())
+    pub fn search_suggestions(&self, load: &Load) -> Res<Vec<String>> {
+        let data = self.landing_data("/search/suggestions/q2v", load)?;
+        Ok(data
+            .get("items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.get("query").and_then(Value::as_str).map(str::to_owned))
+            .collect())
     }
 
-    pub fn search_landing(&self) -> Res<SearchLanding> {
-        let chart = self.get_raw("/landing/block/chart").unwrap_or_default();
+    pub fn search_landing(&self, load: &Load) -> Res<SearchLanding> {
+        use futures_lite::future::zip;
+        let mixes = cards(&self.landing_data("/landing/block/mixes/mixes_music", load)?);
+        let section =
+            |path| async move { cards(&self.landing_section(path).await.unwrap_or_default()) };
+        let ((chart, missed), (new_playlists, history)) = load.wait(async {
+            Ok(zip(
+                zip(
+                    self.landing_section("/landing/block/chart"),
+                    section("/landing/block/editorial/compilation/foreign"),
+                ),
+                zip(
+                    section("/landing-blocks/new-playlists"),
+                    section("/landing-blocks/history"),
+                ),
+            )
+            .await)
+        })?;
+        let chart = chart.unwrap_or_default();
         Ok(SearchLanding {
-            mixes: cards(&self.get_raw("/landing/block/mixes/mixes_music")?),
-            missed: cards(&self.get_raw("/landing/block/editorial/compilation/foreign").unwrap_or_default()),
-            new_playlists: cards(&self.get_raw("/landing-blocks/new-playlists").unwrap_or_default()),
+            mixes,
+            missed,
+            new_playlists,
+            history,
             chart: chart
                 .pointer("/chart/tracks")
                 .and_then(|t| t.as_array())
@@ -2176,37 +2207,62 @@ impl Api {
                         .collect()
                 })
                 .unwrap_or_default(),
-            history: cards(&self.get_raw("/landing-blocks/history").unwrap_or_default()),
         })
     }
 
-    pub fn familiar(&self, id: &str) -> Res<(Vec<Track>, Vec<Card>)> {
-        let v = self.get_raw(&format!("/artists/{id}/familiar-you?waveTracksLimit=100&collectionTracksLimit=100&collectionAlbumsLimit=20"))?;
+    pub fn familiar(&self, id: &str, load: &Load) -> Res<(Vec<Track>, Vec<Card>)> {
+        let v = self.landing_data(&format!("/artists/{id}/familiar-you?waveTracksLimit=100&collectionTracksLimit=100&collectionAlbumsLimit=20"),load)?;
         parse_familiar(&v)
     }
 
-    pub fn artist_full(&self, id: &str) -> Res<ArtistFull> {
-        let info = self.get_raw(&format!("/artists/{id}/info"))?;
-        let a = info.get("artist").and_then(parse_artist).ok_or("нет данных об исполнителе")?;
-        let (tracks, fam, studio, albums, playlists, compilations, similar, release) = std::thread::scope(|scope| {
-            let get = move |path: &str| self.get_raw(&format!("/artists/{id}/{path}")).unwrap_or_default();
-            let block = move |name: &str| cards(&get(&format!("blocks/{name}")));
-            let tracks = scope.spawn(move || (get("tracks"), get("familiar-you/info?withWaveInfo=true&withCollectionInfo=true")));
-            let albums = scope.spawn(move || (block("artist-studio-albums"), block("artist-albums"), block("artist-compilations")));
-            let playlists = block("artist-playlists");
-            let similar = block("similar-artists");
-            let release = release_card(&get("blocks/artist-release"));
-            let (studio, albums, compilations) = albums.join().map_err(|_| "не удалось загрузить альбомы")?;
-            let (tracks, fam) = tracks.join().map_err(|_| "не удалось загрузить треки")?;
-            Ok::<_, String>((tracks, fam, studio, albums, playlists, compilations, similar, release))
-        })?;
+    pub fn artist_full(&self, id: &str, load: &Load) -> Res<ArtistFull> {
+        use futures_lite::future::zip;
+        let info = self.landing_data(&format!("/artists/{id}/info"), load)?;
+        let a = info
+            .get("artist")
+            .and_then(parse_artist)
+            .ok_or("нет данных об исполнителе")?;
+        let get = |path: &'static str| async move {
+            self.landing_section(&format!("/artists/{id}/{path}"))
+                .await
+                .unwrap_or_default()
+        };
+        let block = |name: &'static str| async move { cards(&get(name).await) };
+        let primary = async {
+            let tracks = get("tracks").await;
+            let popular = tracks
+                .get("tracks")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(parse_track)
+                .take(5)
+                .collect();
+            drop(tracks);
+            let fam = get("familiar-you/info?withWaveInfo=true&withCollectionInfo=true").await;
+            (popular, fam)
+        };
+        let albums = async {
+            let studio = block("blocks/artist-studio-albums").await;
+            (studio, block("blocks/artist-albums").await)
+        };
+        let lists = async {
+            let playlists = block("blocks/artist-playlists").await;
+            (playlists, block("blocks/artist-compilations").await)
+        };
+        let more = async {
+            let similar = block("blocks/similar-artists").await;
+            (similar, release_card(&get("blocks/artist-release").await))
+        };
+        let (((popular, fam), (studio, albums)), ((playlists, compilations), (similar, release))) =
+            load.wait(async { Ok(zip(zip(primary, albums), zip(lists, more)).await) })?;
         Ok(ArtistFull {
             id: a.id.clone(),
             name: a.name.clone(),
             cover: a.cover.clone(),
             color: a.color,
             listeners: info.pointer("/stats/lastMonthListeners").and_then(|x| x.as_u64()),
-            popular: tracks.get("tracks").and_then(|t| t.as_array()).map(|a| a.iter().filter_map(parse_track).take(5).collect()).unwrap_or_default(),
+            popular,
             familiar_tracks: fam.pointer("/collection/trackCount").and_then(|x| x.as_u64()).unwrap_or(0)
                 + fam.pointer("/wave/trackCount").and_then(|x| x.as_u64()).unwrap_or(0),
             familiar_albums: fam.pointer("/collection/albumCount").and_then(|x| x.as_u64()).unwrap_or(0),
@@ -2444,9 +2500,20 @@ impl Api {
             .unwrap_or_default())
     }
 
-    fn track_page(&self, ids: &[String], enabled: bool) -> Res<Vec<Track>> {
-        let result = self.send(self.req(Method::POST, "/tracks").form(&[("track-ids", ids.join(","))]))?;
-        Ok(result.as_array().into_iter().flatten().filter_map(|row| crate::anticensor::list_track(row, enabled)).collect())
+    fn track_rows(&self, ids: &[String], load: &Load) -> Res<Value> {
+        let request = self.req(Method::POST, "/tracks");
+        let (status, text) = load.post_form(request, &[("track-ids", ids.join(","))], 16 << 20)?;
+        Self::parse_result(status, &text)
+    }
+
+    fn track_page(&self, ids: &[String], enabled: bool, load: &Load) -> Res<Vec<Track>> {
+        let result = self.track_rows(ids, load)?;
+        Ok(result
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| crate::anticensor::list_track(row, enabled))
+            .collect())
     }
 
     // ---------- волна ----------
@@ -2674,7 +2741,7 @@ impl Api {
     pub fn liked_tracks(&self, uid: &str, load: &Load) -> Res<Vec<Track>> {
         let ids = self.liked_ids(uid, load)?;
         let enabled = crate::anticensor::enabled();
-        ordered_likes(&ids, enabled, |chunk| self.track_page(chunk, enabled))
+        ordered_likes(&ids, enabled, |chunk| self.track_page(chunk, enabled, load))
     }
 
     pub fn like(&self, uid: &str, track_full_id: &str, remove: bool) -> Res<()> {
@@ -2713,13 +2780,22 @@ impl Api {
         })
     }
 
-    pub fn artist_tracks(&self, id: &str) -> Res<Vec<Track>> {
+    pub fn artist_tracks(&self, id: &str, load: &Load) -> Res<Vec<Track>> {
         let mut out = Vec::new();
         for page in 0..10 {
-            let p = page.to_string();
-            let v = self.get(&format!("/artists/{id}/tracks"), &[("page", &p), ("page-size", "100")])?;
-            let got: Vec<Track> = v.get("tracks").and_then(|t| t.as_array()).map(|a| a.iter().filter_map(parse_track).collect()).unwrap_or_default();
-            let total = v.pointer("/pager/total").and_then(|t| t.as_u64()).unwrap_or(0) as usize;
+            let v = load.wait(self.get_result(
+                &format!("/artists/{id}/tracks?page={page}&page-size=100"),
+                16 << 20,
+            ))?;
+            let got: Vec<Track> = v
+                .get("tracks")
+                .and_then(|t| t.as_array())
+                .map(|a| a.iter().filter_map(parse_track).collect())
+                .unwrap_or_default();
+            let total = v
+                .pointer("/pager/total")
+                .and_then(|t| t.as_u64())
+                .unwrap_or(0) as usize;
             let empty = got.is_empty();
             out.extend(got);
             if empty || out.len() >= total {
@@ -2729,31 +2805,38 @@ impl Api {
         Ok(out)
     }
 
-    pub fn album(&self, id: &str) -> Res<(Album, Vec<Track>)> {
-        let v = self.get(&format!("/albums/{id}/with-tracks"), &[])?;
+    pub fn album(&self, id: &str, load: &Load) -> Res<(Album, Vec<Track>)> {
+        let v = load.wait(self.get_result(&format!("/albums/{id}/with-tracks"), 32 << 20))?;
         let album = parse_album(&v).ok_or("нет данных об альбоме")?;
-        let tracks = crate::anticensor::restore_album_with_mode(&v, crate::anticensor::enabled(), |ids| {
-            let mut rows = Vec::new();
-            for chunk in ids.chunks(250) {
-                let request = self.req(Method::POST, "/tracks").form(&[("track-ids", chunk.join(","))]);
-                if let Ok(Value::Array(batch)) = self.send(request) { rows.extend(batch); }
-            }
-            rows
-        });
+        let tracks =
+            crate::anticensor::restore_album_with_mode(&v, crate::anticensor::enabled(), |ids| {
+                let mut rows = Vec::new();
+                for chunk in ids.chunks(250) {
+                    if load.cancelled() {
+                        break;
+                    }
+                    if let Ok(Value::Array(batch)) = self.track_rows(chunk, load) {
+                        rows.extend(batch);
+                    }
+                }
+                rows
+            });
         Ok((album, tracks))
     }
 
-    pub fn playlist(&self, uid: &str, kind: &str) -> Res<(Playlist, Vec<Track>)> {
-        let v = self.get(&format!("/users/{uid}/playlists/{kind}"), &[])?;
+    pub fn playlist(&self, uid: &str, kind: &str, load: &Load) -> Res<(Playlist, Vec<Track>)> {
+        let v = load.wait(self.get_result(&format!("/users/{uid}/playlists/{kind}"), 128 << 20))?;
         let pl = parse_playlist(&v).ok_or("нет данных о плейлисте")?;
         let enabled = crate::anticensor::enabled();
-        let tracks = playlist_tracks(&v, enabled, |chunk| self.track_page(chunk, enabled))?;
+        let tracks = playlist_tracks(&v, enabled, |chunk| self.track_page(chunk, enabled, load))?;
         Ok((pl, tracks))
     }
 
-    pub fn playlists(&self, uid: &str) -> Res<Vec<Playlist>> {
-        let v = self.get(&format!("/users/{uid}/playlists/list"), &[])?;
-        Ok(v.as_array().map(|a| a.iter().filter_map(parse_playlist).collect()).unwrap_or_default())
+    pub fn playlists(&self, uid: &str, load: &Load) -> Res<Vec<Playlist>> {
+        let v = load.wait(self.get_result(&format!("/users/{uid}/playlists/list"), 32 << 20))?;
+        Ok(v.as_array()
+            .map(|a| a.iter().filter_map(parse_playlist).collect())
+            .unwrap_or_default())
     }
 
     pub fn playlist_visibility(&self, uid: &str, kind: &str, public: bool) -> Res<()> {

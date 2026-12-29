@@ -22,8 +22,12 @@ impl Ctx {
     pub(super) fn retain_searches(&self) {
         let st = self.st.borrow();
         if let Some(net) = &st.net {
-            let quick = (!st.quick.query.is_empty()).then(|| format!("search:all:{}", st.quick.query));
-            net.retain_searches(st.results_key.as_deref(), quick.as_deref());
+            let quick =
+                (!st.quick.query.is_empty()).then(|| format!("search:all:{}", st.quick.query));
+            let ui = self.ui();
+            let app = ui.global::<App>();
+            let overview = app.get_page() == Page::Search && !app.get_searching();
+            net.retain_searches(st.results_key.as_deref(), quick.as_deref(), overview);
         }
     }
 

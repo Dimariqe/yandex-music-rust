@@ -152,23 +152,24 @@ pub fn listeners_word(n: u64) -> String {
 }
 
 fn fetch(
-    api: &Api,
-    uid: &str,
+    net: &Net,
     key: &str,
     track: Option<&Track>,
-    load: Option<&Load>,
+    load: &Load,
     show_ready: impl FnOnce(&Collection),
 ) -> Res<Data> {
+    let api = &net.api;
+    let uid = net.uid.as_str();
     let (kind, arg) = key.split_once(':').unwrap_or((key, ""));
     match kind {
         "search" => {
             let (t, text) = arg.split_once(':').unwrap_or(("all", arg));
-            api.search_with(text, t, load).map(Data::Search)
+            api.search_with(text, t, Some(load)).map(Data::Search)
         }
-        "artist" => api.artist_full(arg).map(Data::Artist),
-        "search-landing" => api.search_landing().map(Data::SearchLanding),
-        "search-suggestions" => api.search_suggestions().map(Data::SearchSuggestions),
-        "album" => api.album(arg).map(|(a, tracks)| {
+        "artist" => api.artist_full(arg, load).map(Data::Artist),
+        "search-landing" => api.search_landing(load).map(Data::SearchLanding),
+        "search-suggestions" => api.search_suggestions(load).map(Data::SearchSuggestions),
+        "album" => api.album(arg, load).map(|(a, tracks)| {
             Data::List(ListData {
                 kind: ListKind::Album,
                 title: a.title.clone(),
@@ -182,7 +183,7 @@ fn fetch(
         }),
         "playlist" => {
             let (owner, k) = arg.split_once(':').ok_or("плохой ключ плейлиста")?;
-            api.playlist(owner, k).map(|(p, tracks)| {
+            api.playlist(owner, k, load).map(|(p, tracks)| {
                 Data::List(ListData {
                     kind: ListKind::Playlist,
                     title: p.title.clone(),
@@ -195,27 +196,32 @@ fn fetch(
                 })
             })
         }
-        "likes" => api
-            .liked_tracks(uid, load.ok_or("Нет запроса избранного")?)
-            .map(|tracks| {
-                Data::List(ListData {
-                    kind: ListKind::Likes,
-                    title: "Мне нравится".into(),
-                    covers: api.likes_cover(uid).into_iter().collect(),
-                    tracks: tracks.into(),
-                    familiar_albums: Vec::new(),
-                    playlist: None,
-                    album: None,
-                    artist: None,
-                })
-            }),
+        "likes" => api.liked_tracks(uid, load).map(|tracks| {
+            Data::List(ListData {
+                kind: ListKind::Likes,
+                title: "Мне нравится".into(),
+                covers: net
+                    .cached_likes_cover()
+                    .or_else(|| api.likes_cover(uid, load))
+                    .into_iter()
+                    .collect(),
+                tracks: tracks.into(),
+                familiar_albums: Vec::new(),
+                playlist: None,
+                album: None,
+                artist: None,
+            })
+        }),
         "artist-tracks" | "familiar" => {
-            let info = api.get_raw(&format!("/artists/{arg}/info"))?;
-            let a = info.get("artist").and_then(crate::api::parse_artist).ok_or("нет данных об исполнителе")?;
+            let info = api.landing_data(&format!("/artists/{arg}/info"), load)?;
+            let a = info
+                .get("artist")
+                .and_then(crate::api::parse_artist)
+                .ok_or("нет данных об исполнителе")?;
             let (tracks, familiar_albums) = if kind == "familiar" {
-                api.familiar(arg)?
+                api.familiar(arg, load)?
             } else {
-                (api.artist_tracks(arg)?, Vec::new())
+                (api.artist_tracks(arg, load)?, Vec::new())
             };
             Ok(Data::List(ListData {
                 kind: if kind == "familiar" { ListKind::Familiar } else { ListKind::Artist },
@@ -228,19 +234,13 @@ fn fetch(
                 artist: Some(a),
             }))
         }
-        "playlists" => api.playlists(uid).map(Data::Playlists),
+        "playlists" => api.playlists(uid, load).map(Data::Playlists),
         "lyrics" => api
-            .lyrics_with(
-                track.ok_or("нет метаданных трека")?,
-                load.ok_or("нет запроса текста")?,
-            )
+            .lyrics_with(track.ok_or("нет метаданных трека")?, load)
             .map(Data::Lyrics),
-        "collection" => api
-            .collection(uid, load.ok_or("Нет запроса коллекции")?, show_ready)
-            .map(Data::Collection),
-        "history" => crate::history::load(api).map(Data::History),
+        "collection" => api.collection(uid, load, show_ready).map(Data::Collection),
+        "history" => crate::history::load(api, load).map(Data::History),
         "skeleton" => {
-            let load = load.ok_or("Нет запроса страницы")?;
             let v = api.landing_data(&format!("/landing/skeleton/{arg}?showWizard=false"), load)?;
             let tabs = v
                 .pointer("/blocks")
@@ -251,7 +251,7 @@ fn fetch(
         }
         "lblock" => {
             let (kind, uri) = arg.split_once('|').ok_or("плохой ключ блока")?;
-            api.landing_data(uri, load.ok_or("Нет запроса блока")?)
+            api.landing_data(uri, load)
                 .map(|v| Data::Block(crate::landing::parse_block(kind, &v)))
         }
         _ => Err(format!("неизвестный ключ {key}")),
@@ -402,8 +402,11 @@ impl Net {
         });
     }
 
-    pub fn retain_searches(&self, main: Option<&str>, quick: Option<&str>) {
-        self.cancel_requests(|key| key.starts_with("search:") && Some(key) != main && Some(key) != quick);
+    pub fn retain_searches(&self, main: Option<&str>, quick: Option<&str>, overview: bool) {
+        self.cancel_requests(|key| match key {
+            "search-landing" | "search-suggestions" => !overview,
+            _ => key.starts_with("search:") && Some(key) != main && Some(key) != quick,
+        });
     }
 
     pub fn retain_landing(&self, active: &[String]) {
@@ -427,13 +430,32 @@ impl Net {
         self.cancel_requests(|key| key.starts_with("lyrics:"));
     }
 
-    fn request(key: &str) -> Option<Arc<Load>> {
-        (matches!(key, "collection" | "likes")
-            || matches!(
-                key.split_once(':'),
-                Some(("search" | "lyrics" | "playlist" | "lblock" | "skeleton", _))
-            ))
-        .then(|| Arc::new(Load::default()))
+    fn cached_likes_cover(&self) -> Option<String> {
+        let store = self.store.lock().unwrap();
+        let slot = store.get("collection")?;
+        if slot.loading || slot.refresh_again {
+            return None;
+        }
+        let Data::Collection(c) = slot.data.as_ref()?.as_ref().ok()?.as_ref() else {
+            return None;
+        };
+        c.likes_cover.clone()
+    }
+
+    pub fn retain_details(&self, visible: Option<&str>, requested: Option<&str>, history: bool) {
+        let visible = visible.map(Self::cache_key);
+        let requested = requested.map(Self::cache_key);
+        self.cancel_requests(|key| {
+            if key == "history" {
+                return !history;
+            }
+            let kind = key.split([':', '@']).next().unwrap_or("");
+            matches!(
+                kind,
+                "album" | "playlist" | "artist" | "artist-tracks" | "familiar" | "likes"
+            ) && Some(key) != visible.as_deref()
+                && Some(key) != requested.as_deref()
+        });
     }
 
     pub fn leave_collection(&self) {
@@ -481,11 +503,11 @@ impl Net {
                 return s.data.clone();
             }
         }
-        let request = Self::request(key);
+        let request = Arc::new(Load::default());
         st.insert(
             cache_key.to_string(),
             Slot {
-                request: request.clone(),
+                request: Some(request.clone()),
                 lyrics_track: track.cloned(),
                 data: None,
                 loading: true,
@@ -517,51 +539,54 @@ impl Net {
             }
             return;
         }
-        let request = Self::request(key);
-        let track = match st.get_mut(cache_key.as_ref()) {
-            Some(s) if s.loading => { s.refresh_again = true; return; }
-            Some(s) => { s.loading = true; s.request = request.clone(); s.lyrics_track.clone() }
-            None => return,
+        let Some(slot) = st.get_mut(cache_key.as_ref()) else {
+            return;
         };
+        if slot.loading {
+            slot.refresh_again = true;
+            return;
+        }
+        let request = Arc::new(Load::default());
+        slot.loading = true;
+        slot.request = Some(request.clone());
+        let track = slot.lyrics_track.clone();
         drop(st);
         self.load(key, cache_key.into_owned(), track, request);
     }
 
-    fn load(&self, key: &str, cache_key: String, track: Option<Track>, request: Option<Arc<Load>>) {
-        let (api, uid, store, notify, key) = (self.api.clone(), self.uid.clone(), self.store.clone(), self.notify.clone(), key.to_string());
-        let key_is_interactive=key.starts_with("lyrics:")||key.starts_with("album:")||key.starts_with("playlist:");
+    fn load(&self, key: &str, cache_key: String, track: Option<Track>, request: Arc<Load>) {
+        let net = self.clone();
+        let key = key.to_string();
+        let key_is_interactive =
+            key.starts_with("lyrics:") || key.starts_with("album:") || key.starts_with("playlist:");
         let search = key.starts_with("search:");
         let execute = move || loop {
-            if request.as_ref().is_some_and(|job| job.cancelled()) { return; }
+            let store = &net.store;
+            let notify = &net.notify;
+            if request.cancelled() {
+                return;
+            }
             let show_ready = |data: &Collection| {
                 let mut st = store.lock().unwrap();
                 let Some(slot) = st.get_mut(&cache_key) else {
                     return;
                 };
-                if slot.refresh_again
-                    || slot.data.is_some()
-                    || request.as_ref().is_some_and(|job| job.cancelled())
-                {
+                if slot.refresh_again || slot.data.is_some() || request.cancelled() {
                     return;
                 }
                 slot.data = Some(Ok(Arc::new(Data::Collection(data.clone()))));
                 drop(st);
                 notify();
             };
-            let res = fetch(
-                &api,
-                &uid,
-                &key,
-                track.as_ref(),
-                request.as_deref(),
-                show_ready,
-            )
-            .map(Arc::new);
+            let res = fetch(&net, &key, track.as_ref(), &request, show_ready).map(Arc::new);
             if let Err(e) = &res {
-                if request.is_none() { log(format!("{key}: {e}")); }
+                if !request.cancelled() && !key.starts_with("search:") {
+                    let kind = key.split(':').next().unwrap_or("");
+                    log(format!("{kind}: {e}"));
+                }
             }
             let mut st = store.lock().unwrap();
-            if request.as_ref().is_some_and(|job| job.cancelled()) {
+            if request.cancelled() {
                 return;
             }
             let Some(slot) = st.get_mut(&cache_key) else {

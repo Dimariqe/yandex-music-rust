@@ -340,6 +340,7 @@ impl Ctx {
         let ui = self.ui();
         let app = ui.global::<App>();
         if !s.uid.is_empty() && s.uid != self.st.borrow().uid { return; }
+        self.discard_obsolete_list();
         #[cfg(any(windows, target_os = "macos"))]
         if let Some(media) = self.media.borrow_mut().as_mut() {
             #[cfg(target_os = "macos")]
@@ -1012,6 +1013,7 @@ impl Ctx {
             }
             _ => {}
         }
+        self.retain_details();
     }
 
     /// «Смотреть всё»: всё содержимое блока, у коллекции — с вкладками.
@@ -1542,20 +1544,52 @@ impl Ctx {
         }
     }
 
+    fn retain_details(&self) {
+        let page = self.ui().global::<App>().get_page();
+        let st = self.st.borrow();
+        let Some(net) = st.net.as_ref() else { return };
+        let visible = match page {
+            Page::List => st.list_key.as_deref(),
+            Page::Artist => st.artist_key.as_deref(),
+            _ => None,
+        };
+        let requested = st
+            .pending_list
+            .as_ref()
+            .filter(|(request, _, _)| self.player.selected(*request))
+            .map(|(_, key, _)| key.as_str());
+        net.retain_details(visible, requested, page == Page::History);
+    }
+
+    fn discard_obsolete_list(&self) {
+        if self
+            .st
+            .borrow()
+            .pending_list
+            .as_ref()
+            .is_some_and(|(request, _, _)| !self.player.selected(*request))
+        {
+            self.st.borrow_mut().pending_list = None;
+            self.retain_details();
+        }
+    }
+
     fn request_list(self: &Rc<Self>, key: String, selected: Option<String>) {
         let Some(net) = self.st.borrow().net.clone() else { return };
         net.retry_failed(&key);
         self.st.borrow_mut().pending_list = Some((self.player.select(), key, selected));
+        self.retain_details();
         self.resolve_list();
     }
 
     fn resolve_list(self: &Rc<Self>) {
-        let Some((request, key, selected)) = self.st.borrow().pending_list.clone() else { return };
-        if !self.player.selected(request) {
-            self.st.borrow_mut().pending_list = None;
+        self.discard_obsolete_list();
+        let Some((_, key, selected)) = self.st.borrow().pending_list.clone() else {
             return;
-        }
-        let Some(net) = self.st.borrow().net.clone() else { return };
+        };
+        let Some(net) = self.st.borrow().net.clone() else {
+            return;
+        };
         let Some(result) = net.get(&key) else { return };
         if net.is_loading(&key) { return; }
         self.st.borrow_mut().pending_list = None;

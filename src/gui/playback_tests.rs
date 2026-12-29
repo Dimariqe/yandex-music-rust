@@ -928,6 +928,137 @@ fn search_replaces_actions_immediately_and_allows_retrying_the_same_query() {
 }
 
 #[test]
+fn replacing_a_playlist_interrupts_its_track_lookup_but_retains_a_play_request() {
+    let server = crate::test_server::Server::new();
+    let (ctx, ui, net, commands) = test_view(server.api());
+    let visible = "playlist:42:11";
+    ctx.navigate(Page::List, Some(visible.into()), true);
+    let list = server.request();
+    assert_eq!(list.path, "/users/42/playlists/11");
+    list.respond(200,r#"{"result":{"uid":42,"kind":11,"title":"Test","revision":4,"tracks":[{"id":"7"},{"id":"8"}]}}"#);
+    let details = server.request();
+    assert_eq!(details.path, "/tracks");
+    assert_eq!(details.body, "track-ids=7%2C8");
+    ctx.navigate(Page::List, Some("album:12".into()), true);
+    details.expect_closed();
+    assert!(net.peek(visible).is_none());
+    let album = server.request();
+    assert_eq!(album.path, "/albums/12/with-tracks");
+    let requested = "playlist:42:19";
+    ctx.request_list(requested.into(), Some("72".into()));
+    let other = server.request();
+    assert_eq!(other.path, "/users/42/playlists/19");
+    ctx.navigate(Page::Settings, None, true);
+    album.expect_closed();
+    assert!(net.is_loading(requested));
+    other.respond(200,r#"{"result":{"uid":42,"kind":19,"title":"Test","revision":3,"tracks":[{"track":{"id":71,"title":"A","available":true}},{"track":{"id":72,"title":"B","available":true}}]}}"#);
+    let limit = Instant::now() + Duration::from_secs(8);
+    while net.is_loading(requested) {
+        assert!(Instant::now() < limit);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    ctx.refresh();
+    assert_eq!(ui.global::<App>().get_page(), Page::Settings);
+    assert!(commands()
+        .iter()
+        .any(|c| matches!(c,Cmd::PlayList{tracks,start:1,..} if tracks[1].id=="72")));
+    server.assert_idle();
+}
+
+#[test]
+fn closing_the_artist_history_or_search_cancels_their_additional_reads() {
+    let server = crate::test_server::Server::new();
+    let (ctx, _ui, net, _) = test_view(server.api());
+    ctx.navigate(Page::Artist, Some("artist:5".into()), true);
+    let info = server.request();
+    assert_eq!(info.path, "/artists/5/info");
+    info.respond(200, r#"{"result":{"artist":{"id":5,"name":"A"}}}"#);
+    let pending: Vec<_> = (0..4).map(|_| server.request()).collect();
+    ctx.navigate(Page::History, None, true);
+    for r in pending {
+        r.expect_closed();
+    }
+    let history = server.request();
+    assert_eq!(history.path, "/music-history?fullModelsCount=50");
+    history.respond(200,r#"{"result":{"historyTabs":[{"items":[{"tracks":[{"type":"track","data":{"itemId":"14"}}]}]}]}}"#);
+    let tracks = server.request();
+    assert_eq!(tracks.path, "/music-history/items");
+    net.invalidate_idle("search-suggestions");
+    net.invalidate_idle("search-landing");
+    ctx.navigate(Page::Search, Some("".into()), true);
+    tracks.expect_closed();
+    let search: Vec<_> = (0..2).map(|_| server.request()).collect();
+    ctx.search("query", true);
+    for r in search {
+        r.expect_closed();
+    }
+    assert!(net.peek("search-suggestions").is_none());
+    assert!(net.peek("search-landing").is_none());
+    ctx.navigate(Page::Settings, None, true);
+    server.assert_idle();
+}
+
+#[test]
+fn a_new_player_selection_cancels_a_list_no_longer_needed_for_playback() {
+    let server = crate::test_server::Server::new();
+    let (ctx, ui, net, commands) = test_view(server.api());
+    ctx.request_list("likes".into(), None);
+    let first = server.request();
+    assert_eq!(first.path, "/users/42/likes/tracks");
+    first.respond(200, r#"{"result":{"library":{"tracks":[{"id":11}]}}}"#);
+    let details = server.request();
+    assert_eq!(details.path, "/tracks");
+    ctx.player.select();
+    ctx.sync_player();
+    details.expect_closed();
+    assert_eq!(ui.global::<App>().get_page(), Page::Search);
+    assert!(ctx.st.borrow().pending_list.is_none());
+    assert!(net.peek("likes").is_none());
+    assert!(!commands().iter().any(|v| matches!(v, Cmd::PlayList { .. })));
+    server.assert_idle();
+}
+
+#[test]
+fn opening_likes_reuses_the_current_collection_cover_and_preserves_track_order() {
+    let server = crate::test_server::Server::new();
+    let (ctx, _ui, net, _) = test_view(server.api());
+    net.seed(
+        "collection",
+        Some(Ok(Data::Collection(Collection {
+            likes_cover: Some("liked-%%".into()),
+            ..Default::default()
+        }))),
+    );
+    ctx.navigate(Page::List, Some("likes".into()), true);
+    let index = server.request();
+    index.respond(
+        200,
+        r#"{"result":{"library":{"tracks":[{"id":"84"},{"id":17}]}}}"#,
+    );
+    let tracks = server.request();
+    assert_eq!(tracks.body, "track-ids=84%2C17");
+    tracks.respond(200,r#"{"result":[{"id":17,"title":"A","available":true},{"id":84,"title":"B","available":true}]}"#);
+    let limit = Instant::now() + Duration::from_secs(8);
+    while net.is_loading("likes") {
+        assert!(Instant::now() < limit);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let data = net.get("likes").unwrap().unwrap();
+    let Data::List(list) = data.as_ref() else {
+        panic!()
+    };
+    assert_eq!(list.covers, ["liked-%%"]);
+    assert_eq!(
+        list.tracks
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect::<Vec<_>>(),
+        ["84", "17"]
+    );
+    server.assert_idle();
+}
+
+#[test]
 fn replacing_a_grid_or_artist_page_cancels_the_old_request() {
     let server = crate::test_server::Server::new();
     let (ctx, _ui, net, _) = test_view(server.api());
@@ -2165,7 +2296,7 @@ fn stale_lyrics_close_the_connection_then_fall_back_to_plain_text_and_retry() {
         recv.recv_timeout(Duration::from_secs(5)).unwrap(),
         "started"
     );
-    net.retain_searches(None, None);
+    net.retain_searches(None, None, false);
     assert!(net.is_loading("lyrics:71000001"));
     switch(71000002);
     assert_eq!(recv.recv_timeout(Duration::from_secs(5)).unwrap(), "closed");
