@@ -19,6 +19,40 @@ fn tone() -> (Arc<Buf>, Vec<f32>) {
 }
 
 #[test]
+fn prefetch_delivers_audio_ahead_of_the_transition_without_repeating_the_entrance() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("entry.wav");
+    let rate = 48_000u32;
+    let bytes = 2 * rate;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((bytes + 36).to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wav.extend(rate.to_le_bytes());
+    wav.extend(bytes.to_le_bytes());
+    wav.extend(b"\x02\0\x10\0data");
+    wav.extend(bytes.to_le_bytes());
+    for i in 0..rate {
+        wav.extend((i as i16).to_le_bytes());
+    }
+    std::fs::write(&path, &wav).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut e = Engine::new(tx, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+    e.paused = false;
+    e.loaded = true;
+    e.current = Some(tests::test_song(1));
+    e.sh().duration = 5.0;
+    e.queue.push_back(Track::on_device(path, "Test".into(), String::new()));
+    e.prefetch_next();
+    e.handle(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    let (_, (_buf, mut decoder)) = e.prefetch.take().unwrap();
+    assert!(decoder.current_frame_len().unwrap() >= rate as usize / 5);
+    let mut head = decoder.take_head().unwrap();
+    let combined = std::iter::from_fn(|| head.sample(rate, 1)).chain(decoder);
+    let original = Decoder::new(std::io::Cursor::new(wav)).unwrap();
+    assert!(combined.eq(original));
+}
+
+#[test]
 fn transition_reads_compressed_media_off_the_output_thread() {
     use std::io::{Read, Seek, SeekFrom};
     use symphonia::core::io::MediaSource;

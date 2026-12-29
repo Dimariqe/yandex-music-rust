@@ -357,6 +357,11 @@ fn round3(x: f64) -> f64 {
 /// Трек, который качается, и декодер, уже прочитавший его начало.
 type Audio = (Arc<Buf>, Decoder);
 
+fn prime_next((buf, mut decoder): Audio) -> Audio {
+    decoder.prime();
+    (buf, decoder)
+}
+
 struct PreparedMix {
     plan: crate::crossfade::Plan,
     intro: Option<Decoder>,
@@ -512,13 +517,14 @@ impl MixProbe {
                     if let Some(tempo) = plan.tempo { source.match_tempo(tempo) } else { Some(source) }
                 };
                 let edited = plan.cue > 0.0 || plan.tempo.is_some();
-                let intro = if edited { prepare() } else { None };
+                let mut intro = if edited { prepare() } else { None };
                 if edited && intro.is_none() {
                     plan = crate::crossfade::Plan::basic(seconds, duration, next_duration);
                 }
                 if let Some(trim) = overlap_headroom(&current, &upcoming, &plan, intro.as_ref()) {
                     plan.mix.trim = trim;
                 }
+                if let Some(decoder) = &mut intro { decoder.prime(); }
                 Some(PreparedMix { plan, intro, style: None })
             });
             if send.send(plan).is_err() || alive.strong_count()==0 {return;}
@@ -2559,7 +2565,7 @@ impl Engine {
         let ticket = pending.begin();
         self.horizon=Some(Horizon{next:id.clone(),after:track.id.clone(),revision:self.prefetch_revision,audio,loaded:None,following:Default::default(),_request:pending});
         crate::net::background(move||{
-            let result = load_media(api.as_ref(), &track, enabled, Duration::from_secs(4), &ticket);
+            let result = load_media(api.as_ref(), &track, enabled, Duration::from_secs(4), &ticket).map(prime_next);
             drop(ticket);
             let _ = send.send(result);
         });
@@ -2685,7 +2691,7 @@ impl Engine {
         let tx = self.tx.clone();
         let ticket = self.prefetch_ticket.begin();
         crate::net::background(move || {
-            let res = load_media(api.as_ref(), &next, enabled, Duration::from_secs(4), &ticket);
+            let res = load_media(api.as_ref(), &next, enabled, Duration::from_secs(4), &ticket).map(prime_next);
             if ticket.cancelled() { return; }
             drop(ticket);
             let _ = tx.send(Msg::Prefetch { id: next.id, revision, res });

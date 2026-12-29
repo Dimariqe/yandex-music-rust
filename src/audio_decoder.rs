@@ -149,6 +149,17 @@ impl Decoder {
         }
     }
 
+    pub(crate) fn prime(&mut self) {
+        if self.intro.is_some() || self.ended { return; }
+        let channels = usize::from(self.channels);
+        let count = (self.rate as usize / 4).min(131_072 / channels) * channels;
+        let mut pcm = Vec::with_capacity(count);
+        pcm.extend(self.by_ref().take(count));
+        if !pcm.is_empty() {
+            self.intro = Some(Intro::new(pcm));
+        }
+    }
+
     pub(crate) fn match_tempo(mut self, tempo: crate::crossfade::tempo::Tempo) -> Option<Self> {
         if self.channels > 2 || !(8_000..=96_000).contains(&self.rate) { return None; }
         let channels = usize::from(self.channels);
