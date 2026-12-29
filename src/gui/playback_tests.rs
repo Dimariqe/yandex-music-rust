@@ -3108,6 +3108,58 @@ fn changing_editions_and_closing_artwork_cannot_leave_the_old_image_or_song_deta
 }
 
 #[test]
+fn wave_retries_back_off_once_per_failure_and_expire_with_the_song() {
+    let (ctx, ui, _, _) = test_view(Api::new(""));
+    let app = ui.global::<App>();
+    {
+        let mut st = ctx.st.borrow_mut();
+        let retry = &mut st.wave_words_request.retry;
+        for error in [
+            "HTTP 401 Unauthorized",
+            "HTTP 403 Forbidden",
+            "HTTP 404 Not Found",
+        ] {
+            retry.failed(error);
+            assert!(retry.at.is_none());
+        }
+        let mut previous = Duration::ZERO;
+        for error in [
+            "HTTP 503",
+            "HTTP 408",
+            "HTTP 429",
+            "timeout",
+            "busy",
+            "unavailable",
+            "again",
+        ] {
+            let at = Instant::now();
+            retry.failed(error);
+            let delay = retry.at.unwrap().duration_since(at);
+            assert!(delay >= Duration::from_millis(650));
+            assert!(delay <= Duration::from_secs(301));
+            assert!(delay + Duration::from_millis(50) >= previous);
+            assert!(!retry.due());
+            retry.at = Some(Instant::now());
+            assert!(retry.due());
+            assert!(!retry.due());
+            previous = delay;
+        }
+        st.wave_art_request.retry.failed("timeout");
+        st.wave_words_request.retry.failed("timeout");
+        st.account_reads.wheel_retry.failed("timeout");
+    }
+    ctx.clear_wave_details(&app);
+    {
+        let st = ctx.st.borrow();
+        assert!(st.wave_art_request.retry.at.is_none());
+        assert_eq!(st.wave_words_request.retry.failures, 0);
+        assert!(st.account_reads.wheel_retry.at.is_some());
+    }
+    ctx.end_session();
+    assert!(ctx.st.borrow().account_reads.wheel_retry.at.is_none());
+}
+
+#[test]
 fn leaving_a_song_cancels_both_wave_requests_and_keeps_the_full_card_context() {
     use std::io::{BufRead, BufReader, Read};
     use std::net::TcpListener;

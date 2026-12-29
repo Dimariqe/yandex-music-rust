@@ -94,7 +94,32 @@ struct GridPage {
 }
 
 #[derive(Default)]
+struct WaveReadRetry {
+    at: Option<Instant>,
+    failures: usize,
+}
+
+impl WaveReadRetry {
+    fn failed(&mut self, error: &str) {
+        if error.starts_with("HTTP 4")
+            && !error.starts_with("HTTP 408")
+            && !error.starts_with("HTTP 429")
+        {
+            return;
+        }
+        let delay = [650, 2500, 10000, 30000, 120000, 300000];
+        self.at = Some(Instant::now() + Duration::from_millis(delay[self.failures]));
+        self.failures = (self.failures + 1).min(delay.len() - 1);
+    }
+
+    fn due(&mut self) -> bool {
+        self.at.take_if(|at| *at <= Instant::now()).is_some()
+    }
+}
+
+#[derive(Default)]
 struct WaveRequest {
+    retry: WaveReadRetry,
     pending: crate::stream::Pending,
     last: Option<Instant>,
     timer: Timer,
@@ -102,6 +127,7 @@ struct WaveRequest {
 
 impl WaveRequest {
     fn cancel(&mut self) {
+        self.retry = Default::default();
         self.timer.stop();
         self.pending.cancel();
     }
@@ -130,6 +156,7 @@ struct AccountReads {
     profile: crate::stream::Pending,
     settings: crate::stream::Pending,
     wheel: crate::stream::Pending,
+    wheel_retry: WaveReadRetry,
     filters: crate::stream::Pending,
 }
 
@@ -448,6 +475,9 @@ impl Ctx {
         let wave_visible = visible && app.get_page() == Page::Wave && !app.get_mini()
             && !app.get_logged_out() && !app.get_fullscreen();
         if wave_visible {
+            if self.st.borrow_mut().account_reads.wheel_retry.due() {
+                self.load_wheel();
+            }
             self.sync_vibe(playing_now, track_color);
         }
         #[cfg(any(windows, target_os = "macos"))]
@@ -594,37 +624,57 @@ impl Ctx {
 
     fn load_wave_artwork(self: &Rc<Self>, track: &Track) {
         let key = track.full_id();
-        if self.st.borrow().wave_art_track.as_ref() == Some(&key) {
-            return;
-        }
-        let net = {
+        let (net, retry) = {
             let mut st = self.st.borrow_mut();
-            st.wave_art_request.cancel();
-            st.wave_art_track = Some(key.clone());
-            st.net.clone()
+            let retry = st.wave_art_track.as_ref() == Some(&key);
+            if retry {
+                if !st.wave_art_request.retry.due() {
+                    return;
+                }
+            } else {
+                st.wave_art_request.cancel();
+                st.wave_art_track = Some(key.clone());
+            }
+            (st.net.clone(), retry)
         };
-        let ui = self.ui();
-        let app = ui.global::<App>();
-        app.set_wave_artwork(Image::default());
-        app.set_wave_artwork_is_artist(false);
-        self.images.dismiss(ImageTarget::WaveArtist);
-        self.images.dismiss(ImageTarget::WaveCover);
-        let album_px = self.size_for(300.0);
-        if let Some(url) = track.cover_url(album_px) {
-            self.set_wave_image(key.clone(), &url, album_px, false);
+        if !retry {
+            let ui = self.ui();
+            let app = ui.global::<App>();
+            app.set_wave_artwork(Image::default());
+            app.set_wave_artwork_is_artist(false);
+            self.images.dismiss(ImageTarget::WaveArtist);
+            self.images.dismiss(ImageTarget::WaveCover);
+            let album_px = self.size_for(300.0);
+            if let Some(url) = track.cover_url(album_px) {
+                self.set_wave_image(key.clone(), &url, album_px, false);
+            }
         }
         if let Some(url) = &track.wave_cutout {
             self.set_wave_image(key, url, self.size_for(480.0), true);
         } else if let Some(net) = net {
             let track = track.clone();
             self.st.borrow_mut().wave_art_request.submit(move |load| {
-                if let Ok(Some(url)) = net.api.wave_cutout(&track, &load) {
-                    let _ = slint::invoke_from_event_loop(move || with_ctx(|ctx| {
-                        if !load.cancelled() && ctx.current_session(&net) && ctx.st.borrow().wave_art_track.as_ref() == Some(&key) {
-                            ctx.set_wave_image(key, &url, ctx.size_for(480.0), true);
-                        }
-                    }));
+                let result = net.api.wave_cutout(&track, &load);
+                if load.cancelled() || matches!(result, Ok(None)) {
+                    return;
                 }
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_ctx(|ctx| {
+                        if load.cancelled()
+                            || !ctx.current_session(&net)
+                            || ctx.st.borrow().wave_art_track.as_ref() != Some(&key)
+                        {
+                            return;
+                        }
+                        match result {
+                            Ok(Some(url)) => {
+                                ctx.set_wave_image(key, &url, ctx.size_for(480.0), true)
+                            }
+                            Err(error) => ctx.st.borrow_mut().wave_art_request.retry.failed(&error),
+                            Ok(None) => {}
+                        }
+                    })
+                });
             });
         }
     }
@@ -659,12 +709,19 @@ impl Ctx {
             return;
         };
         let mut st = self.st.borrow_mut();
-        if st.wave_words_for.as_ref().is_some_and(|(id, seeds)| {
+        let retry = st.wave_words_for.as_ref().is_some_and(|(id, seeds)| {
             *id == track.id && source.explicit_seeds().map_or_else(
                 || seeds.len() == 1 && seeds[0] == station,
                 |active| active == seeds.as_slice()
             )
-        }) { return; }
+        });
+        if retry {
+            if !st.wave_words_request.retry.due() {
+                return;
+            }
+        } else {
+            st.wave_words_request.cancel();
+        }
         let Some(net) = st.net.clone() else { return };
         let seeds = source.explicit_seeds().map_or_else(|| vec![station.to_owned()], <[String]>::to_vec);
         let request = (track.id.clone(), seeds);
@@ -688,7 +745,19 @@ impl Ctx {
                 }
                 Ok(None) => {}
                 Err(_) if load.cancelled() => {}
-                Err(e) => log(format!("Карточка «Моей волны»: {e}")),
+                Err(e) => {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_ctx(|ctx| {
+                            if !load.cancelled()
+                                && ctx.current_session(&net)
+                                && ctx.st.borrow().wave_words_for.as_ref() == Some(&request)
+                            {
+                                ctx.st.borrow_mut().wave_words_request.retry.failed(&e);
+                                log(format!("Карточка «Моей волны»: {e}"));
+                            }
+                        })
+                    });
+                }
             }
         });
     }
@@ -718,18 +787,18 @@ impl Ctx {
             _ => self.refresh(),
         }
 
-        let (likes, profile, prefs, wheel) = {
+        let (likes, profile, prefs) = {
             let mut st = self.st.borrow_mut();
             st.entity_changes = ["artists", "albums", "playlists"]
                 .into_iter()
                 .map(|kind| (kind, HashMap::new()))
                 .collect();
             let reads = &mut st.account_reads;
+            reads.wheel_retry = Default::default();
             (
                 reads.likes.begin(),
                 reads.profile.begin(),
                 reads.settings.begin(),
-                reads.wheel.begin(),
             )
         };
         let library = net.clone();
@@ -750,36 +819,7 @@ impl Ctx {
                     });
                 });
         });
-        let wheel_net = net.clone();
-        crate::net::interactive(move || {
-            let mut result = wheel_net.api.wheel(&wheel);
-            if result.is_err() {
-                if wheel
-                    .wait(async {
-                        tokio::time::sleep(Duration::from_millis(650)).await;
-                        Ok(())
-                    })
-                    .is_err()
-                {
-                    return;
-                }
-                result = wheel_net.api.wheel(&wheel);
-            }
-            if wheel.cancelled() {
-                return;
-            }
-            let _ = slint::invoke_from_event_loop(move || {
-                with_ctx(|c| {
-                    if !c.current_session(&wheel_net) {
-                        return;
-                    }
-                    match result {
-                        Ok(items) => c.set_wheel(items),
-                        Err(e) => log(format!("wheel: {e}")),
-                    }
-                })
-            });
-        });
+        self.load_wheel();
         self.reload_pins();
         let weak = self.ui.clone();
         let profile_net = net.clone();
@@ -1678,6 +1718,40 @@ impl Ctx {
         st.displayed_track = None;
         drop(st);
         self.sync_player();
+    }
+
+    fn load_wheel(&self) {
+        let (net, load) = {
+            let mut st = self.st.borrow_mut();
+            let Some(net) = st.net.clone() else { return };
+            (net, st.account_reads.wheel.begin())
+        };
+        crate::net::interactive(move || {
+            if load.cancelled() {
+                return;
+            }
+            let result = net.api.wheel(&load);
+            if load.cancelled() {
+                return;
+            }
+            let _ = slint::invoke_from_event_loop(move || {
+                with_ctx(|ctx| {
+                    if load.cancelled() || !ctx.current_session(&net) {
+                        return;
+                    }
+                    match result {
+                        Ok(items) => {
+                            ctx.st.borrow_mut().account_reads.wheel_retry = Default::default();
+                            ctx.set_wheel(items);
+                        }
+                        Err(e) => {
+                            ctx.st.borrow_mut().account_reads.wheel_retry.failed(&e);
+                            log(format!("wheel: {e}"));
+                        }
+                    }
+                })
+            });
+        });
     }
 
     fn set_wheel(self: &Rc<Self>, items: Vec<crate::api::WheelItem>) {

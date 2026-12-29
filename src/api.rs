@@ -3137,8 +3137,8 @@ impl Api {
         )?;
         Ok(v.get("items")
             .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+            .ok_or("Сервис не вернул карточки волны")?
+            .iter()
             .filter_map(parse_wheel_item)
             .collect())
     }
