@@ -100,7 +100,7 @@ fn launch() -> Result<(), slint::PlatformError> {
     #[cfg(windows)]
     match backend.select() {
         Err(error) if error.to_string().contains("no GPU-backed WGPU adapter") => {
-            config::log(format!("Аппаратный DirectX 12 недоступен: {error}"));
+            config::log(format!("Аппаратный рендеринг недоступен: {error}"));
             slint::BackendSelector::new().backend_name("winit".into())
                 .renderer_name("skia-software".into()).select()?;
         }
@@ -123,20 +123,27 @@ fn windows_backend(backend: slint::BackendSelector, software: bool) -> slint::Ba
     if software {
         return backend.renderer_name("skia-software".into());
     }
-    match futures_lite::future::block_on(directx_graphics()) {
+    match futures_lite::future::block_on(async {
+        match windows_graphics(wgpu::Backends::DX12).await {
+            Ok(config) => Ok(config),
+            Err(dx) => windows_graphics(wgpu::Backends::VULKAN)
+                .await
+                .map_err(|vk| format!("DirectX 12: {dx}, Vulkan: {vk}")),
+        }
+    }) {
         Ok(config) => backend.renderer_name("skia".into()).require_wgpu_30(config),
         Err(error) => {
-            config::log(format!("Аппаратный DirectX 12 недоступен: {error}"));
+            config::log(format!("Аппаратный рендеринг недоступен: {error}"));
             backend.renderer_name("skia-software".into())
         }
     }
 }
 
 #[cfg(windows)]
-async fn directx_graphics() -> Result<slint::wgpu_30::WGPUConfiguration, String> {
+async fn windows_graphics(backends: wgpu::Backends) -> Result<slint::wgpu_30::WGPUConfiguration, String> {
     let settings = slint::wgpu_30::WGPUSettings::default();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::DX12,
+        backends,
         flags: settings.instance_flags,
         backend_options: settings.backend_options,
         memory_budget_thresholds: settings.instance_memory_budget_thresholds,

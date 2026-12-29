@@ -61,9 +61,10 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
 arboard = { version = "3.7", default-features = false }
 futures-lite = "2"
-slint = { version = "1.18", default-features = false, features = ["accessibility", "unstable-wgpu-30"] }
+slint = { version = "1.18", default-features = false, features = ["accessibility", "unstable-wgpu-30", "renderer-skia-vulkan"] }
 windows = { version = "0.62", features = ["Foundation", "Media", "Storage_Streams", "Win32_Foundation", "Win32_System_WinRT"] }
-wgpu = { version = "30", default-features = false, features = ["dx12", "wgsl", "glsl", "naga-ir"] }
+wgpu = { version = "30", default-features = false, features = ["dx12", "vulkan", "wgsl", "glsl", "naga-ir"] }
+skia-bindings = { version = "0.153.3", default-features = false, features = ["svg"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
