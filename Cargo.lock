@@ -3194,6 +3194,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
+name = "kodecs-aac"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85c7d13a51d5a65e011c3e27623e18cbf38350cdd73c79d82424d787fa3aa00a"
+
+[[package]]
 name = "kurbo"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3566,6 +3572,7 @@ dependencies = [
  "hmac 0.12.1",
  "i-slint-backend-testing",
  "image",
+ "kodecs-aac",
  "lewton",
  "md-5",
  "miniz_oxide 0.8.9",

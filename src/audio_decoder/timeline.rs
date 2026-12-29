@@ -127,6 +127,7 @@ impl Boxes<'_> {
 pub(crate) struct Metadata {
     edit: Option<Edit>,
     cbr: Option<u64>,
+    pub(super) adts: Option<[u8; 7]>,
 }
 
 impl Metadata {
@@ -221,7 +222,16 @@ pub(crate) fn read(stream: &mut MediaSourceStream) -> io::Result<Metadata> {
         if &first[4..8] == b"ftyp" {
             m.edit = scan.inspect();
         } else {
-            m.cbr = cbr(&mut scan, first);
+            let offset = crate::tags::existing_id3_len(&first) as u64;
+            if first[0] == 255 || offset > 0 {
+                let end = scan.stream.byte_len().unwrap_or(u64::MAX);
+                m.adts = scan
+                    .read::<7>(&(offset..end))
+                    .filter(|h| super::adts::packet_len(h).is_some());
+                if m.adts.is_none() {
+                    m.cbr = cbr(&mut scan, first);
+                }
+            }
         }
     }
     if stream.seek_buffered(0) != 0 {

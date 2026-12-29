@@ -1,5 +1,7 @@
 pub(crate) mod adts;
 pub(crate) mod timeline;
+mod aac;
+mod packet;
 mod vorbis;
 pub(crate) mod flac32;
 use flac32::WideFlac;
@@ -44,7 +46,7 @@ use symphonia::core::{
 enum Frames {
     Packets {
         format: Box<dyn FormatReader>,
-        codec: vorbis::PacketDecoder,
+        codec: packet::PacketDecoder,
         track_id: u32,
         time_base: Option<TimeBase>,
         window: timeline::Window,
@@ -86,7 +88,7 @@ impl Decoder {
             let meta = timeline::read(&mut stream)?;
             let format = adts::probe().format(&Hint::new(), stream, &Default::default(), &Default::default())?.format;
             let (track, codec) = format.tracks().iter().find_map(|track| {
-                let codec = vorbis::PacketDecoder::new(&track.codec_params).ok()?;
+                let codec = packet::PacketDecoder::new(&track.codec_params, meta.adts).ok()?;
                 Some((track, codec))
             }).ok_or(Error::Unsupported("no supported audio track"))?;
             let track_id = track.id;

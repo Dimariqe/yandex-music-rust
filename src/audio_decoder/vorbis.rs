@@ -4,40 +4,9 @@ use lewton::{
 };
 use symphonia::core::{
     audio::{AsAudioBufferRef, AudioBuffer, AudioBufferRef, Signal, SignalSpec},
-    codecs::{CodecParameters, Decoder, CODEC_TYPE_VORBIS},
+    codecs::CodecParameters,
     errors::{Error, Result},
-    formats::Packet,
 };
-
-pub(super) enum PacketDecoder {
-    Native(Box<dyn Decoder>),
-    Multichannel(Box<Surround>),
-}
-
-impl PacketDecoder {
-    pub(super) fn new(params: &CodecParameters) -> Result<Self> {
-        if params.codec == CODEC_TYPE_VORBIS && params.channels.is_some_and(|c| c.count() > 2) {
-            return Ok(Self::Multichannel(Box::new(Surround::new(params)?)));
-        }
-        symphonia::default::get_codecs()
-            .make(params, &Default::default())
-            .map(Self::Native)
-    }
-
-    pub(super) fn reset(&mut self) {
-        match self {
-            Self::Native(codec) => codec.reset(),
-            Self::Multichannel(codec) => codec.prev = PreviousWindowRight::new(),
-        }
-    }
-
-    pub(super) fn decode(&mut self, packet: &Packet) -> Result<AudioBufferRef<'_>> {
-        match self {
-            Self::Native(codec) => codec.decode(packet),
-            Self::Multichannel(codec) => codec.decode(packet.buf()),
-        }
-    }
-}
 
 fn order(channels: usize) -> Result<&'static [usize]> {
     match channels {
@@ -60,7 +29,7 @@ pub(super) struct Surround {
 }
 
 impl Surround {
-    fn new(params: &CodecParameters) -> Result<Self> {
+    pub(super) fn new(params: &CodecParameters) -> Result<Self> {
         let invalid = || Error::DecodeError("invalid multichannel Vorbis header");
         let extra = params.extra_data.as_deref().ok_or_else(invalid)?;
         let (header, setup) = extra.split_at_checked(30).ok_or_else(invalid)?;
@@ -84,7 +53,11 @@ impl Surround {
         })
     }
 
-    fn decode(&mut self, data: &[u8]) -> Result<AudioBufferRef<'_>> {
+    pub(super) fn reset(&mut self) {
+        self.prev = PreviousWindowRight::new();
+    }
+
+    pub(super) fn decode(&mut self, data: &[u8]) -> Result<AudioBufferRef<'_>> {
         self.samples.clear();
         let pcm = read_audio_packet_generic::<Vec<Vec<f32>>>(
             &self.ident,
@@ -110,8 +83,9 @@ impl Surround {
 
 #[cfg(test)]
 mod tests {
+    use super::super::packet::PacketDecoder;
     use super::*;
-    use symphonia::core::audio::Channels;
+    use symphonia::core::{audio::Channels, codecs::CODEC_TYPE_VORBIS};
 
     #[test]
     fn centre_lfe_and_surround_are_routed_to_wave_speaker_order() {
@@ -142,7 +116,7 @@ mod tests {
         for size in [0, 5, 29, 30, 31, 86] {
             params.with_extra_data(vec![0; size].into_boxed_slice());
             assert!(matches!(
-                PacketDecoder::new(&params),
+                PacketDecoder::new(&params, None),
                 Err(Error::DecodeError(_))
             ));
         }
