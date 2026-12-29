@@ -1,3 +1,5 @@
+mod tiles;
+
 use ort::{session::Session, value::TensorRef};
 #[cfg(target_os = "macos")]
 use ort::value::Tensor;
@@ -274,7 +276,7 @@ fn path(model: &Model, generation: u64, completed: usize) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn cpu_hybrid(path: &std::path::Path) -> Result<Vec<u8>> {
+fn cpu_hybrid(path: &std::path::Path, tiled: bool) -> Result<Vec<u8>> {
     use onnx_protobuf::{Message, ModelProto, TensorProto, tensor_proto::DataType};
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     if !verify(&bytes, &HYBRID) {
@@ -308,6 +310,9 @@ fn cpu_hybrid(path: &std::path::Path) -> Result<Vec<u8>> {
         keep.push(live);
     }
     g.node.retain(|_|keep.pop().unwrap());
+    if tiled {
+        tiles::tile(g);
+    }
     model.write_to_bytes().map_err(|e|e.to_string())
 }
 
@@ -393,7 +398,14 @@ fn load_session(
         if model.name==HYBRID.name && !accelerate{
             use ort::session::builder::GraphOptimizationLevel;
             builder=builder.with_optimization_level(GraphOptimizationLevel::Disable).map_err(|e|e.to_string())?;
-            return builder.commit_from_memory(&cpu_hybrid(path)?).map_err(|e|e.to_string());
+            match builder.commit_from_memory(&cpu_hybrid(path, true)?) {
+                Ok(session) => return Ok(session),
+                Err(error) => {
+                    active(generation)?;
+                    crate::config::log(format!("HTDemucs: не удалось разбить вычисления на части: {error}"));
+                    return builder.commit_from_memory(&cpu_hybrid(path, false)?).map_err(|e|e.to_string());
+                }
+            }
         }
         builder.commit_from_file(path).map_err(|e| e.to_string())
     };
