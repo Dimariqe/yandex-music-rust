@@ -175,25 +175,29 @@ fn file_label(stem: &str) -> (&str, &str, bool) {
     (artist, title, base != stem)
 }
 
-fn adts_frames(input: &mut ProbeResult, bytes: u64) -> Option<u64> {
-    let mut frames = 0;
-    let mut payload = 0;
-    let estimate = bytes > MAX_PROBE as u64;
-    while let Ok(packet) = input.format.next_packet() {
-        frames = packet.ts().checked_add(packet.dur())?;
-        payload += packet.buf().len() as u64 + 7;
-        if estimate && payload >= 1 << 20 {
-            break;
+fn adts_frames(path: &Path, mut remaining: u64, stop: &AtomicBool) -> Option<u64> {
+    let mut file = io::BufReader::with_capacity(64 << 10, File::open(path).ok()?);
+    let mut samples = 0u64;
+    use crate::audio_decoder::adts::{read_header, Block};
+    while remaining >= 7 {
+        if stop.load(Ordering::Relaxed) {
+            return None;
         }
+        let (size, read) = match read_header(&mut file).ok()? {
+            Some(Block::Tag(size)) => (size, 10),
+            Some(Block::Audio(_, size)) => {
+                samples = samples.checked_add(1024)?;
+                (size, 7)
+            }
+            None => break,
+        };
+        remaining = remaining.checked_sub(size as u64)?;
+        file.seek_relative((size - read) as i64).ok()?;
     }
-    if estimate {
-        frames.checked_mul(bytes)?.checked_div(payload)
-    } else {
-        (frames > 0).then_some(frames)
-    }
+    (samples > 0).then_some(samples)
 }
 
-fn details(mut input: Probe) -> Option<(Tags, u64)> {
+fn details(mut input: Probe, path: &Path, stop: &AtomicBool) -> Option<(Tags, u64)> {
     let mut tags = Tags::default();
     let (input, size) = match &mut input {
         Probe::Standard(input, size) => (input, *size),
@@ -232,7 +236,7 @@ fn details(mut input: Probe) -> Option<(Tags, u64)> {
         && params.extra_data.is_none()
         && params.n_frames.is_none()
     {
-        Some(adts_frames(input, size)?)
+        Some(adts_frames(path, size, stop)?)
     } else {
         params.n_frames
     };
@@ -257,8 +261,8 @@ fn details(mut input: Probe) -> Option<(Tags, u64)> {
     Some((tags, duration_ms))
 }
 
-fn local_track(path: PathBuf, root: &Path) -> Option<Track> {
-    let (tags, duration_ms) = details(probe(&path)?)?;
+fn local_track(path: PathBuf, root: &Path, stop: &AtomicBool) -> Option<Track> {
+    let (tags, duration_ms) = details(probe(&path)?, &path, stop)?;
     let stem = path.file_stem()?.to_string_lossy();
     let (artist, title, replacement) = file_label(&stem);
     let artist = tags
@@ -548,7 +552,7 @@ impl Catalog {
                     return Ok(false);
                 }
                 next += 1;
-            } else if extra > 0 && local_track(entry.path.clone(), &self.root).is_none() {
+            } else if extra > 0 && local_track(entry.path.clone(), &self.root, stop).is_none() {
                 extra -= 1;
             } else {
                 return Ok(false);
@@ -599,7 +603,7 @@ impl Catalog {
             }) {
                 reused += 1;
                 (old.tracks[j].clone(), old.details[j].clone())
-            } else if let Some(t) = local_track(path, &root) {
+            } else if let Some(t) = local_track(path, &root, stop) {
                 let relative = t
                     .local
                     .as_ref()
@@ -722,6 +726,10 @@ impl Catalog {
 mod tests {
     use super::*;
 
+    fn local_track(path: PathBuf, root: &Path) -> Option<Track> {
+        super::local_track(path, root, &AtomicBool::new(false))
+    }
+
     #[test]
     fn adts_duration_counts_frames_instead_of_extrapolating_the_bitrate() {
         let folder = tempfile::tempdir().unwrap();
@@ -755,6 +763,76 @@ mod tests {
             audio.try_seek(std::time::Duration::from_millis(at)).unwrap();
             assert_eq!(audio.by_ref().count(), (416 - at) as usize * 32);
         }
+    }
+
+    #[test]
+    fn old_mpeg_aac_is_listed_and_seeks_to_the_same_audio() {
+        use rodio::Source;
+        let dir = tempfile::tempdir().unwrap();
+        let data = crate::audio_decoder::test_aac();
+        let mut old = data.clone();
+        let mut pos = 0;
+        while pos < old.len() {
+            old[pos + 1] = 0xf9;
+            pos += (usize::from(old[pos + 3] & 3) << 11)
+                | (usize::from(old[pos + 4]) << 3)
+                | usize::from(old[pos + 5] >> 5);
+        }
+        let path = dir.path().join("MPEG-2.aac");
+        std::fs::write(&path, old).unwrap();
+        let t = local_track(path.clone(), dir.path()).unwrap();
+        assert_eq!(t.duration_ms, 416);
+        let mut standard = crate::audio_decoder::Decoder::new(io::Cursor::new(data)).unwrap();
+        let mut legacy = crate::audio_decoder::Decoder::new(File::open(path).unwrap()).unwrap();
+        for at in [0, 379, 73, 226, 0] {
+            for source in [&mut standard, &mut legacy] {
+                source.try_seek(std::time::Duration::from_millis(at)).unwrap();
+            }
+            let expected: Vec<_> = standard.by_ref().collect();
+            assert_eq!(expected.len(), (416 - at) as usize * 32);
+            assert!(legacy.by_ref().eq(expected));
+        }
+    }
+
+    #[test]
+    fn old_mpeg_aac_skips_tags_between_packets_and_at_the_end() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("MPEG-2 с тегами.aac");
+        let mut sample = crate::audio_decoder::test_aac();
+        sample[1] = 0xf9;
+        for packet in sample[28..].as_chunks_mut::<11>().0 {
+            packet[1] = 0xf9;
+        }
+        let mut data = sample.clone();
+        data.extend_from_slice(b"ID3\x04\x00\x00\x00\x00\x00\x03pad");
+        data.extend_from_slice(&sample);
+        data.extend_from_slice(b"TAG");
+        data.extend([0; 125]);
+        std::fs::write(&path, data).unwrap();
+        let track = local_track(path.clone(), folder.path()).unwrap();
+        assert_eq!(track.duration_ms, 832);
+        let mut decoder = crate::audio_decoder::Decoder::new(File::open(&path).unwrap()).unwrap();
+        assert_eq!(decoder.by_ref().count(), 26 * 1024);
+        assert!(!decoder.failed());
+    }
+
+    #[test]
+    fn long_adts_counts_each_packet_even_when_bitrate_changes() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("VBR.aac");
+        let mut file = io::BufWriter::new(File::create(&path).unwrap());
+        let audio = crate::audio_decoder::test_aac();
+        for packet in [&audio[..28], &audio[28..39]] {
+            let block = packet.repeat(4096);
+            for _ in 0..80 {
+                file.write_all(&block).unwrap();
+            }
+        }
+        drop(file);
+        assert!(path.metadata().unwrap().len() > MAX_PROBE as u64);
+        assert!(adts_frames(&path, path.metadata().unwrap().len(), &AtomicBool::new(true)).is_none());
+        assert_eq!(local_track(path, dir.path()).unwrap().duration_ms, 80 * 4096 * 2 * 32);
     }
 
     fn mp3() -> Vec<u8> {

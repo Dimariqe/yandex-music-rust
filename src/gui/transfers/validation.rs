@@ -98,12 +98,7 @@ fn mp3_complete(tail: Vec<u8>) -> bool {
 
 fn adts_complete(bytes: &[u8]) -> bool {
     bytes.windows(7).enumerate().rev().any(|(i, h)| {
-        if h[0] != 0xff || h[1] & 0xf6 != 0xf0 {
-            return false;
-        }
-        let size =
-            (usize::from(h[3] & 3) << 11) | (usize::from(h[4]) << 3) | usize::from(h[5] >> 5);
-        size > 7 && i + size == bytes.len()
+        crate::audio_decoder::adts::packet_len(h).is_some_and(|size| i + size == bytes.len())
     })
 }
 
