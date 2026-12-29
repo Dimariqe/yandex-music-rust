@@ -1908,6 +1908,10 @@ impl Api {
         self.send_raw(self.desktop_req(Method::GET, path))
     }
 
+    pub(crate) fn landing_data(&self, path: &str, load: &Load) -> Res<Value> {
+        Self::parse_raw(load.response_text(self.desktop_req(Method::GET, path), 16 << 20)?)
+    }
+
     pub fn post_raw(&self, path: &str, body: &Value) -> Res<Value> {
         self.send_raw(self.desktop_req(Method::POST, path).json(body))
     }

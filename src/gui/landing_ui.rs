@@ -29,6 +29,7 @@ thread_local! {
     static LS: RefCell<LandingState> = RefCell::new(LandingState::default());
 }
 
+pub(super) const CHART: &str = "lblock:CHART_TRACKS|/landing3/chart";
 const FEED: &str = "/concerts/feed";
 /// Жёлтое пятно под датой концерта (ConcertImage_dateBackground).
 const DATE_BG: &str = "avatars.mds.yandex.net/get-music-misc/28052/img.69aab8c335547735b2df1c54/%%";
@@ -78,7 +79,7 @@ impl Ctx {
     }
 
     /// Блоки текущей вкладки: «шапка» скелета, полоса вкладок, блоки вкладки.
-    fn landing_defs(&self, page: Page, sk: Option<&crate::landing::Skeleton>) -> Vec<BlockDef> {
+    fn landing_defs(&self, page: Page, sk: Option<&crate::landing::Skeleton>, selected: usize) -> Vec<BlockDef> {
         let def = |kind: &str, title: &str, uri: Option<&str>| BlockDef {
             id: kind.to_string(),
             kind: kind.to_string(),
@@ -96,10 +97,8 @@ impl Ctx {
             && !st.cfg.hidden_blocks.iter().any(|h| h.id == d.id);
         let mut out: Vec<BlockDef> = sk.head.iter().filter(shown).cloned().collect();
         if !sk.tabs.is_empty() {
-            let key = format!("{page:?}");
-            let sel = LS.with(|l| l.borrow().tab.get(&key).copied()).unwrap_or(sk.selected).min(sk.tabs.len() - 1);
             out.push(def("TABS", "", None));
-            out.extend(sk.tabs[sel].blocks.iter().filter(shown).cloned());
+            out.extend(sk.tabs[selected].blocks.iter().filter(shown).cloned());
         }
         out
     }
@@ -145,8 +144,19 @@ impl Ctx {
         }
         app.set_landing_location(page == Page::Concerts);
 
+        let skeleton = |id: &str| {
+            let key = format!("skeleton:{id}");
+            if net.peek(&key).is_none() {
+                let shown = LS.with(|l| {
+                    let l = l.borrow();
+                    l.skeleton.clone().filter(|_| l.page == Some(page))
+                });
+                if let Some(data) = shown { return Some(Ok(data)); }
+            }
+            net.get(&key)
+        };
         let sk_data = match skel {
-            Some(id) => match net.get(&format!("skeleton:{id}")) {
+            Some(id) => match skeleton(id) {
                 None => {
                     app.set_landing_loading(true);
                     return;
@@ -167,7 +177,11 @@ impl Ctx {
         });
 
         // Новая страница, новый скелет или другая вкладка — модель собирается заново.
-        let defs = self.landing_defs(page, sk);
+        let selected = sk.map_or(0, |sk| {
+            let key = format!("{page:?}");
+            LS.with(|l| l.borrow().tab.get(&key).copied()).unwrap_or(sk.selected).min(sk.tabs.len().saturating_sub(1))
+        });
+        let defs = self.landing_defs(page, sk, selected);
         let same = LS.with(|l| {
             let l = l.borrow();
             l.page == Some(page)
@@ -177,12 +191,15 @@ impl Ctx {
                     (None, None) => true,
                     _ => false,
                 }
-                && l.defs.iter().map(|d| &d.id).eq(defs.iter().map(|d| &d.id))
+                && app.get_landing_tab() == selected as i32 && l.defs == defs
         });
         if !same {
+            let mut active: Vec<_> = defs.iter().filter_map(Self::landing_key).collect();
+            if let Some(id) = skel { active.push(format!("skeleton:{id}")); }
+            net.retain_landing(&active);
+            for key in &active { net.retry_failed(key); }
+            app.set_landing_tab(selected as i32);
             if let Some(sk) = sk {
-                let key = format!("{page:?}");
-                let sel = LS.with(|l| l.borrow().tab.get(&key).copied()).unwrap_or(sk.selected).min(sk.tabs.len().saturating_sub(1));
                 let tabs: Vec<LTab> = sk.tabs.iter().map(|t| LTab { title: crate::i18n::tr(&t.title).into(), subtitle: t.subtitle.clone().into(), ..Default::default() }).collect();
                 let tabs_model = Rc::new(VecModel::from(tabs));
                 for (i, t) in sk.tabs.iter().enumerate() {
@@ -190,7 +207,6 @@ impl Ctx {
                     self.load_cover(&tabs_model, i, t.covers.get(1).map(|s| s.as_str()), 36.0, |r, img| r.cover2 = img);
                 }
                 app.set_landing_tabs(ModelRc::from(tabs_model));
-                app.set_landing_tab(sel as i32);
             } else {
                 app.set_landing_tabs(ModelRc::default());
             }
@@ -226,15 +242,19 @@ impl Ctx {
         let mut pending = 0;
         for (i, def) in defs.iter().enumerate() {
             let Some(key) = Self::landing_key(def) else { continue };
-            if pending >= 6 && LS.with(|l| l.borrow().shown.get(i).is_some_and(|s| s.is_none())) {
-                // уже ждём шесть блоков — остальные позже
-                if net.peek(&key).is_none() {
-                    continue;
-                }
+            if net.peek(&key).is_none() && (pending >= 6 || LS.with(|l| l.borrow().shown[i].is_some())) {
+                continue;
             }
             match net.get(&key) {
                 None => pending += 1,
-                Some(Err(_)) => self.landing_set(i, def, None),
+                Some(Err(_)) => {
+                    let changed = LS.with(|l| {
+                        let mut l = l.borrow_mut();
+                        let previous = l.shown[i].take();
+                        previous.is_some() || l.model.as_ref().and_then(|m| m.row_data(i)).is_some_and(|r| !r.kind.is_empty())
+                    });
+                    if changed { self.landing_set(i, def, None); }
+                }
                 Some(Ok(data)) => {
                     let same = LS.with(|l| l.borrow().shown.get(i).and_then(|s| s.clone()).is_some_and(|s| Arc::ptr_eq(&s, &data)));
                     if !same {
@@ -251,7 +271,14 @@ impl Ctx {
     /// Строка модели для блока `i`. `None` — блок не загрузился, он прячется.
     fn landing_set(self: &Rc<Self>, i: usize, def: &BlockDef, b: Option<&Block>) {
         let Some(model) = LS.with(|l| l.borrow().model.clone()) else { return };
-        let empty = || LBlock { kind: SharedString::new(), ..Default::default() };
+        let empty = || {
+            LS.with(|l| {
+                let mut l = l.borrow_mut();
+                l.cards[i] = Vec::new();
+                l.tracks[i] = Vec::new();
+            });
+            LBlock::default()
+        };
         let Some(b) = b.filter(|b| !is_empty(b)) else {
             model.set_row_data(i, empty());
             return;
@@ -267,6 +294,7 @@ impl Ctx {
                 cities.sort_unstable();
                 cities.dedup();
                 let options = if l.concert_cities != cities {
+                    if !cities.contains(&l.concert_city) { l.concert_city.clear(); }
                     l.concert_cities = cities;
                     Some(city_options(&l.concert_cities, &l.concert_query))
                 } else {
@@ -466,11 +494,26 @@ impl Ctx {
         }
     }
 
+    pub(super) fn reset_landing(&self) {
+        LS.with(|l| *l.borrow_mut() = LandingState::default());
+        let ui = self.ui();
+        let app = ui.global::<App>();
+        app.set_concert_city(SharedString::new());
+        app.set_concert_cities(ModelRc::default());
+        app.set_concert_picker_open(false);
+        app.set_chart_rows(ModelRc::default());
+        app.set_landing_blocks(ModelRc::default());
+        app.set_landing_tabs(ModelRc::default());
+        app.set_landing_tab(0);
+    }
+
     pub(super) fn release_landing(&self) {
         LS.with(|l| {
             let mut l = l.borrow_mut();
             l.model = None;
             l.page = None;
+            l.defs.clear();
+            l.skeleton = None;
             l.shown.clear();
             l.cards.clear();
             l.tracks.clear();
@@ -479,10 +522,19 @@ impl Ctx {
         let app = ui.global::<App>();
         app.set_landing_blocks(ModelRc::default());
         app.set_landing_tabs(ModelRc::default());
+        app.set_landing_loading(false);
+        app.set_concert_picker_open(false);
+        if let Some(net) = &self.st.borrow().net {
+            if app.get_page() == Page::Chart { net.retain_landing(&[CHART.to_owned()]); }
+            else { net.retain_landing(&[]); }
+        }
     }
 
     fn landing_select_tab(self: &Rc<Self>, k: usize) {
-        let page = self.ui().global::<App>().get_page();
+        let ui = self.ui();
+        let app = ui.global::<App>();
+        if k >= app.get_landing_tabs().row_count() { return; }
+        let page = app.get_page();
         LS.with(|l| {
             l.borrow_mut().tab.insert(format!("{page:?}"), k);
         });
@@ -496,8 +548,9 @@ impl Ctx {
         }) else {
             return;
         };
-        LS.with(|l| l.borrow_mut().sub.insert(def.id.clone(), k));
         if let Data::Block(blk) = &*data {
+            if k >= blk.tabs.len() { return; }
+            LS.with(|l| l.borrow_mut().sub.insert(def.id.clone(), k));
             self.landing_set(b, &def, Some(blk));
         }
     }
@@ -612,7 +665,7 @@ impl Ctx {
         let ui = self.ui();
         let app = ui.global::<App>();
         let Some(net) = self.st.borrow().net.clone() else { return };
-        match net.get("lblock:CHART_TRACKS|/landing3/chart") {
+        match net.get(CHART) {
             None => app.set_chart_loading(true),
             Some(Err(e)) => {
                 app.set_chart_loading(false);
@@ -656,8 +709,13 @@ impl Ctx {
         LS.with(|l| {
             let mut l = l.borrow_mut();
             l.chart_shown = None;
+            l.chart_tracks = Vec::new();
         });
-        self.ui().global::<App>().set_chart_rows(ModelRc::default());
+        if let Some(net) = &self.st.borrow().net { net.retain_landing(&[]); }
+        let ui = self.ui();
+        let app = ui.global::<App>();
+        app.set_chart_loading(false);
+        app.set_chart_rows(ModelRc::default());
     }
 }
 
@@ -716,23 +774,23 @@ pub(super) fn register(app: &App) {
             ctx.refresh_landing();
         }
     }));
-    app.on_landing_select_tab(|k| with_ctx(|c| c.landing_select_tab(k.max(0) as usize)));
-    app.on_landing_subtab(|b, k| with_ctx(|c| c.landing_subtab(b.max(0) as usize, k.max(0) as usize)));
-    app.on_landing_open(|b, i| with_ctx(|c| c.landing_open(b.max(0) as usize, i.max(0) as usize, false)));
-    app.on_landing_play(|b, i| with_ctx(|c| c.landing_open(b.max(0) as usize, i.max(0) as usize, true)));
-    app.on_landing_like(|b, i| with_ctx(|c| c.landing_like(b.max(0) as usize, i.max(0) as usize)));
-    app.on_landing_header(|b| with_ctx(|c| c.landing_header(b.max(0) as usize)));
-    app.on_landing_more(|b| with_ctx(|c| c.landing_header(b.max(0) as usize)));
-    app.on_landing_hide(|b| with_ctx(|c| c.landing_hide(b.max(0) as usize)));
+    app.on_landing_select_tab(|k| with_ctx(|c| c.landing_select_tab(k as usize)));
+    app.on_landing_subtab(|b, k| with_ctx(|c| c.landing_subtab(b as usize, k as usize)));
+    app.on_landing_open(|b, i| with_ctx(|c| c.landing_open(b as usize, i as usize, false)));
+    app.on_landing_play(|b, i| with_ctx(|c| c.landing_open(b as usize, i as usize, true)));
+    app.on_landing_like(|b, i| with_ctx(|c| c.landing_like(b as usize, i as usize)));
+    app.on_landing_header(|b| with_ctx(|c| c.landing_header(b as usize)));
+    app.on_landing_more(|b| with_ctx(|c| c.landing_header(b as usize)));
+    app.on_landing_hide(|b| with_ctx(|c| c.landing_hide(b as usize)));
     app.on_chart_play(|i| {
         with_ctx(|c| {
             let tracks = LS.with(|l| l.borrow().chart_tracks.clone());
-            c.play_tracks(tracks, i.max(0) as usize, ListKind::Playlist, "414787002:1076", "Чарт");
+            c.play_tracks(tracks, i as usize, ListKind::Playlist, "414787002:1076", "Чарт");
         })
     });
     app.on_chart_like(|i| {
         with_ctx(|c| {
-            let Some(t) = LS.with(|l| l.borrow().chart_tracks.get(i.max(0) as usize).cloned()) else { return };
+            let Some(t) = LS.with(|l| l.borrow().chart_tracks.get(i as usize).cloned()) else { return };
             c.like(t);
         })
     });

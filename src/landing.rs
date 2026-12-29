@@ -6,7 +6,7 @@ use crate::api::{album_kind_word, hex_color, merged, parse_album, parse_artist, 
 use serde_json::Value;
 
 /// Блок скелета: что за блок и откуда брать данные.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BlockDef {
     pub id: String,
     pub kind: String,

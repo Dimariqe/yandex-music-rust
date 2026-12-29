@@ -223,17 +223,19 @@ fn fetch(api: &Api, uid: &str, key: &str, track: Option<&Track>, load: Option<&L
         "collection" => api.collection(uid).map(Data::Collection),
         "history" => crate::history::load(api).map(Data::History),
         "skeleton" => {
-            let v = api.get_raw(&format!("/landing/skeleton/{arg}?showWizard=false"))?;
+            let load = load.ok_or("Нет запроса страницы")?;
+            let v = api.landing_data(&format!("/landing/skeleton/{arg}?showWizard=false"), load)?;
             let tabs = v
                 .pointer("/blocks")
                 .and_then(|b| b.as_array())
                 .and_then(|a| a.iter().find_map(|b| b.pointer("/data/source/uri").and_then(|u| u.as_str()).filter(|u| u.ends_with("/tabs"))))
-                .and_then(|u| api.get_raw(u).ok());
+                .and_then(|u| api.landing_data(u, load).ok());
             Ok(Data::Skeleton(crate::landing::parse_skeleton(&v, tabs.as_ref())))
         }
         "lblock" => {
             let (kind, uri) = arg.split_once('|').ok_or("плохой ключ блока")?;
-            api.get_raw(uri).map(|v| Data::Block(crate::landing::parse_block(kind, &v)))
+            api.landing_data(uri, load.ok_or("Нет запроса блока")?)
+                .map(|v| Data::Block(crate::landing::parse_block(kind, &v)))
         }
         _ => Err(format!("неизвестный ключ {key}")),
     }
@@ -379,13 +381,23 @@ impl Net {
         self.cancel_requests(|key| key.starts_with("search:") && Some(key) != main && Some(key) != quick);
     }
 
+    pub fn retain_landing(&self, active: &[String]) {
+        self.cancel_requests(|key| {
+            (key.starts_with("lblock:") || key.starts_with("skeleton:"))
+                && !active.iter().any(|name| name == key)
+        });
+    }
+
     pub fn cancel_lyrics(&self) {
         self.cancel_requests(|key| key.starts_with("lyrics:"));
     }
 
     fn request(key: &str) -> Option<Arc<Load>> {
-        (key.starts_with("search:") || key.starts_with("lyrics:") || key.starts_with("playlist:"))
-            .then(|| Arc::new(Load::default()))
+        matches!(
+            key.split_once(':'),
+            Some(("search" | "lyrics" | "playlist" | "lblock" | "skeleton", _))
+        )
+        .then(|| Arc::new(Load::default()))
     }
 
     pub fn invalidate_idle(&self, key: &str) {
@@ -521,6 +533,39 @@ impl Net {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaving_a_feed_cancels_only_its_unfinished_reads() {
+        let server = crate::test_server::Server::new();
+        let (wake, updates) = std::sync::mpsc::channel();
+        let net = Net::new(
+            server.api(),
+            "42".into(),
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+        );
+        let other = "lblock:WAVES|/row/2";
+        for key in ["skeleton:main", "lblock:WAVES|/row/1"] {
+            assert!(net.get(key).is_none());
+            let request = server.request();
+            assert_eq!(request.method, "GET");
+            net.retain_landing(&[other.into()]);
+            request.expect_closed();
+            assert!(net.peek(key).is_none());
+        }
+        assert!(net.get(other).is_none());
+        let request = server.request();
+        assert_eq!(request.path, "/row/2");
+        net.retain_landing(&[other.into()]);
+        request.respond(200, r#"{"result":{}}"#);
+        updates
+            .recv_timeout(std::time::Duration::from_secs(8))
+            .unwrap();
+        net.retain_landing(&[]);
+        assert!(matches!(net.get(other), Some(Ok(_))));
+        server.assert_idle();
+    }
 
     #[test]
     fn retry_discards_only_failures_and_sessions_are_isolated() {

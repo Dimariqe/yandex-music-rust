@@ -956,6 +956,83 @@ fn normal_and_quick_search_release_the_socket_only_after_both_leave_the_query() 
 }
 
 #[test]
+fn landing_switches_identical_block_ids_and_forgets_hidden_tracks_and_chart_actions() {
+    use crate::landing::{BlockDef, LBlock as DataBlock, Skeleton, Tab};
+    let (ctx, ui, net, commands) = test_view(Api::local("127.0.0.1:1".parse().unwrap()));
+    let app = ui.global::<App>();
+    landing_ui::register(&app);
+    let tabs = ["a", "b"]
+        .into_iter()
+        .map(|name| Tab {
+            title: name.into(),
+            subtitle: String::new(),
+            covers: Vec::new(),
+            blocks: vec![BlockDef {
+                id: "shared".into(),
+                kind: "CHART_TRACKS".into(),
+                title: name.into(),
+                uri: Some(format!("/{name}")),
+                desc: String::new(),
+                more: true,
+            }],
+        })
+        .collect();
+    net.seed(
+        "skeleton:main",
+        Some(Ok(Data::Skeleton(Skeleton {
+            tabs,
+            ..Default::default()
+        }))),
+    );
+    let chart = |id| {
+        Some(Ok(Data::Block(DataBlock {
+            tracks: vec![view_track(id)],
+            chart: vec![(1, 0)],
+            ..Default::default()
+        })))
+    };
+    net.seed("lblock:CHART_TRACKS|/a", chart(10));
+    net.seed("lblock:CHART_TRACKS|/b", None);
+    net.seed(landing_ui::CHART, chart(30));
+    ctx.navigate(Page::Trends, None, true);
+    assert_eq!(ctx.landing_track("L1", 0).unwrap().id, "10");
+    net.invalidate_idle("skeleton:main");
+    net.invalidate_idle("lblock:CHART_TRACKS|/a");
+    ctx.refresh_landing();
+    assert!(net.peek("skeleton:main").is_none());
+    assert!(net.peek("lblock:CHART_TRACKS|/a").is_none());
+    assert_eq!(ctx.landing_track("L1", 0).unwrap().id, "10");
+    app.invoke_landing_select_tab(1);
+    assert_eq!(app.get_landing_tab(), 1);
+    assert!(ctx.landing_track("L1", 0).is_none());
+    app.invoke_landing_play(1, 0);
+    assert!(commands().is_empty());
+    net.seed("lblock:CHART_TRACKS|/b", chart(20));
+    ctx.refresh_landing();
+    app.invoke_landing_select_tab(-1);
+    app.invoke_landing_play(1, 0);
+    assert!(matches!(commands().as_slice(), [Cmd::PlayList { tracks, .. }] if tracks[0].id=="20"));
+    net.seed(
+        "lblock:CHART_TRACKS|/b",
+        Some(Ok(Data::Block(DataBlock::default()))),
+    );
+    ctx.refresh_landing();
+    app.invoke_landing_play(1, 0);
+    app.invoke_landing_like(1, 0);
+    assert!(commands().is_empty());
+    ctx.navigate(Page::Chart, None, true);
+    app.invoke_chart_play(-1);
+    assert!(commands().is_empty());
+    app.invoke_chart_play(0);
+    assert!(matches!(commands().as_slice(), [Cmd::PlayList { tracks, .. }] if tracks[0].id=="30"));
+    ctx.navigate(Page::Wave, None, true);
+    app.invoke_chart_play(0);
+    app.invoke_chart_like(0);
+    assert!(ctx.landing_track("chart-page", 0).is_none());
+    assert!(commands().is_empty());
+}
+
+#[test]
 fn separate_searches_keep_their_own_cards_and_query_in_navigation_history() {
     let (ctx, ui, net, _) = test_view(Api::new(""));
     let app = ui.global::<App>();

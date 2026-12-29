@@ -801,6 +801,8 @@ impl Ctx {
             match page {
                 Page::Collection => net.retry_failed("collection"),
                 Page::Search => net.retry_failed("search-landing"),
+                Page::Trends => net.retry_failed("skeleton:main"),
+                Page::Chart => net.retry_failed(landing_ui::CHART),
                 _ => {}
             }
         }
@@ -3285,6 +3287,7 @@ impl Ctx {
     fn end_session(self: &Rc<Self>) {
         self.player.send(Cmd::Logout);
         self.reset_lyrics();
+        self.reset_landing();
         self.library_open(-1);
         self.st.borrow_mut().transfers.reset();
         self.leave_downloads();
@@ -3299,6 +3302,7 @@ impl Ctx {
             let mut st = self.st.borrow_mut();
             if let Some(net) = st.net.take() {
                 net.retain_searches(None, None);
+                net.retain_landing(&[]);
                 net.cancel_lyrics();
             }
             st.queue_snapshot = None;
