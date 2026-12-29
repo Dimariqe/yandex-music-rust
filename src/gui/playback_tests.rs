@@ -2843,6 +2843,46 @@ fn stale_lyrics_close_the_connection_then_fall_back_to_plain_text_and_retry() {
 }
 
 #[test]
+fn closing_or_reopening_wave_settings_releases_each_pending_read() {
+    let server = crate::test_server::Server::new();
+    let (ctx, ui, _net, commands) = test_view(server.api());
+    let app = ui.global::<App>();
+    app.set_page(Page::Wave);
+    app.invoke_open_wave_filters();
+    let last = server.request();
+    assert_eq!(last.path, "/rotor/wave/last");
+    app.invoke_close_wave_filters();
+    assert!(!app.get_wave_filters_open());
+    last.expect_closed();
+    ctx.player.set_snapshot(|state| {
+        state.source = Source::Seed {
+            station: "artist:23".into(),
+            header: String::new(),
+            title: String::new(),
+        }
+    });
+    let settings = || {
+        app.invoke_open_wave_filters();
+        let request = server.request();
+        assert!(request.path.starts_with("/rotor/wave/settings?"));
+        assert!(request.path.contains("artist%3A23"));
+        request
+    };
+    let first = settings();
+    let second = settings();
+    first.expect_closed();
+    ctx.navigate(Page::Search, None, false);
+    second.expect_closed();
+    assert!(!app.get_wave_filters_open());
+    app.set_page(Page::Wave);
+    let third = settings();
+    ctx.end_session();
+    third.expect_closed();
+    assert!(matches!(commands().as_slice(), [Cmd::Logout]));
+    server.assert_idle();
+}
+
+#[test]
 fn logout_drops_every_pending_profile_read_and_stops_wheel_retry() {
     let server = crate::test_server::Server::new();
     let (ctx, ui, net, commands) = test_view(server.api());

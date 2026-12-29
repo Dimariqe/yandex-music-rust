@@ -2977,13 +2977,16 @@ impl Api {
         Ok(parse_wave_words(&cards, track_id))
     }
 
-    pub fn wave_filters(&self, current: Option<&[String]>) -> Res<WaveFilters> {
-        let seeds = current.map(<[String]>::to_vec).or_else(|| self.wave_settings(&Load::default())).unwrap_or_else(|| vec![WAVE.to_owned()]);
+    pub fn wave_filters(&self, current: Option<&[String]>, load: &Load) -> Res<WaveFilters> {
+        let seeds = current
+            .map(<[String]>::to_vec)
+            .or_else(|| self.wave_settings(load))
+            .unwrap_or_else(|| vec![WAVE.to_owned()]);
         let mut request = self.desktop_req(Method::GET, "/rotor/wave/settings");
         for seed in &seeds {
             request = request.query(&[("seeds", seed)]);
         }
-        parse_wave_filters(&self.send_raw(request)?, seeds)
+        parse_wave_filters(&Self::parse_raw(load.metadata(request)?)?, seeds)
     }
 
     pub fn pins(&self, load: &Load) -> Res<Vec<Pin>> {

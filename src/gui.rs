@@ -130,6 +130,7 @@ struct AccountReads {
     profile: crate::stream::Pending,
     settings: crate::stream::Pending,
     wheel: crate::stream::Pending,
+    filters: crate::stream::Pending,
 }
 
 struct State {
@@ -940,7 +941,7 @@ impl Ctx {
         }
         app.set_page(page);
         if page != Page::Wave {
-            app.set_wave_filters_open(false);
+            self.close_wave_filters();
         }
         app.set_hint_open(false);
         app.set_cover_open(false);
@@ -1717,6 +1718,11 @@ impl Ctx {
         }
     }
 
+    fn close_wave_filters(&self) {
+        self.st.borrow_mut().account_reads.filters.cancel();
+        self.ui().global::<App>().set_wave_filters_open(false);
+    }
+
     fn open_wave_filters(&self) {
         let ui = self.ui();
         let app = ui.global::<App>();
@@ -1724,24 +1730,26 @@ impl Ctx {
             app.set_wave_filters_open(true);
             return;
         }
-        let (api, generation) = {
+        let (api, generation, load) = {
             let mut st = self.st.borrow_mut();
             let Some(api) = st.net.as_ref().map(|net| net.api.clone()) else { return };
             st.wave_filter_request += 1;
             st.wave_filters = WaveFilters::default();
-            (api, st.wave_filter_request)
+            (api, st.wave_filter_request, st.account_reads.filters.begin())
         };
         app.set_wave_filters_open(true);
         app.set_wave_filters_loading(true);
         app.set_wave_filter_groups(ModelRc::default());
         app.set_wave_filters_error(SharedString::new());
         let source = self.player.state().source;
-        std::thread::spawn(move || {
+        crate::net::interactive(move || {
+            if load.cancelled() { return; }
             let seeds = match &source {
                 Source::Seed { station, .. } => Some(std::slice::from_ref(station)),
                 _ => source.explicit_seeds().filter(|_| !source.private_wave()),
             };
-            let result = api.wave_filters(seeds);
+            let result = api.wave_filters(seeds, &load);
+            if load.cancelled() { return; }
             let _ = slint::invoke_from_event_loop(move || with_ctx(|ctx| {
                 let ui = ctx.ui();
                 let app = ui.global::<App>();
@@ -5775,6 +5783,7 @@ fn register_extra(app: &App) {
         })
     });
     app.on_open_wave_filters(|| with_ctx(|ctx| ctx.open_wave_filters()));
+    app.on_close_wave_filters(|| with_ctx(|ctx| ctx.close_wave_filters()));
     app.on_select_wave_filter(|group, option| with_ctx(|ctx| ctx.select_wave_filter(group, option)));
     app.on_apply_wave_filters(|| with_ctx(|ctx| ctx.apply_wave_filters()));
     app.on_row_open_album(|block, i| {

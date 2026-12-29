@@ -256,7 +256,7 @@ component MacContextPill inherits Rectangle {
 
 component WaveFilters inherits Rectangle {
     background: Theme.background-color-primary-enabled-overlay;
-    TouchArea { clicked => { App.wave-filters-open = false; } }
+    TouchArea { clicked => { App.close-wave-filters(); } }
     panel := Rectangle {
         width: min(parent.width - 48px, 440px);
         height: min(parent.height - 48px, 560px);
@@ -316,7 +316,7 @@ component WaveFilters inherits Rectangle {
             spacing: 8px;
             PillButton {
                 text: T.t("Закрыть");
-                clicked => { App.wave-filters-open = false; }
+                clicked => { App.close-wave-filters(); }
             }
             if App.wave-filter-groups.length > 0 && !App.wave-filters-loading: PillButton {
                 primary: true;
