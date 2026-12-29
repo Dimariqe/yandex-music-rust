@@ -35,7 +35,7 @@ pub enum Data {
 }
 
 struct Slot {
-    search: Option<Arc<Load>>,
+    request: Option<Arc<Load>>,
     lyrics_track: Option<Track>,
     data: Option<Result<Arc<Data>, String>>,
     loading: bool,
@@ -215,7 +215,7 @@ fn fetch(api: &Api, uid: &str, key: &str, track: Option<&Track>, load: Option<&L
             }))
         }
         "playlists" => api.playlists(uid).map(Data::Playlists),
-        "lyrics" => api.lyrics(track.ok_or("нет метаданных трека")?).map(Data::Lyrics),
+        "lyrics" => api.lyrics_with(track.ok_or("нет метаданных трека")?, load.ok_or("нет запроса текста")?).map(Data::Lyrics),
         "collection" => api.collection(uid).map(Data::Collection),
         "history" => crate::history::load(api).map(Data::History),
         "skeleton" => {
@@ -243,7 +243,7 @@ impl Net {
     #[cfg(test)]
     pub(crate) fn seed(&self, key: &str, data: Option<Result<Data, String>>) {
         self.store.lock().unwrap().insert(Self::cache_key(key).into_owned(), Slot {
-            search: None, lyrics_track: None, loading: data.is_none(), data: data.map(|v| v.map(Arc::new)),
+            request: None, lyrics_track: None, loading: data.is_none(), data: data.map(|v| v.map(Arc::new)),
             refresh_again: false, at: Instant::now(),
         });
     }
@@ -252,15 +252,25 @@ impl Net {
         Arc::ptr_eq(&self.store, &other.store)
     }
 
-    pub fn retain_searches(&self, main: Option<&str>, quick: Option<&str>) {
+    fn cancel_requests(&self, stale: impl Fn(&str) -> bool) {
         self.store.lock().unwrap().retain(|key, slot| {
-            let Some(search) = slot.search.as_ref() else { return true };
-            if Some(key.as_str()) == main || Some(key.as_str()) == quick {
-                return true;
-            }
-            search.cancel();
+            let Some(request) = &slot.request else { return true };
+            if !stale(key) { return true; }
+            request.cancel();
             false
         });
+    }
+
+    pub fn retain_searches(&self, main: Option<&str>, quick: Option<&str>) {
+        self.cancel_requests(|key| key.starts_with("search:") && Some(key) != main && Some(key) != quick);
+    }
+
+    pub fn cancel_lyrics(&self) {
+        self.cancel_requests(|key| key.starts_with("lyrics:"));
+    }
+
+    fn request(key: &str) -> Option<Arc<Load>> {
+        (key.starts_with("search:") || key.starts_with("lyrics:")).then(|| Arc::new(Load::default()))
     }
 
     pub fn invalidate_idle(&self, key: &str) {
@@ -301,12 +311,12 @@ impl Net {
                 return s.data.clone();
             }
         }
-        let search = key.starts_with("search:").then(|| Arc::new(Load::default()));
+        let request = Self::request(key);
         st.insert(cache_key.to_string(), Slot {
-            search: search.clone(), lyrics_track: track.cloned(), data: None, loading: true, refresh_again: false, at: Instant::now(),
+            request: request.clone(), lyrics_track: track.cloned(), data: None, loading: true, refresh_again: false, at: Instant::now(),
         });
         drop(st);
-        self.load(key, cache_key.into_owned(), track.cloned(), search);
+        self.load(key, cache_key.into_owned(), track.cloned(), request);
         None
     }
 
@@ -322,25 +332,25 @@ impl Net {
     pub fn refresh(&self, key: &str) {
         let mut st = self.store.lock().unwrap();
         let cache_key = Self::cache_key(key);
-        let search = key.starts_with("search:").then(|| Arc::new(Load::default()));
+        let request = Self::request(key);
         let track = match st.get_mut(cache_key.as_ref()) {
             Some(s) if s.loading => { s.refresh_again = true; return; }
-            Some(s) => { s.loading = true; s.search = search.clone(); s.lyrics_track.clone() }
+            Some(s) => { s.loading = true; s.request = request.clone(); s.lyrics_track.clone() }
             None => return,
         };
         drop(st);
-        self.load(key, cache_key.into_owned(), track, search);
+        self.load(key, cache_key.into_owned(), track, request);
     }
 
     fn load(&self, key: &str, cache_key: String, track: Option<Track>, request: Option<Arc<Load>>) {
         let (api, uid, store, notify, key) = (self.api.clone(), self.uid.clone(), self.store.clone(), self.notify.clone(), key.to_string());
         let key_is_interactive=key.starts_with("lyrics:")||key.starts_with("album:")||key.starts_with("playlist:");
-        let search = request.is_some();
+        let search = key.starts_with("search:");
         let execute = move || loop {
             if request.as_ref().is_some_and(|job| job.cancelled()) { return; }
             let res = fetch(&api, &uid, &key, track.as_ref(), request.as_deref()).map(Arc::new);
             if let Err(e) = &res {
-                if !search { log(format!("{key}: {e}")); }
+                if request.is_none() { log(format!("{key}: {e}")); }
             }
             let mut st = store.lock().unwrap();
             if request.as_ref().is_some_and(|job| job.cancelled()) { return; }
@@ -352,7 +362,7 @@ impl Net {
             if std::mem::take(&mut slot.refresh_again) { continue; }
             slot.at = Instant::now();
             slot.loading = false;
-            slot.search = None;
+            slot.request = None;
             if st.len() > 80 || matches!(st[&cache_key].data.as_ref(), Some(Ok(d)) if matches!(d.as_ref(), Data::List(_))) {
                 trim_store(&mut st, &cache_key, 20_000);
             }
@@ -395,7 +405,7 @@ mod tests {
         assert!(!net.same_session(&Net::new(api, "1".into(), Arc::new(|| {}))));
         let key = Net::cache_key("album:42").into_owned();
         net.store.lock().unwrap().insert(key, Slot {
-            search:None, lyrics_track:None, data:Some(Err("offline".into())), loading:false, refresh_again:false, at:Instant::now(),
+            request:None, lyrics_track:None, data:Some(Err("offline".into())), loading:false, refresh_again:false, at:Instant::now(),
         });
         assert!(matches!(net.get("album:42"), Some(Err(_))));
         net.retry_failed("album:42");
@@ -412,7 +422,7 @@ mod tests {
                 album:None, playlist:None, artist:None,
             });
             store.insert(key.to_string(), Slot {
-                search:None, lyrics_track:None, data:Some(Ok(Arc::new(item))), loading:key == "loading", refresh_again:false, at:Instant::now(),
+                request:None, lyrics_track:None, data:Some(Ok(Arc::new(item))), loading:key == "loading", refresh_again:false, at:Instant::now(),
             });
         }
         trim_store(&mut store, "new", 1);

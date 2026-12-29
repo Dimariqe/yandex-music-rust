@@ -1161,3 +1161,208 @@ fn late_album_covers_cannot_replace_an_empty_or_new_header_on_the_same_page() {
     ctx.refresh();
     assert_eq!(app.get_list_cover().size().width, 0);
 }
+
+#[test]
+fn lyrics_recover_after_a_failed_request_and_follow_seeks_across_silence() {
+    let (ctx, ui, net, commands) = test_view(Api::new(""));
+    let app = ui.global::<App>();
+    let change = |id: Option<usize>, position| {
+        ctx.player.set_snapshot(|s| {
+            s.track = id.map(view_track);
+            s.duration = 250.0;
+            s.position = position;
+        });
+        ctx.sync_player();
+    };
+    let ready = || {
+        Some(Ok(Data::Lyrics(crate::api::Lyrics {
+            synced: crate::api::parse_lrc(
+                "[00:04.010]A\n[00:08.070]B\n[00:09.920]\n[00:10.300]C\n[00:16]",
+            ),
+            writers: "Writer".into(),
+            source: "Studio".into(),
+            ..Default::default()
+        })))
+    };
+    net.seed("lyrics:40", Some(Err("ошибка".into())));
+    change(Some(40), 0.0);
+    app.invoke_open_fullscreen(2);
+    assert!(app.get_lyrics_failed());
+    assert!(!app.get_lyrics_loading());
+    net.seed("lyrics:40", None);
+    ctx.sync_player();
+    assert!(app.get_lyrics_loading());
+    assert!(!app.get_lyrics_failed());
+    net.seed("lyrics:40", ready());
+    ctx.sync_player();
+    assert_eq!(app.get_lyrics().row_count(), 3);
+    assert_eq!(app.get_lyrics_source(), "Studio");
+    assert_eq!(app.get_lyrics_writers(), "Writer");
+    assert!(!app.get_lyrics_loading());
+    for (pos, state, line, target) in [
+        (0.0, 0, -1, -1),
+        (3.01, 1, -1, -1),
+        (4.01, 2, 0, 0),
+        (8.07, 2, 1, 1),
+        (9.92, 2, -1, 1),
+        (10.30, 2, 2, 2),
+        (16.0, 3, -1, -1),
+        (10.0, 2, -1, 1),
+    ] {
+        ctx.update_lyric_current(pos);
+        assert_eq!(
+            (
+                app.get_lyric_state(),
+                app.get_lyric_current(),
+                app.get_lyric_target()
+            ),
+            (state, line, target),
+            "{pos}"
+        );
+    }
+    app.invoke_lyrics_wheel();
+    view_time(1664);
+    assert!(app.get_lyrics_scrolled());
+    view_time(1400);
+    assert!(!app.get_lyrics_scrolled());
+    app.invoke_lyrics_wheel();
+    app.invoke_seek_lyric(1);
+    assert!(matches!(commands().as_slice(),[Cmd::Seek(t)] if *t==8.07));
+    assert_eq!(app.get_lyric_current(), 1);
+    assert!(!app.get_lyrics_scrolled());
+    app.invoke_lyrics_mouse();
+    assert!(app.get_lyrics_upper());
+    net.seed("lyrics:41", None);
+    ctx.player.set_snapshot(|s| s.track = Some(view_track(41)));
+    app.invoke_seek_lyric(1);
+    assert!(commands().is_empty());
+    ctx.sync_player();
+    assert!(!app.get_lyrics_upper());
+    assert!(app.get_lyrics_loading());
+    assert!(app.get_lyrics_source().is_empty());
+    assert!(app.get_lyrics_writers().is_empty());
+    assert_eq!(app.get_lyrics().row_count(), 0);
+    change(None, 0.0);
+    assert!(!app.get_lyrics_loading());
+    net.seed(
+        "lyrics:42",
+        Some(Ok(Data::Lyrics(crate::api::Lyrics {
+            text: vec!["A".into(), "B".into()],
+            ..Default::default()
+        }))),
+    );
+    change(Some(42), 1.0);
+    assert_eq!(app.get_lyrics().row_count(), 2);
+    app.invoke_lyrics_wheel();
+    view_time(3500);
+    assert!(app.get_lyrics_scrolled());
+    app.invoke_seek_lyric(1);
+    assert!(commands().is_empty());
+}
+
+#[test]
+fn stale_lyrics_close_the_connection_then_fall_back_to_plain_text_and_retry() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    let (ctx, ui, net, _) = test_view(Api::local(addr));
+    let app = ui.global::<App>();
+    let (send, recv) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let metadata = serde_json::json!({"result":{
+            "downloadUrl":format!("http://{addr}/test.txt"),
+            "writers":["A", "B"], "major":{"prettyName":"Local"}
+        }})
+        .to_string();
+        let script = [
+            ("71000001/lyrics?format=LRC", 0, ""),
+            ("71000002/lyrics?format=LRC", 200, metadata.as_str()),
+            ("/test.txt", 502, "bad gateway"),
+            ("71000002/lyrics?format=TEXT", 200, metadata.as_str()),
+            ("/test.txt", 200, "\u{feff}One\n\nTwo"),
+            ("71000003/lyrics?format=LRC", 500, "{}"),
+            ("71000003/lyrics?format=TEXT", 404, ""),
+            ("71000003/lyrics?format=LRC", 200, metadata.as_str()),
+            ("/test.txt", 200, "[00:05.250]first\n[00:09]second"),
+        ];
+        for (path, status, data) in script {
+            let (mut client, _) = server.accept().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(6)))
+                .unwrap();
+            let mut reader = BufReader::new(&client);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.contains(path), "{path}");
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            if status == 0 {
+                send.send("started").unwrap();
+                let mut b = [0; 1];
+                match client.read(&mut b) {
+                    Ok(0) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                        ) => {}
+                    other => panic!("connection still active: {other:?}"),
+                }
+                send.send("closed").unwrap();
+            } else {
+                write!(client,"HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",data.len()).unwrap();
+            }
+        }
+    });
+    let switch = |id| {
+        ctx.player.set_snapshot(|s| {
+            let mut t = view_track(id);
+            t.lyrics = true;
+            s.track = Some(t);
+            s.duration = 24.0;
+            s.position = 6.25;
+        });
+        ctx.sync_player();
+    };
+    let wait = |key: &str| {
+        let start = Instant::now();
+        while net.is_loading(key) {
+            assert!(start.elapsed() < Duration::from_secs(6), "{key}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        ctx.sync_player();
+    };
+    switch(71000001);
+    app.invoke_open_fullscreen(2);
+    assert_eq!(
+        recv.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "started"
+    );
+    net.retain_searches(None, None);
+    assert!(net.is_loading("lyrics:71000001"));
+    switch(71000002);
+    assert_eq!(recv.recv_timeout(Duration::from_secs(5)).unwrap(), "closed");
+    assert!(net.peek("lyrics:71000001").is_none());
+    wait("lyrics:71000002");
+    assert_eq!(app.get_lyrics().row_count(), 3);
+    assert_eq!(app.get_lyrics().row_data(0).unwrap().text, "One");
+    assert!(app.get_lyrics_scrolled());
+    switch(71000003);
+    wait("lyrics:71000003");
+    assert!(app.get_lyrics_failed());
+    app.invoke_retry_lyrics();
+    wait("lyrics:71000003");
+    assert!(!app.get_lyrics_failed());
+    assert_eq!(app.get_lyric_current(), 0);
+    assert_eq!(app.get_lyrics_writers(), "A, B");
+    assert_eq!(app.get_lyrics_source(), "Local");
+    assert_eq!(app.get_lyrics().row_count(), 2);
+    worker.join().unwrap();
+}

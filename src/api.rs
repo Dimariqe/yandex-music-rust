@@ -1473,25 +1473,62 @@ fn results<T>(v: &Value, key: &str, f: fn(&Value) -> Option<T>) -> Vec<T> {
         .unwrap_or_default()
 }
 
-/// LRC как у оригинала: берётся первая метка строки, конец строки — метка следующей
-/// (в том числе пустой `[мм:сс.сс]` без текста), у последней конца может не быть.
 pub(crate) fn parse_lrc(text: &str) -> Vec<SyncLine> {
     fn stamp(line: &str) -> Option<(f32, &str)> {
         let rest = line.trim_start().strip_prefix('[')?;
-        let end = rest.find(']')?;
-        let (m, sec) = rest[..end].split_once(':')?;
-        let m: f32 = if m.is_empty() { 0.0 } else { m.parse().ok()? };
-        let sec: f32 = if sec.is_empty() { 0.0 } else { sec.parse().ok()? };
-        Some((m * 60.0 + sec, &rest[end + 1..]))
-    }
-    let tagged: Vec<(f32, &str)> = text.lines().filter_map(stamp).collect();
-    let mut out = Vec::new();
-    for (i, (from, rest)) in tagged.iter().enumerate() {
-        if rest.is_empty() {
-            continue;
+        let (clock, tail) = rest.split_once(']')?;
+        let (minutes, seconds) = clock.split_once(':')?;
+        if minutes.is_empty() || !minutes.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
         }
-        out.push(SyncLine { from: *from, to: tagged.get(i + 1).map(|n| n.0), text: rest.trim().to_string() });
+        let minutes = minutes.parse::<u32>().ok()?;
+        let (seconds, fraction) = seconds.split_once(['.', ',', ':']).unwrap_or((seconds, ""));
+        if seconds.is_empty() || !seconds.bytes().all(|b| b.is_ascii_digit())
+            || !fraction.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        let seconds = seconds.parse::<u8>().ok()?;
+        if seconds >= 60 { return None; }
+        let mut time = minutes as f64 * 60.0 + seconds as f64;
+        let mut unit = 0.1;
+        for digit in fraction.bytes().take(6) {
+            time += (digit - b'0') as f64 * unit;
+            unit *= 0.1;
+        }
+        Some((time as f32, tail))
     }
+
+    let mut tagged = Vec::new();
+    let mut expanded = 0usize;
+    for mut line in text.trim_start_matches('\u{feff}').lines() {
+        let start = tagged.len();
+        while let Some((time, rest)) = stamp(line) {
+            if tagged.len() == 8192 { return Vec::new(); }
+            tagged.push((time, ""));
+            line = rest;
+        }
+        expanded = expanded.saturating_add((tagged.len() - start).saturating_mul(line.len()));
+        if expanded > 2 << 20 { return Vec::new(); }
+        for t in &mut tagged[start..] { t.1 = line; }
+    }
+    tagged.sort_by(|a,b| a.0.total_cmp(&b.0));
+    let mut out = Vec::with_capacity(tagged.len());
+    let mut groups = tagged.chunk_by(|a,b| a.0 == b.0).peekable();
+    while let Some(group) = groups.next() {
+        if group.iter().all(|t|t.1.is_empty()) { continue; }
+        let mut text = String::new();
+        let mut seen = std::collections::HashSet::new();
+        for &(_, raw) in group {
+            let line = raw.trim();
+            if line.is_empty() || (group.len() > 1 && !seen.insert(line)) { continue; }
+            if !text.is_empty() { text.push('\n'); }
+            text.push_str(line);
+        }
+        out.push(SyncLine {
+            from: group[0].0,
+            to: groups.peek().map(|next| next[0].0),
+            text,
+        });
+    }
+    if out.iter().all(|line|line.text.is_empty()) { out.clear(); }
     out
 }
 
@@ -2308,51 +2345,68 @@ impl Api {
         Ok(v.pointer("/cover/uri").and_then(|u| u.as_str()).unwrap_or("").to_string())
     }
 
+    #[cfg(test)]
     pub fn lyrics(&self, track: &Track) -> Res<Lyrics> {
+        self.lyrics_with(track, &Load::default())
+    }
+
+    pub(crate) fn lyrics_with(&self, track: &Track, load: &Load) -> Res<Lyrics> {
         if let Some(lyrics) = crate::anticensor::lyrics(&track.id) { return Ok(lyrics); }
-        let result = if track.lyrics || !crate::anticensor::enabled() { self.service_lyrics(&track.id) } else { Ok(Lyrics::default()) };
+        if load.cancelled() { return Err("Загрузка отменена".into()); }
+        let result = if track.lyrics || !crate::anticensor::enabled() {
+            self.service_lyrics(&track.id, load)
+        } else {
+            Ok(Lyrics::default())
+        };
         if let Ok(lyrics) = &result {
-            if lyrics.synced.is_empty() && lyrics.text.iter().all(|line| line.trim().is_empty()) {
+            if !load.cancelled() && lyrics.synced.is_empty() && lyrics.text.iter().all(|line| line.trim().is_empty()) {
                 if let Some(fallback) = crate::anticensor::public_lyrics(track) { return Ok(fallback); }
             }
         }
         result
     }
 
-    fn service_lyrics(&self, track_id: &str) -> Res<Lyrics> {
-        let mut out = Lyrics::default();
+    fn service_lyrics(&self, track_id: &str, load: &Load) -> Res<Lyrics> {
+        let mut failure = None;
         for format in ["LRC", "TEXT"] {
-            let ts = now().as_secs().to_string();
-            let sg = sign(&format!("{track_id}{ts}"))?;
-            let v = match self.get(&format!("/tracks/{track_id}/lyrics"), &[("format", format), ("timeStamp", &ts), ("sign", &sg)]) {
-                Ok(v) => v,
-                // Синхронного текста нет у многих треков — тогда берётся обычный.
-                Err(_) if format == "LRC" => continue,
-                // 404 — у трека нет текста вообще: это не ошибка, показываем пустой.
-                Err(e) if e.starts_with("HTTP 404") => return Ok(out),
-                Err(e) => return Err(e),
-            };
-            let url = v.get("downloadUrl").and_then(|u| u.as_str()).ok_or("нет ссылки на текст")?;
-            let (status, text) = self.send_text(self.http.get(url))?;
-            if !status.is_success() {
-                return Err(format!("текст: HTTP {status}"));
-            }
-            out.writers = v
-                .get("writers")
-                .and_then(|w| w.as_array())
-                .map(|w| w.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "))
-                .unwrap_or_default();
-            out.source = v.pointer("/major/prettyName").and_then(|m| m.as_str()).unwrap_or("").to_string();
-            if format == "LRC" {
-                out.synced = parse_lrc(&text);
-                if !out.synced.is_empty() {
-                    return Ok(out);
-                }
-            } else {
-                out.text = text.lines().map(|l| l.trim_end().to_string()).collect();
+            if load.cancelled() { return Err("Загрузка отменена".into()); }
+            match self.lyric_format(track_id, format, load) {
+                Ok(Some(lyrics)) => return Ok(lyrics),
+                Ok(None) => {}
+                Err(e) => failure = Some(e),
             }
         }
-        Ok(out)
+        failure.map_or_else(|| Ok(Lyrics::default()), Err)
+    }
+
+    fn lyric_format(&self, track_id: &str, format: &str, load: &Load) -> Res<Option<Lyrics>> {
+        let ts = now().as_secs().to_string();
+        let sg = sign(&format!("{track_id}{ts}"))?;
+        let query = [("format", format), ("timeStamp", ts.as_str()), ("sign", sg.as_str())];
+        let req = self.req(Method::GET, &format!("/tracks/{track_id}/lyrics")).query(&query);
+        let (status, body) = load.metadata(req)?;
+        if status == reqwest::StatusCode::NOT_FOUND { return Ok(None); }
+        let v = Self::parse_result(status, &body)?;
+        let url = v.get("downloadUrl").and_then(|u| u.as_str()).ok_or("нет ссылки на текст")?;
+        let (status, text) = load.response_text(self.http.get(url), 512 << 10)?;
+        if !status.is_success() { return Err(format!("текст: HTTP {status}")); }
+        let mut out = Lyrics::default();
+        if format == "LRC" {
+            out.synced = parse_lrc(&text);
+            if out.synced.is_empty() { return Ok(None); }
+        } else {
+            let text = text.trim_start_matches('\u{feff}');
+            if text.trim().is_empty() { return Ok(None); }
+            if text.lines().count() > 8192 { return Err("Слишком длинный текст".into()); }
+            out.text = text.lines().map(|l| l.trim_end().to_string()).collect();
+        }
+        out.writers = v
+            .get("writers")
+            .and_then(|w| w.as_array())
+            .map(|w| w.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "))
+            .unwrap_or_default();
+        out.source = v.pointer("/major/prettyName").and_then(|m| m.as_str()).unwrap_or("").to_string();
+        Ok(Some(out))
     }
 
     // ---------- аудио ----------
@@ -2466,6 +2520,20 @@ mod tests {
         assert_eq!(l[2].to, Some(80.0));
         assert_eq!(l[0].to, Some(5.99));
         assert_eq!(l[1].text, "");
+    }
+
+
+    #[test]
+    fn lrc_orders_all_timestamps_drops_invalid_times_and_retains_distinct_parallel_lines() {
+        let l = parse_lrc("\u{feff}[00:08.020] [00:01.26]A\n[00:05,40]B\n[00:05:40]B\n[00:05.4]C\n[00:06]\n[00:12.5]\n[00:NaN]N\n[00:inf]I\n[-1:22]D\n[00:64]Z\n[ar:test]");
+        assert_eq!(l, vec![
+            SyncLine { from:1.26,to:Some(5.4), text:"A".into() },
+            SyncLine { from:5.4,to:Some(6.0), text:"B\nC".into() },
+            SyncLine { from:8.02,to:Some(12.5), text:"A".into() },
+        ]);
+        assert!(parse_lrc("[00:03.20]  \n[00:09]").is_empty());
+        let expanded=format!("{}{}", "[00:00]".repeat(4096), "a".repeat(1024));
+        assert!(parse_lrc(&expanded).is_empty());
     }
 
     #[test]

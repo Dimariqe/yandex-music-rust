@@ -379,7 +379,12 @@ component SyncLyrics inherits Rectangle {
         y: root.inset;
         width: root.width;
         horizontal-alignment: center;
-        text: T.t("Текста этой песни пока нет");
+        text: App.lyrics-failed ? T.t("Не удалось загрузить текст. Нажмите, чтобы повторить") : T.t("Текста этой песни пока нет");
+        wrap: word-wrap;
+        if App.lyrics-failed: TouchArea {
+            mouse-cursor: pointer;
+            clicked => { App.retry-lyrics(); }
+        }
         font-family: "YS Music Headline";
         font-size: root.font;
         font-weight: 700;

@@ -127,12 +127,10 @@ struct State {
     /// Только что созданный плейлист: когда откроется, сразу править название.
     rename_key: Option<String>,
     menu_playlists: Vec<Playlist>,
-    lyrics_for: Option<String>,
     lyrics_track: Option<String>,
-    lyrics: Vec<crate::api::SyncLine>,
-    /// Текст без меток времени: все строки видны, прокрутка свободная.
-    lyrics_static: bool,
-    lyric_target: i32,
+    lyrics_revision: usize,
+    lyrics_loaded: bool,
+    lyrics: Vec<(f32, Option<f32>)>,
     lyrics_wheel_timer: Option<Timer>,
     lyrics_mouse_timer: Option<Timer>,
     queue_snapshot: Option<(Arc<[Track]>, Source)>,
@@ -394,21 +392,13 @@ impl Ctx {
         } else if self.st.borrow_mut().queue_snapshot.take().is_some() {
             app.set_queue(ModelRc::default());
         }
-        let tid = s.track.as_ref().map(|t| t.id.clone());
-        if self.st.borrow().lyrics_track != tid {
-            self.st.borrow_mut().lyrics_track = tid;
-            self.reset_lyrics();
-        }
-        self.update_lyric_current(s.position);
-        let showing_lyrics = app.get_fullscreen() && app.get_fs_mode() == 2;
-        if showing_lyrics {
-            self.sync_lyrics();
-        }
+        self.sync_lyrics(&s, false);
         if !app.get_fullscreen() && app.get_cover_big().size().width > 0 {
             app.set_cover_big(Image::default());
             self.images.trim();
         }
-        self.sync_lyric_timer(showing_lyrics && s.playing && visible);
+        self.sync_lyric_timer(visible && s.playing && app.get_fullscreen()
+            && app.get_fs_mode() == 2 && !self.st.borrow().lyrics.is_empty());
         let Some(t) = s.track.filter(|_| started) else {
             self.st.borrow_mut().track_id=None;
             app.set_list_current(-1);
@@ -2179,11 +2169,10 @@ fn context(
             menu_track: None,
             rename_key: None,
             menu_playlists: Vec::new(),
-            lyrics_for: None,
             lyrics_track: None,
+            lyrics_revision: 0,
+            lyrics_loaded: false,
             lyrics: Vec::new(),
-            lyrics_static: false,
-            lyric_target: -1,
             lyrics_wheel_timer: None,
             lyrics_mouse_timer: None,
             queue_snapshot: None,
@@ -4468,13 +4457,14 @@ impl Ctx {
     fn open_fullscreen(self: &Rc<Self>, mode: i32) {
         let ui = self.ui();
         let app = ui.global::<App>();
-        let Some(t) = self.player.state().track else { return };
+        let s = self.player.state();
+        let Some(t) = s.track.as_ref() else { return };
         app.set_fs_mode(mode);
         app.set_fullscreen(true);
-        if mode == 1 { self.sync_queue(&self.player.state()); }
+        if mode == 1 { self.sync_queue(&s); }
         app.set_menu_open(false);
-        self.load_player_cover(&t, true);
-        self.sync_lyrics();
+        self.load_player_cover(t, true);
+        self.sync_lyrics(&s, true);
     }
 
     fn set_player_artwork(&self, track: Option<&Track>) {
@@ -4509,127 +4499,134 @@ impl Ctx {
     }
 
     /// Текст песни грузится, только когда его показывают.
-    fn sync_lyrics(self: &Rc<Self>) {
+    fn sync_lyrics(self: &Rc<Self>, s: &crate::player::Shared, retry: bool) {
         let ui = self.ui();
         let app = ui.global::<App>();
+        let track = s.track.as_ref().filter(|t| t.local.is_none());
+        let revision = crate::anticensor::revision();
+        let stale = {
+            let st = self.st.borrow();
+            st.lyrics_track.as_deref().is_some_and(|key| {
+                track.is_none_or(|t| t.id != key) || st.lyrics_revision != revision
+            })
+        };
+        if stale { self.reset_lyrics(); }
         if !app.get_fullscreen() || app.get_fs_mode() != 2 {
+            if app.get_lyrics_loading() { self.reset_lyrics(); }
             return;
         }
-        let Some(t) = self.player.state().track else { return };
-        let Some(net) = self.st.borrow().net.clone() else { return };
-        if t.local.is_some() { return; }
-        let key = format!("lyrics:{}", t.id);
-        match net.get_with_track(&key, Some(&t)) {
-            None => app.set_lyrics_loading(true),
-            Some(res) => {
-                app.set_lyrics_loading(false);
-                if self.st.borrow().lyrics_for.as_deref() == Some(key.as_str()) {
-                    return;
-                }
-                self.st.borrow_mut().lyrics_for = Some(key);
-                let (lines, writers, source, synced) = match res.as_deref() {
-                    Ok(Data::Lyrics(l)) if !l.synced.is_empty() => (l.synced.clone(), l.writers.clone(), l.source.clone(), true),
-                    Ok(Data::Lyrics(l)) => (
-                        l.text.iter().map(|s| crate::api::SyncLine { from: -1.0, to: None, text: s.clone() }).collect(),
-                        l.writers.clone(),
-                        l.source.clone(),
-                        false,
-                    ),
-                    _ => (Vec::new(), String::new(), String::new(), false),
-                };
-                app.set_lyrics_writers(writers.into());
-                app.set_lyrics_source(source.into());
-                app.set_lyrics(ModelRc::from(Rc::new(VecModel::from(
-                    lines.iter().map(|l| LyricLine { text: l.text.clone().into(), time: l.from }).collect::<Vec<_>>(),
-                ))));
-                {
-                    let mut st = self.st.borrow_mut();
-                    st.lyrics = lines;
-                    st.lyrics_static = !synced;
-                    st.lyric_target = -1;
-                }
-                app.set_lyrics_scrolled(!synced);
-                app.set_lyrics_epoch(app.get_lyrics_epoch() + 1);
-                self.update_lyric_current(self.player.state().position);
-            }
+        let Some(t) = track else { return };
+        if self.st.borrow().lyrics_loaded {
+            self.update_lyric_current(s.position);
+            return;
         }
+        let Some(net) = self.st.borrow().net.clone() else { return };
+        {
+            let mut st = self.st.borrow_mut();
+            st.lyrics_track.get_or_insert_with(|| t.id.clone());
+            st.lyrics_revision = revision;
+        }
+        let key = format!("lyrics:{}",t.id);
+        if retry && app.get_lyrics_failed() { net.retry_failed(&key); }
+        let result = net.get_with_track(&key, Some(t));
+        app.set_lyrics_loading(result.is_none());
+        app.set_lyrics_failed(matches!(result, Some(Err(_))));
+        let Some(Ok(data)) = result else { return };
+        let Data::Lyrics(lines) = &*data else { return };
+        let synced = !lines.synced.is_empty();
+        let items = if synced {
+            lines.synced.iter().map(|l| LyricLine { text: l.text.as_str().into(), time: l.from }).collect::<Vec<_>>()
+        } else {
+            lines.text.iter().map(|s| LyricLine { text: s.as_str().into(), time: -1.0 }).collect()
+        };
+        {
+            let mut st = self.st.borrow_mut();
+            st.lyrics = lines.synced.iter().map(|line| (line.from, line.to)).collect();
+            st.lyrics_loaded = true;
+        }
+        app.set_lyrics_writers(lines.writers.as_str().into());
+        app.set_lyrics_source(lines.source.as_str().into());
+        app.set_lyrics_scrolled(!synced && !items.is_empty());
+        app.set_lyrics(ModelRc::from(Rc::new(VecModel::from(items))));
+        app.set_lyrics_epoch(app.get_lyrics_epoch().wrapping_add(1));
+        self.update_lyric_current(s.position);
     }
 
     fn catalog_changed(self: &Rc<Self>) {
-        if let Some(t) = self.player.state().track {
-            self.ui().global::<App>().set_has_lyrics(crate::anticensor::has_lyrics(&t));
+        let s = self.player.state();
+        if let Some(t) = &s.track {
+            self.ui().global::<App>().set_has_lyrics(t.local.is_none() && crate::anticensor::has_lyrics(t));
         }
         self.reset_lyrics();
-        self.sync_lyrics();
+        self.sync_lyrics(&s, false);
         self.refresh();
     }
 
     fn reset_lyrics(&self) {
+        self.lyric_tick.stop();
         {
             let mut st = self.st.borrow_mut();
-            st.lyrics_for = None;
-            st.lyrics.clear();
-            st.lyrics_static = false;
-            st.lyric_target = -1;
+            if st.lyrics_track.is_some() && !st.lyrics_loaded {
+                if let Some(net) = &st.net { net.cancel_lyrics(); }
+            }
+            st.lyrics_track = None;
+            st.lyrics_loaded = false;
+            st.lyrics = Vec::new();
+            st.lyrics_mouse_timer = None;
             st.lyrics_wheel_timer = None;
         }
         let ui = self.ui();
         let app = ui.global::<App>();
         app.set_lyrics(ModelRc::default());
+        app.set_lyrics_loading(false);
+        app.set_lyrics_failed(false);
+        app.set_lyrics_writers(SharedString::new());
+        app.set_lyrics_source(SharedString::new());
         app.set_lyric_current(-1);
         app.set_lyric_target(-1);
+        app.set_lyric_counter(0);
+        app.set_lyric_state(2);
+        app.set_lyrics_upper(false);
         app.set_lyrics_scrolled(false);
-        app.set_lyrics_epoch(app.get_lyrics_epoch() + 1);
+        app.set_lyrics_epoch(app.get_lyrics_epoch().wrapping_add(1));
     }
 
-    /// Стадия и текущая строка, как у SyncLyricsScroller: до первой строки — точки,
-    /// за 3 с до неё — отсчёт, после конца последней — финал.
     fn update_lyric_current(&self, pos: f32) {
+        let st = self.st.borrow();
+        let Some(&(start, _)) = st.lyrics.first() else { return };
+        if !pos.is_finite() { return; }
+        let (state, counter, current, target) = if pos < start {
+            if start >= 3.0 && start - pos <= 3.0 {
+                let ms = (start * 1000.0).round() as i64 - (pos * 1000.0).round() as i64;
+                (1, ((ms + 999) / 1000).clamp(1, 3) as i32, -1, -1)
+            } else {
+                (0, 0, -1, -1)
+            }
+        } else {
+            let i = st.lyrics.partition_point(|&(from, _)| from <= pos) - 1;
+            let ended = st.lyrics[i].1.is_some_and(|to| pos >= to);
+            if ended && i + 1 == st.lyrics.len() {
+                (3, 0, -1, -1)
+            } else {
+                (2, 0, if ended { -1 } else { i as i32 }, i as i32)
+            }
+        };
+        drop(st);
         let ui = self.ui();
         let app = ui.global::<App>();
-        let mut st = self.st.borrow_mut();
-        if st.lyrics_static || st.lyrics.is_empty() {
-            app.set_lyric_state(2);
-            app.set_lyric_current(-1);
-            return;
-        }
-        let start = st.lyrics[0].from;
-        let end = st.lyrics.last().and_then(|l| l.to);
-        let state = if start >= 3.0 && start - pos > 0.0 && start - pos <= 3.0 {
-            1
-        } else if start > 0.0 && start > pos {
-            0
-        } else if end.is_some_and(|e| pos > e) {
-            3
-        } else {
-            2
-        };
-        let active = if (start > 0.0 && pos < start) || end.is_some_and(|e| pos > e) {
-            None
-        } else {
-            st.lyrics.iter().position(|l| pos >= l.from && l.to.is_none_or(|to| to >= pos))
-        };
-        if let Some(i) = active {
-            st.lyric_target = i as i32;
-        }
-        if state != 2 {
-            st.lyric_target = -1;
-        }
-        app.set_lyric_state(state);
-        app.set_lyric_counter(if state == 1 { (start - pos).ceil() as i32 } else { 0 });
-        app.set_lyric_current(active.map(|i| i as i32).unwrap_or(-1));
-        app.set_lyric_target(st.lyric_target);
+        if app.get_lyric_state() != state { app.set_lyric_state(state); }
+        if app.get_lyric_counter() != counter { app.set_lyric_counter(counter); }
+        if app.get_lyric_current() != current { app.set_lyric_current(current); }
+        if app.get_lyric_target() != target { app.set_lyric_target(target); }
     }
 
     /// Колесо над текстом: все строки видны и кликабельны, через 3 с без прокрутки — обратно.
     fn lyrics_wheel(self: &Rc<Self>) {
         let ui = self.ui();
         let app = ui.global::<App>();
+        if self.st.borrow().lyrics.is_empty() { return; }
         app.set_lyrics_upper(false);
         app.set_lyrics_scrolled(true);
-        if self.st.borrow().lyrics_static {
-            return;
-        }
         let w = self.ui.clone();
         let t = Timer::default();
         t.start(TimerMode::SingleShot, Duration::from_secs(3), move || {
@@ -4644,7 +4641,7 @@ impl Ctx {
     fn lyrics_mouse(self: &Rc<Self>) {
         let ui = self.ui();
         let app = ui.global::<App>();
-        if app.get_lyrics_scrolled() {
+        if app.get_lyrics_scrolled() || self.st.borrow().lyrics.is_empty() {
             return;
         }
         app.set_lyrics_upper(true);
@@ -5217,15 +5214,18 @@ fn register_extra(app: &App) {
     });
     app.on_seek_lyric(|i| {
         with_ctx(|c| {
-            let t = c.st.borrow().lyrics.get(i.max(0) as usize).map(|l| l.from);
-            if let Some(t) = t.filter(|t| *t >= 0.0) {
-                c.player.send(Cmd::Seek(t + 0.01));
+            let t = c.st.borrow().lyrics.get(i as usize).map(|l| l.0);
+            if let Some(t) = t {
+                let playing = c.player.state();
+                if c.st.borrow().lyrics_track.as_deref() != playing.track.as_ref().map(|v| v.id.as_str()) { return; }
+                c.player.send(Cmd::Seek(t));
                 c.st.borrow_mut().lyrics_wheel_timer = None;
                 c.ui().global::<App>().set_lyrics_scrolled(false);
-                c.update_lyric_current(t + 0.01);
+                c.update_lyric_current(t);
             }
         })
     });
+    app.on_retry_lyrics(|| with_ctx(|c| c.sync_lyrics(&c.player.state(), true)));
     app.on_lyrics_wheel(|| with_ctx(|c| c.lyrics_wheel()));
     app.on_lyrics_mouse(|| with_ctx(|c| c.lyrics_mouse()));
 
