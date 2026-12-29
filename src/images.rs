@@ -35,6 +35,8 @@ pub(crate) enum ImageTarget {
     Preview,
     Notice,
     ConcertDate,
+    #[cfg(target_os = "macos")]
+    NowPlaying,
 }
 
 #[derive(Default)]
@@ -288,6 +290,12 @@ impl Images {
         f: impl FnOnce(&Image) + 'static,
     ) {
         self.enqueue(url, px, Recipient::Target(target), None, f);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn media_cover(&self, track: &crate::api::Track, f: impl FnOnce(&Image) + 'static) {
+        self.dismiss(ImageTarget::NowPlaying);
+        self.track_for(track, 400, Recipient::Target(ImageTarget::NowPlaying), f);
     }
 
     pub fn player_cover(

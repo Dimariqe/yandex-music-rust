@@ -21,6 +21,7 @@ mod i18n;
 mod images;
 mod landing;
 #[cfg(any(windows, target_os = "macos"))]
+#[cfg_attr(target_os = "macos", path = "sys/macos_media.rs")]
 mod media;
 #[cfg(target_os = "linux")]
 mod mpris;
