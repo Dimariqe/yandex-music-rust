@@ -8,13 +8,58 @@ pub(super) struct State {
     view: Arc<[Track]>,
     stop: Arc<AtomicBool>,
     revision: u64,
+    filters: Option<(SharedString, i32)>,
     timer: Option<Timer>,
+}
+
+#[test]
+fn refresh_keeps_the_same_song_at_the_top_when_the_library_changes() {
+    let tracks: Vec<_> = (0..15)
+        .map(|i| {
+            Track::on_device(
+                format!("{i}.mp3").into(),
+                format!("Запись {i}"),
+                "Артист".into(),
+            )
+        })
+        .collect();
+    let offset = -5.0 * 56.0 - 8.0;
+    assert_eq!(anchored_offset(offset, &tracks, &tracks), offset);
+    assert_eq!(
+        anchored_offset(offset, &tracks[3..], &tracks),
+        offset - 3.0 * 56.0
+    );
+    assert_eq!(
+        anchored_offset(offset, &tracks, &tracks[3..]),
+        offset + 3.0 * 56.0
+    );
+    assert_eq!(anchored_offset(offset, &tracks, &[]), 0.0);
+    assert_eq!(anchored_offset(0.0, &tracks[3..], &tracks), 0.0);
 }
 
 pub(super) fn bind(app: &App<'_>) {
     app.on_download_action(|action| with_ctx(|c| c.download_action(&action)));
     app.on_download_pick(|i, action| with_ctx(|c| c.download_pick(i, &action)));
     app.on_download_cover(|i| with_ctx(|c| c.download_cover(i)));
+}
+
+fn anchored_offset(offset: f32, previous: &[Track], next: &[Track]) -> f32 {
+    const ROW: f32 = 56.0;
+    if offset >= 0.0 || !offset.is_finite() || next.is_empty() {
+        return 0.0;
+    }
+    let top = (-offset / ROW).floor() as usize;
+    let Some(anchor) = previous.get(top) else {
+        return 0.0;
+    };
+    if next.get(top).is_some_and(|t| t.id == anchor.id) {
+        return offset;
+    }
+    let row = next
+        .iter()
+        .position(|t| t.id == anchor.id)
+        .unwrap_or_else(|| top.min(next.len() - 1));
+    -(row as f32 * ROW + (-offset % ROW))
 }
 
 fn summary(catalog: &Catalog, count: usize) -> String {
@@ -26,7 +71,7 @@ fn summary(catalog: &Catalog, count: usize) -> String {
     } else {
         let mb = catalog.bytes as f64 / (1 << 20) as f64;
         let size = if mb >= 1024.0 {
-            format!("{:.1} ГБ", mb / 1024.0)
+            format!("{:.1} ГБ", mb / 1024.0).replace('.', ",")
         } else if mb < 1.0 {
             format!("{} КБ", catalog.bytes.div_ceil(1024))
         } else {
@@ -46,16 +91,21 @@ fn summary(catalog: &Catalog, count: usize) -> String {
 impl Ctx {
     pub(super) fn leave_downloads(&self) {
         let mut st = self.st.borrow_mut();
+        let lite = st.cfg.mode == "lite";
         let d = &mut st.downloads;
         d.stop.store(true, Ordering::Release);
         d.timer = None;
         d.revision = d.revision.wrapping_add(1);
-        d.catalog = Default::default();
+        if !d.catalog.cacheable(lite) {
+            d.catalog = Default::default();
+        }
         d.view = Default::default();
+        d.filters = None;
         drop(st);
         let ui = self.ui();
         let app = ui.global::<App>();
         app.set_downloads(ModelRc::default());
+        app.set_download_offset(0.0);
         app.set_download_query(SharedString::new());
         app.set_download_scan(SharedString::new());
         app.set_download_error(SharedString::new());
@@ -72,6 +122,7 @@ impl Ctx {
         let changed = self.st.borrow().downloads.catalog.root != root;
         if changed {
             self.leave_downloads();
+            self.st.borrow_mut().downloads.catalog = Default::default();
         }
         let stop = Arc::new(AtomicBool::new(false));
         let old = {
@@ -109,6 +160,12 @@ impl Ctx {
                     app.set_download_scan(SharedString::new());
                     match result {
                         Ok(catalog) => {
+                            if !Arc::ptr_eq(
+                                &catalog.tracks,
+                                &c.st.borrow().downloads.catalog.tracks,
+                            ) {
+                                c.images.refresh_files();
+                            }
                             c.st.borrow_mut().downloads.catalog = Arc::new(catalog);
                             c.download_filter(false);
                         }
@@ -173,15 +230,23 @@ impl Ctx {
         if d.revision != revision {
             return;
         }
+        let ui = self.ui();
+        let app = ui.global::<App>();
+        let filters = (app.get_download_query(), app.get_download_order());
+        let offset = if d.filters.as_ref() == Some(&filters) {
+            anchored_offset(app.get_download_offset(), &d.view, &tracks)
+        } else {
+            0.0
+        };
+        d.filters = Some(filters);
         let label = summary(&d.catalog, tracks.len());
         d.view = tracks.clone();
         drop(st);
         let rows = Rc::new(TrackRows::new(self.player.clone()));
         rows.replace(tracks);
-        let ui = self.ui();
-        let app = ui.global::<App>();
         app.set_download_summary(label.into());
         app.set_downloads(ModelRc::from(rows));
+        app.set_download_offset(offset);
         app.set_download_revision(app.get_download_revision().wrapping_add(1));
     }
 
@@ -261,12 +326,17 @@ impl Ctx {
 
     fn open_download_dir(&self, path: PathBuf) {
         crate::net::background(move || {
-            if let Some(folder) = path.to_str().filter(|_| path.is_absolute() && path.is_dir()) {
+            if let Some(folder) = path
+                .to_str()
+                .filter(|_| path.is_absolute() && path.is_dir())
+            {
                 sys::open_url(folder);
             } else {
-                let _ = slint::invoke_from_event_loop(|| with_ctx(|c| {
-                    c.toast("Папка недоступна. Выберите другую папку");
-                }));
+                let _ = slint::invoke_from_event_loop(|| {
+                    with_ctx(|c| {
+                        c.toast("Папка недоступна. Выберите другую папку");
+                    })
+                });
             }
         });
     }
@@ -303,7 +373,10 @@ impl Ctx {
                 let dir = music_dir(&self.st.borrow().cfg);
                 self.open_download_dir(dir);
             }
-            "refresh" if app.get_download_scan().is_empty() => self.refresh_downloads(),
+            "refresh" if app.get_download_scan().is_empty() => {
+                self.images.refresh_files();
+                self.refresh_downloads();
+            }
             "search" => self.download_filter(false),
             "filter" => self.download_filter(true),
             "sort" => {

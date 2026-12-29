@@ -39,6 +39,7 @@ struct Inner {
     bytes: usize,
     tick: u64,
     waiting: HashMap<String, Vec<Waiter>>,
+    files: u64,
 }
 
 #[derive(Clone)]
@@ -131,7 +132,8 @@ impl Images {
 
     pub fn track(&self, track: &crate::api::Track, px: u32, cancellable: bool, f: impl FnOnce(&Image) + 'static) {
         if let Some(path) = track.local.as_ref() {
-            self.enqueue(&format!("disk:{}", track.id), px, cancellable, Some(path.clone()), f);
+            let files = self.inner.borrow().files;
+            self.enqueue(&format!("disk:{files}:{}", track.id), px, cancellable, Some(path.clone()), f);
         } else if let Some(url) = track.cover_url(px) {
             self.request(&url, px, cancellable, f);
         }
@@ -194,6 +196,13 @@ impl Images {
         }
     }
 
+    pub fn refresh_files(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.files = inner.files.wrapping_add(1);
+        inner.cache.retain(|key, _| !key.starts_with("disk:"));
+        inner.bytes = inner.cache.values().map(|item| item.bytes).sum();
+    }
+
     pub fn clear(&self) {
         let mut inner = self.inner.borrow_mut();
         inner.cache.clear();
@@ -223,20 +232,47 @@ impl Images {
 
     fn done(&self, url: String, buf: Option<SharedPixelBuffer<Rgba8Pixel>>) {
         let mut inner = self.inner.borrow_mut();
-        let waiters = inner.waiting.remove(&url).unwrap_or_default();
-        let Some(buf) = buf else { return };
+        let Some(waiters) = inner.waiting.remove(&url) else { return };
+        let Some(buf) = buf.filter(|_| !waiters.is_empty()) else { return };
         let bytes = buf.as_bytes().len();
         let image = Image::from_rgba8(buf);
         inner.tick += 1;
         let tick = inner.tick;
         inner.bytes += bytes;
-        inner.cache.insert(url, Entry { image: image.clone(), bytes, tick });
+        if let Some(old) = inner.cache.insert(url, Entry { image: image.clone(), bytes, tick }) {
+            inner.bytes -= old.bytes;
+        }
         Self::evict(&mut inner, BUDGET[self.lite.get() as usize]);
         drop(inner);
         for (_,w) in waiters {
             w(&image);
         }
     }
+}
+
+#[test]
+fn refreshing_disk_artwork_preserves_online_covers_and_rejects_stale_bytes() {
+    let images = Images { inner: Default::default(), queue: Default::default(), lite: Default::default() };
+    let t = crate::api::Track::on_device("library/test.mp3".into(), "Test".into(), "Artist".into());
+    images.track(&t, 40, true, |_| panic!("cancelled consumer called"));
+    let old = images.queue.0.lock().unwrap().pop().unwrap().key;
+    images.cancel_pending();
+    images.refresh_files();
+    images.track(&t, 40, true, |_| {});
+    let new = images.queue.0.lock().unwrap().pop().unwrap().key;
+    assert_ne!(old, new);
+    images.done(old, Some(SharedPixelBuffer::new(40, 40)));
+    assert!(images.inner.borrow().cache.is_empty());
+    assert_eq!(images.inner.borrow().waiting[&new].len(), 1);
+    images.done(new, Some(SharedPixelBuffer::new(40, 40)));
+    images.get("cover", 30, |_| {});
+    images.done("cover#30".into(), Some(SharedPixelBuffer::new(30, 30)));
+    assert_eq!(images.inner.borrow().bytes, 4 * (40 * 40 + 30 * 30));
+    images.refresh_files();
+    let inner = images.inner.borrow();
+    assert_eq!(inner.cache.len(), 1);
+    assert!(inner.cache.contains_key("cover#30"));
+    assert_eq!(inner.bytes, 4 * 30 * 30);
 }
 
 #[test]

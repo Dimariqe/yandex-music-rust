@@ -128,7 +128,6 @@ export component DownloadsPage inherits Rectangle {
     property <bool> scanning: App.download-scan != "";
     property <bool> status: App.transfer-active || App.downloads-status != "" || (App.download-error != "" && !empty);
     property <length> rows-y: status ? 204px : 154px;
-    changed revision => { rows.content-y = 0px; }
     HorizontalLayout {
         x: root.pad; y: 20px; width: parent.width - 2 * root.pad; height: 40px; spacing: 8px;
         if !App.logged-out: NavArrows { }
@@ -277,7 +276,10 @@ export component DownloadsPage inherits Rectangle {
         y: root.rows-y;
         width: parent.width - 2 * self.x;
         height: parent.height - self.y - 12px;
+        content-y <=> App.download-offset;
         content-height: max(self.height, App.downloads.length * 56px);
+        changed content-height => { self.content-y = clamp(self.content-y, self.height - self.content-height, 0px); }
+        changed height => { self.content-y = clamp(self.content-y, self.height - self.content-height, 0px); }
         property <int> first: max(0, floor(-self.content-y / 56px));
         property <int> count: max(0, min(App.downloads.length - first, ceil(self.height / 56px) + 2));
         for k in count: DownloadRow {

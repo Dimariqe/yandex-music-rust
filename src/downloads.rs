@@ -348,16 +348,41 @@ struct Details {
     keywords: Arc<str>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Catalog {
     pub(crate) root: PathBuf,
     pub(crate) tracks: Arc<[Track]>,
-    details: Vec<Details>,
+    details: Arc<[Details]>,
+    footprint: usize,
     pub(crate) skipped: usize,
     pub(crate) bytes: u64,
 }
 
 impl Catalog {
+    fn unchanged(&self, entries: &[FileEntry], stop: &AtomicBool) -> Result<bool, String> {
+        let Some(mut extra) = entries.len().checked_sub(self.tracks.len()) else {
+            return Ok(false);
+        };
+        if extra > self.skipped {
+            return Ok(false);
+        }
+        let mut next = 0;
+        for entry in entries {
+            check(stop)?;
+            if self.tracks.get(next).and_then(|t| t.local.as_deref()) == Some(&entry.path) {
+                if entry.stamp.modified.is_none() || self.details[next].stamp != entry.stamp {
+                    return Ok(false);
+                }
+                next += 1;
+            } else if extra > 0 && local_track(entry.path.clone(), &self.root).is_none() {
+                extra -= 1;
+            } else {
+                return Ok(false);
+            }
+        }
+        Ok(extra == 0)
+    }
+
     pub(crate) fn scan(
         root: PathBuf,
         old: &Self,
@@ -366,6 +391,13 @@ impl Catalog {
     ) -> Result<Self, String> {
         let (entries, mut skipped) = files(&root, stop)?;
         let count = entries.len();
+        if old.root == root && old.unchanged(&entries, stop)? {
+            check(stop)?;
+            return Ok(Self {
+                skipped: skipped + count - old.tracks.len(),
+                ..old.clone()
+            });
+        }
         let cached: HashMap<_, _> = old
             .tracks
             .iter()
@@ -375,6 +407,7 @@ impl Catalog {
         let mut tracks = Vec::with_capacity(count);
         let mut details = Vec::with_capacity(count);
         let mut bytes = 0u64;
+        let mut footprint = 0usize;
         let mut last = std::time::Instant::now();
         for (i, FileEntry { path, stamp }) in entries.into_iter().enumerate() {
             check(stop)?;
@@ -382,11 +415,10 @@ impl Catalog {
                 progress(i, count);
                 last = std::time::Instant::now();
             }
-            if let Some(&j) = cached.get(path.as_path()).filter(|&&j| {
+            let (track, detail) = if let Some(&j) = cached.get(path.as_path()).filter(|&&j| {
                 root == old.root && stamp.modified.is_some() && old.details[j].stamp == stamp
             }) {
-                tracks.push(old.tracks[j].clone());
-                details.push(old.details[j].clone());
+                (old.tracks[j].clone(), old.details[j].clone())
             } else if let Some(t) = local_track(path, &root) {
                 let relative = t
                     .local
@@ -401,25 +433,44 @@ impl Catalog {
                     t.album_title,
                     relative.display()
                 ));
-                details.push(Details {
-                    stamp,
-                    keywords: keywords.into(),
-                });
-                tracks.push(t);
+                (
+                    t,
+                    Details {
+                        stamp,
+                        keywords: keywords.into(),
+                    },
+                )
             } else {
                 skipped += 1;
                 continue;
-            }
+            };
+            footprint += std::mem::size_of::<Track>()
+                + std::mem::size_of::<Details>()
+                + std::mem::size_of::<PathBuf>()
+                + track.title.capacity()
+                + track.artists.capacity()
+                + track.album_title.capacity()
+                + track.version.capacity()
+                + track.id.capacity()
+                + track.local.as_ref().map_or(0, |p| p.capacity())
+                + detail.keywords.len();
+            tracks.push(track);
+            details.push(detail);
             bytes = bytes.saturating_add(stamp.bytes);
         }
         check(stop)?;
         Ok(Self {
             root,
             tracks: tracks.into(),
-            details,
+            details: details.into(),
+            footprint,
             skipped,
             bytes,
         })
+    }
+
+    pub(crate) fn cacheable(&self, lite: bool) -> bool {
+        self.footprint <= if lite { 3 << 20 } else { 12 << 20 }
     }
 
     pub(crate) fn select(&self, query: &str, order: i32) -> Arc<[Track]> {
@@ -431,7 +482,7 @@ impl Catalog {
         let mut tracks: Vec<_> = self
             .tracks
             .iter()
-            .zip(&self.details)
+            .zip(self.details.iter())
             .filter(|(_, detail)| tokens.iter().all(|word| detail.keywords.contains(word)))
             .map(|(track, _)| track)
             .collect();
@@ -543,6 +594,9 @@ mod tests {
         assert_eq!(scan(dir.path()).select("желтый", 0)[0].id, t.id);
         let warm =
             Catalog::scan(dir.path().into(), &lib, &AtomicBool::new(false), |_, _| {}).unwrap();
+        assert!(Arc::ptr_eq(&lib.tracks, &warm.tracks));
+        assert!(Arc::ptr_eq(&lib.details, &warm.details));
+        assert!(warm.cacheable(true));
         assert!(Arc::ptr_eq(
             &lib.details[0].keywords,
             &warm.details[0].keywords
@@ -551,6 +605,8 @@ mod tests {
         std::fs::remove_file(folder.join("a.mp3")).unwrap();
         let changed =
             Catalog::scan(dir.path().into(), &warm, &AtomicBool::new(false), |_, _| {}).unwrap();
+        assert!(!Arc::ptr_eq(&warm.tracks, &changed.tracks));
+        assert_eq!(changed.skipped, 1);
         assert_eq!(changed.tracks.len(), 1);
         assert_eq!(changed.tracks[0].title, "Новая запись");
         assert_eq!(changed.tracks[0].id, t.id);

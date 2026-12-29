@@ -206,6 +206,7 @@ export global App {
     in property <string> download-scan;
     in property <int> download-order;
     in property <int> download-revision;
+    in-out property <length> download-offset;
     callback download-action(string);
     callback download-pick(int, string);
     callback download-cover(int);

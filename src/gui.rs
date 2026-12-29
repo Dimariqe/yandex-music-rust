@@ -3114,6 +3114,8 @@ impl Ctx {
         if self.ui().global::<App>().get_quick_open() { self.quick_toggle(); }
         self.library_open(-1);
         self.st.borrow_mut().transfers.reset();
+        self.leave_downloads();
+        self.st.borrow_mut().downloads = Default::default();
         let ui = self.ui();
         let app = ui.global::<App>();
         app.set_transfer_active(false);

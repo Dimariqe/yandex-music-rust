@@ -289,6 +289,17 @@ fn offline_library_accepts_clicks_above_login_on_desktop() {
             click(800.0, top + 232.0);
             click(888.0, top + 232.0);
             assert_eq!(clicked.take(), [(0, "play".into()), (0, "next".into()), (0, "folder".into())]);
+            app.set_download_offset(-56.0 * 80.0);
+            app.set_download_revision(1);
+            slint::platform::update_timers_and_animations();
+            click(x, top + 232.0);
+            assert_eq!(clicked.take(), [(80, "play".into())]);
+            app.set_downloads(ModelRc::from(Rc::new(VecModel::from(vec![TrackItem::default()]))));
+            app.set_download_revision(2);
+            slint::platform::update_timers_and_animations();
+            assert_eq!(app.get_download_offset(), 0.0);
+            click(x, top + 232.0);
+            assert_eq!(clicked.take(), [(0, "play".into())]);
             ui.hide().unwrap();
         }
     }
