@@ -157,9 +157,7 @@ impl Controls {
         let shuffle = TypedEventHandler::<Transport, ShuffleEnabledChangeRequestedEventArgs>::new(
             move |_, args| {
                 let on = args.ok()?.RequestedShuffleEnabled()?;
-                if p.state().shuffle != on {
-                    p.send(Cmd::Shuffle(on));
-                }
+                p.send(Cmd::Shuffle(on));
                 Ok(())
             },
         );

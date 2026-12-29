@@ -215,9 +215,11 @@ pub enum Cmd {
     Jump(usize),
     JumpUpcoming { row: usize, tracks: Arc<[Track]>, source: Source },
     Repeat(Repeat),
+    CycleRepeat,
     Crossfade(u8),
     AdvancedAutomix,
     Shuffle(bool),
+    ToggleShuffle,
     /// «Играть следующим» (`next`) или «Добавить в конец очереди».
     Enqueue { track: Track, next: bool },
     /// Переключатель «Треки 18+».
@@ -2129,6 +2131,11 @@ impl Engine {
                 self.refresh_wave();
                 self.flush_feedback();
             }
+            Cmd::CycleRepeat => self.cmd(Cmd::Repeat(match self.repeat {
+                Repeat::Off => Repeat::All,
+                Repeat::All => Repeat::One,
+                Repeat::One => Repeat::Off,
+            })),
             Cmd::Repeat(r) => {
                 let was_one = self.repeat == Repeat::One;
                 self.repeat = r;
@@ -2199,7 +2206,11 @@ impl Engine {
                 }
             }
             Cmd::AllowExplicit(allow) => self.set_allow_explicit(allow),
+            Cmd::ToggleShuffle => self.cmd(Cmd::Shuffle(!self.shuffle)),
             Cmd::Shuffle(on) => {
+                if self.shuffle == on {
+                    return;
+                }
                 self.shuffle = on;
                 if self.list.is_some() {
                     self.filter_queue();
@@ -2228,10 +2239,6 @@ impl Engine {
                         self.queue.push_back(track);
                     }
                     self.fill_window(128,false);
-                    self.prefetch = None;
-                    if self.loaded {
-                        self.prefetch_next();
-                    }
                 }
             }
         }
@@ -4545,6 +4552,35 @@ mod tests {
             e.advance(End::Finished);
             assert_eq!(e.current.as_ref().unwrap().id, "5");
         }
+    }
+
+    #[test]
+    fn rapid_transport_toggles_apply_in_order_and_keep_the_requested_prefetch() {
+        let mut e = test_engine();
+        e.cmd(Cmd::PlayList {
+            source: Source::List { kind: ListKind::Artist, id: "artist".into(), title: "Artist".into() },
+            tracks: (1..=192).map(test_song).collect(), start: 0, selected: true, after: After::Loop,
+        });
+        e.cmd(Cmd::Enqueue { track: test_song(200), next: true });
+        let mut frame = vec![0u8; 417];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0]);
+        let buf = Buf::completed_bytes(frame.repeat(32));
+        let decoder = Decoder::new(buf.reader()).unwrap();
+        e.prefetch = Some(("200".into(), (buf, decoder)));
+        for i in 1..=12 {
+            e.handle(Msg::Cmd(Cmd::CycleRepeat));
+            e.handle(Msg::Cmd(Cmd::ToggleShuffle));
+            assert_eq!(e.repeat, [Repeat::Off, Repeat::All, Repeat::One][i % 3]);
+            assert_eq!(e.shuffle, i % 2 == 1);
+            let order = (e.queue.clone(), e.tail_indices.clone());
+            e.handle(Msg::Cmd(Cmd::Shuffle(e.shuffle)));
+            assert_eq!(order, (e.queue.clone(), e.tail_indices.clone()));
+            assert_eq!(e.queue.front().unwrap().id, "200");
+        }
+        e.tick();
+        assert_eq!(e.prefetch.as_ref().unwrap().0, "200");
+        assert_eq!(e.queue[1].id, "2");
+        assert_eq!(e.tail_indices.back(), Some(&191));
     }
 
     #[test]

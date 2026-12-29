@@ -2397,16 +2397,9 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
     app.on_like(|| with_ctx(|c| c.rate_displayed_track(true)));
     app.on_dislike(|| with_ctx(|c| c.rate_displayed_track(false)));
     let p = player.clone();
-    app.on_cycle_repeat(move || {
-        let next = match p.state().repeat {
-            Repeat::Off => Repeat::All,
-            Repeat::All => Repeat::One,
-            Repeat::One => Repeat::Off,
-        };
-        p.send(Cmd::Repeat(next));
-    });
+    app.on_cycle_repeat(move || p.send(Cmd::CycleRepeat));
     let p = player.clone();
-    app.on_toggle_shuffle(move || p.send(Cmd::Shuffle(!p.state().shuffle)));
+    app.on_toggle_shuffle(move || p.send(Cmd::ToggleShuffle));
     app.on_set_volume(|volume| {
         if !volume.is_finite() {
             return;
