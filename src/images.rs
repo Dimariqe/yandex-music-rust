@@ -6,7 +6,8 @@ use crate::downloads::{Artwork, FolderCovers};
 use crate::stream::Load;
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -101,7 +102,8 @@ struct Entry {
 
 #[derive(Default)]
 struct Inner {
-    cache: HashMap<String, Entry>,
+    cache: HashMap<Rc<str>, Entry>,
+    oldest: BinaryHeap<Reverse<(u64, Rc<str>)>>,
     bytes: usize,
     tick: u64,
     waiting: HashMap<String, Group>,
@@ -200,7 +202,15 @@ fn decode(bytes: &[u8], px: u32) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
     let loaded = picture(bytes);
     let image = &loaded.get()?.as_ref()?.image;
     let img = if image.width() > px || image.height() > px {
-        image.resize(px, px, image::imageops::FilterType::Triangle).into_rgba8()
+        image
+            .resize(px, px, image::imageops::FilterType::Triangle)
+            .into_rgba8()
+    } else if let Some(img) = image.as_rgba8() {
+        return Some(SharedPixelBuffer::clone_from_slice(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+        ));
     } else {
         image.to_rgba8()
     };
@@ -520,6 +530,9 @@ impl Images {
         });
         self.queue.0.lock().unwrap().retain(|r| !r.load.cancelled());
         inner.cache.retain(|key, _| !key.starts_with("disk:"));
+        inner
+            .oldest
+            .retain(|Reverse((_, key))| !key.starts_with("disk:"));
         inner.bytes = inner.cache.values().map(|item| item.bytes).sum();
     }
 
@@ -532,6 +545,7 @@ impl Images {
     pub fn clear(&self) {
         let mut inner = self.inner.borrow_mut();
         inner.cache.clear();
+        inner.oldest.clear();
         inner.missing.clear();
         inner.bytes = 0;
     }
@@ -551,10 +565,17 @@ impl Images {
     }
 
     fn evict(inner: &mut Inner, limit: usize) {
-        while inner.bytes > limit && inner.cache.len() > 1 {
-            let oldest = inner.cache.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()).unwrap();
-            let e = inner.cache.remove(&oldest).unwrap();
-            inner.bytes -= e.bytes;
+        while inner.bytes > limit && !inner.cache.is_empty() {
+            let mut first = inner.oldest.peek_mut().unwrap();
+            let Reverse((age, key)) = &mut *first;
+            let tick = inner.cache[key.as_ref()].tick;
+            if *age != tick {
+                *age = tick;
+                continue;
+            }
+            let entry = inner.cache.remove(key.as_ref()).unwrap();
+            inner.bytes -= entry.bytes;
+            std::collections::binary_heap::PeekMut::pop(first);
         }
     }
 
@@ -581,16 +602,90 @@ impl Images {
         let image = Image::from_rgba8(buf);
         inner.tick += 1;
         let tick = inner.tick;
-        inner.bytes += bytes;
-        if let Some(old) = inner.cache.insert(url, Entry { image: image.clone(), bytes, tick }) {
-            inner.bytes -= old.bytes;
+        let limit = BUDGET[self.lite.get() as usize];
+        let bytes = bytes.max(url.len()).max(1024);
+        if bytes <= limit {
+            inner.bytes += bytes;
+            let key: Rc<str> = url.into();
+            if let Some(old) = inner.cache.insert(
+                key.clone(),
+                Entry {
+                    image: image.clone(),
+                    bytes,
+                    tick,
+                },
+            ) {
+                inner.bytes -= old.bytes;
+            } else {
+                inner.oldest.push(Reverse((tick, key)));
+            }
+            Self::evict(&mut inner, limit);
         }
-        Self::evict(&mut inner, BUDGET[self.lite.get() as usize]);
         drop(inner);
         for (recipient, w) in waiters {
             if recipient.alive() { w(&image); }
         }
     }
+}
+
+#[test]
+fn artwork_eviction_follows_recent_reads_of_mixed_sizes_and_releases_the_index() {
+    let images = Images::isolated();
+    let mut order = std::collections::VecDeque::new();
+    let mut total = 0usize;
+    for i in 0..800usize {
+        let n = (i * 17 + i / 5) % 41;
+        let side = if n % 4 == 0 { 24 } else { 12 };
+        let url = format!("cover-{n}");
+        let key = format!("{url}#{side}");
+        let cost = (side as usize * side as usize * 4).max(1024);
+        let got = Rc::new(Cell::new(false));
+        let flag = got.clone();
+        images.get(&url, side, move |img| {
+            assert_eq!(img.size().width, side);
+            flag.set(true);
+        });
+        if let Some(at) = order.iter().position(|(id, _)| id == &key) {
+            assert!(got.get());
+            order.remove(at);
+        } else {
+            assert!(!got.get());
+            let job = images.queue.0.lock().unwrap().pop().unwrap();
+            job.finish(&images, Some(SharedPixelBuffer::new(side, side)));
+            assert!(got.get());
+            total += cost;
+        }
+        order.push_back((key, cost));
+        let limit = if i % 17 == 0 { 8 << 10 } else { 28 << 10 };
+        while total > limit {
+            total -= order.pop_front().unwrap().1;
+        }
+        let mut inner = images.inner.borrow_mut();
+        Images::evict(&mut inner, limit);
+        assert_eq!(inner.bytes, total);
+        assert_eq!(inner.oldest.len(), order.len());
+        assert_eq!(inner.cache.len(), order.len());
+        assert!(order
+            .iter()
+            .all(|(id, _)| inner.cache.contains_key(id.as_str())));
+    }
+    images.clear();
+    let inner = images.inner.borrow();
+    assert!(inner.oldest.is_empty() && inner.cache.is_empty());
+    assert_eq!(inner.bytes, 0);
+}
+
+#[test]
+fn tiny_covers_do_not_make_the_cache_unbounded() {
+    let images = Images::isolated();
+    for i in 0..512 {
+        images.get(&format!("small-{i}"), 1, |_| {});
+    }
+    images.paint_pending();
+    let mut inner = images.inner.borrow_mut();
+    Images::evict(&mut inner, 32 << 10);
+    assert_eq!(inner.cache.len(), 32);
+    assert_eq!(inner.oldest.len(), 32);
 }
 
 #[test]
@@ -639,6 +734,30 @@ fn leaving_a_page_releases_inflight_artwork_and_allows_the_same_url_again() {
     assert!(!got.get());
     next.finish(&images, Some(SharedPixelBuffer::new(96, 96)));
     assert!(got.get());
+}
+
+#[test]
+fn cover_pixels_preserve_transparency_and_resize_without_enlarging() {
+    let source = image::RgbaImage::from_fn(81, 57, |x, y| {
+        image::Rgba([x as u8, y as u8, 17, ((x * 5 + y * 3) % 256) as u8])
+    });
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    source
+        .write_to(&mut buffer, image::ImageFormat::Png)
+        .unwrap();
+    let data = buffer.into_inner();
+    for px in [81, 1024] {
+        let cover = decode(&data, px).unwrap();
+        assert_eq!((cover.width(), cover.height()), (81, 57));
+        assert_eq!(cover.as_bytes(), source.as_raw());
+    }
+    let resized = decode(&data, 25).unwrap();
+    let expected = image::DynamicImage::ImageRgba8(source).resize(
+        25,
+        25,
+        image::imageops::FilterType::Triangle,
+    );
+    assert_eq!(resized.as_bytes(), expected.as_bytes());
 }
 
 #[test]
