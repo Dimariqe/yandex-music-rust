@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+#[derive(Clone)]
 pub struct ListData {
     pub kind: ListKind,
     pub title: String,
@@ -44,6 +45,8 @@ struct Slot {
 }
 
 type Work = Box<dyn FnOnce() + Send>;
+type PlaylistJob = Box<dyn FnOnce(&Net) + Send>;
+type PlaylistJobs = Arc<Mutex<HashMap<String, std::collections::VecDeque<PlaylistJob>>>>;
 
 fn pool(n:usize)->std::sync::mpsc::Sender<Work>{
     let (send, receive) = std::sync::mpsc::channel::<Work>();
@@ -108,6 +111,7 @@ pub struct Net {
     pub api: Api,
     pub uid: String,
     store: Store,
+    playlist_jobs: PlaylistJobs,
     notify: Notify,
     pub toast: Toast,
 }
@@ -237,7 +241,117 @@ fn fetch(api: &Api, uid: &str, key: &str, track: Option<&Track>, load: Option<&L
 
 impl Net {
     pub fn new(api: Api, uid: String, notify: Notify) -> Self {
-        Net { api, uid, store: Default::default(), notify, toast: Default::default() }
+        Net {
+            api,
+            uid,
+            store: Default::default(),
+            playlist_jobs: Default::default(),
+            notify,
+            toast: Default::default(),
+        }
+    }
+
+    pub fn edit_playlist(&self, key: String, edit: impl FnOnce(&Net) + Send + 'static) {
+        {
+            let mut jobs = self.playlist_jobs.lock().unwrap();
+            if let Some(queue) = jobs.get_mut(&key) {
+                queue.push_back(Box::new(edit));
+                return;
+            }
+            jobs.insert(key.clone(), Default::default());
+        }
+        let net = self.clone();
+        background(move || {
+            edit(&net);
+            loop {
+                let next = {
+                    let mut jobs = net.playlist_jobs.lock().unwrap();
+                    let Some(next) = jobs.get_mut(&key).and_then(|queue| queue.pop_front()) else {
+                        jobs.remove(&key);
+                        return;
+                    };
+                    next
+                };
+                next(&net);
+            }
+        });
+    }
+
+    pub fn update_playlist_field(&self, key: &str, field: &str, value: &str) {
+        self.patch_playlist(key, Some((field, value)));
+    }
+
+    pub fn forget_playlist(&self, key: &str) {
+        self.patch_playlist(key, None);
+    }
+
+    fn patch_playlist(&self, key: &str, change: Option<(&str, &str)>) {
+        let Some((uid, kind)) = key
+            .strip_prefix("playlist:")
+            .and_then(|id| id.split_once(':'))
+        else {
+            return;
+        };
+        let matches = |p: &Playlist| p.uid == uid && p.kind == kind;
+        let update = |p: &mut Playlist| {
+            if !matches(p) {
+                return true;
+            }
+            match change {
+                Some(("name", title)) => p.title = title.to_owned(),
+                Some(("description", text)) => p.description = text.to_owned(),
+                None => return false,
+                _ => {}
+            }
+            true
+        };
+        let mut store = self.store.lock().unwrap();
+        let prefix = format!("{key}@");
+        store.retain(|cached, slot| {
+            let list = cached.starts_with(&prefix);
+            if list && change.is_none() {
+                if let Some(request) = &slot.request {
+                    request.cancel();
+                }
+                return false;
+            }
+            if !list && cached != "playlists" && cached != "collection" {
+                return true;
+            }
+            if slot.loading {
+                slot.refresh_again = true;
+            }
+            let Some(Ok(data)) = &mut slot.data else {
+                return true;
+            };
+            let next = match data.as_ref() {
+                Data::List(l) if l.playlist.as_ref().is_some_and(matches) => {
+                    let mut l = l.clone();
+                    if let Some(p) = &mut l.playlist {
+                        update(p);
+                        l.title.clone_from(&p.title);
+                    }
+                    Data::List(l)
+                }
+                Data::Playlists(pls) if pls.iter().any(matches) => {
+                    let mut pls = pls.clone();
+                    pls.retain_mut(update);
+                    Data::Playlists(pls)
+                }
+                Data::Collection(c)
+                    if c.playlist_tabs.iter().any(|(_, ps)| ps.iter().any(matches)) =>
+                {
+                    let mut c = c.clone();
+                    for (_, ps) in &mut c.playlist_tabs {
+                        ps.retain_mut(update);
+                    }
+                    Data::Collection(c)
+                }
+                _ => return true,
+            };
+            *data = Arc::new(next);
+            true
+        });
     }
 
     #[cfg(test)]
@@ -270,7 +384,8 @@ impl Net {
     }
 
     fn request(key: &str) -> Option<Arc<Load>> {
-        (key.starts_with("search:") || key.starts_with("lyrics:")).then(|| Arc::new(Load::default()))
+        (key.starts_with("search:") || key.starts_with("lyrics:") || key.starts_with("playlist:"))
+            .then(|| Arc::new(Load::default()))
     }
 
     pub fn invalidate_idle(&self, key: &str) {
@@ -353,13 +468,19 @@ impl Net {
                 if request.is_none() { log(format!("{key}: {e}")); }
             }
             let mut st = store.lock().unwrap();
-            if request.as_ref().is_some_and(|job| job.cancelled()) { return; }
-            let Some(slot) = st.get_mut(&cache_key) else { return };
+            if request.as_ref().is_some_and(|job| job.cancelled()) {
+                return;
+            }
+            let Some(slot) = st.get_mut(&cache_key) else {
+                return;
+            };
+            if std::mem::take(&mut slot.refresh_again) {
+                continue;
+            }
             match (&slot.data, res) {
                 (Some(Ok(_)), Err(_)) => {}
                 (_, res) => slot.data = Some(res),
             }
-            if std::mem::take(&mut slot.refresh_again) { continue; }
             slot.at = Instant::now();
             slot.loading = false;
             slot.request = None;
@@ -379,16 +500,20 @@ impl Net {
     }
 
     /// `what` — название для тоста: трек, альбом или плейлист целиком.
-    pub fn add_to_playlist(&self, pl: &Playlist, tracks: Vec<Track>, what: String) {
-        let (me, pl) = (self.clone(), pl.clone());
-        background(move || match me.api.add_to_playlist(&me.uid, &pl.kind, &tracks) {
-            Ok(()) => {
-                me.say(format!("«{what}» добавлен в «{}»", pl.title));
-                me.refresh(&format!("playlist:{}:{}", pl.uid, pl.kind));
-                me.refresh("playlists");
-            }
-            Err(e) => me.say(format!("Не удалось добавить в плейлист: {e}")),
-        });
+    pub fn add_to_playlist(&self, pl: &Playlist, tracks: Arc<[Track]>, what: String) {
+        let pl = pl.clone();
+        self.edit_playlist(
+            format!("playlist:{}:{}", pl.uid, pl.kind),
+            move |me| match me.api.add_to_playlist(&me.uid, &pl.kind, &tracks) {
+                Ok(()) => {
+                    me.say(format!("«{what}» добавлен в «{}»", pl.title));
+                    me.refresh(&format!("playlist:{}:{}", pl.uid, pl.kind));
+                    me.refresh("playlists");
+                    me.refresh("collection");
+                }
+                Err(e) => me.say(format!("Не удалось добавить в плейлист: {e}")),
+            },
+        );
     }
 
 }
@@ -410,6 +535,75 @@ mod tests {
         assert!(matches!(net.get("album:42"), Some(Err(_))));
         net.retry_failed("album:42");
         assert!(net.peek("album:42").is_none());
+    }
+
+    #[test]
+    fn playlist_write_survives_an_older_inflight_read_and_a_failed_refresh() {
+        let server = crate::test_server::Server::new();
+        let (wake, updates) = std::sync::mpsc::channel();
+        let net = Net::new(
+            server.api(),
+            "42".into(),
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+        );
+        let a = crate::api::parse_playlist(&serde_json::json!({"uid":42, "kind":5, "title":"До"}))
+            .unwrap();
+        let b =
+            crate::api::parse_playlist(&serde_json::json!({"uid":7, "kind":5, "title":"Чужой"}))
+                .unwrap();
+        net.seed("playlists", Some(Ok(Data::Playlists(vec![a, b]))));
+        let current = || {
+            let data = net.get("playlists").unwrap().unwrap();
+            let Data::Playlists(rows) = data.as_ref() else {
+                unreachable!()
+            };
+            rows.iter().map(|p| p.title.clone()).collect::<Vec<_>>()
+        };
+        net.refresh("playlists");
+        let old = server.request();
+        assert_eq!(old.path, "/users/42/playlists/list");
+        net.update_playlist_field("playlist:42:5", "name", "После");
+        net.refresh("playlists");
+        assert_eq!(current(), ["После", "Чужой"]);
+        old.respond(200, r#"{"result":[{"uid":42,"kind":5,"title":"До"}]}"#);
+        let fresh = server.request();
+        assert_eq!(current(), ["После", "Чужой"]);
+        fresh.respond(503, "{}");
+        updates
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(current(), ["После", "Чужой"]);
+        assert!(!net.is_loading("playlists"));
+        net.forget_playlist("playlist:42:5");
+        assert_eq!(current(), ["Чужой"]);
+        server.assert_idle();
+    }
+
+    #[test]
+    fn edits_to_one_playlist_are_ordered_without_blocking_a_different_playlist() {
+        use std::sync::mpsc;
+        let net = Net::new(Api::new(""), "1".into(), Arc::new(|| {}));
+        let (events, rx) = mpsc::channel();
+        let (go, wait) = mpsc::channel();
+        let limit = std::time::Duration::from_secs(5);
+        let notify = events.clone();
+        net.edit_playlist("playlist:1:5".into(), move |_| {
+            notify.send(0).unwrap();
+            wait.recv_timeout(limit).unwrap();
+        });
+        assert_eq!(rx.recv_timeout(limit).unwrap(), 0);
+        for id in 1..=16 {
+            let notify = events.clone();
+            net.edit_playlist("playlist:1:5".into(), move |_| notify.send(id).unwrap());
+        }
+        net.edit_playlist("playlist:1:6".into(), move |_| events.send(44).unwrap());
+        assert_eq!(rx.recv_timeout(limit).unwrap(), 44);
+        go.send(()).unwrap();
+        for id in 1..=16 {
+            assert_eq!(rx.recv_timeout(limit).unwrap(), id);
+        }
     }
 
     #[test]

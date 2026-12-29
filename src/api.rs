@@ -403,6 +403,17 @@ fn join_names(a: &[Named]) -> String {
     a.iter().map(|n| n.name.as_str()).collect::<Vec<_>>().join(", ")
 }
 
+fn playlist_revision(list: &Value) -> Option<u64> {
+    let v = list.get("revision")?;
+    v.as_u64().or_else(|| {
+        let n = v.as_str()?;
+        n.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| n.parse().ok())
+            .flatten()
+    })
+}
+
 fn playlist_entry_track(item: &Value, mut track: Track, revision: Option<u64>, index: usize) -> Track {
     track.playlist_slot = revision.map(|revision| Box::new(PlaylistSlot { revision, index, album: s(item.get("albumId")) }));
     track
@@ -438,7 +449,7 @@ fn ordered_likes(ids: &[String], enabled: bool, fetch: impl FnMut(&[String]) -> 
 
 fn playlist_tracks(list: &Value, enabled: bool, fetch: impl FnMut(&[String]) -> Res<Vec<Track>>) -> Res<Vec<Track>> {
     let Some(items) = list["tracks"].as_array() else { return Ok(Vec::new()) };
-    let revision = list["revision"].as_u64();
+    let revision = playlist_revision(list);
     let mut ids = Vec::new();
     let mut missing = std::collections::HashMap::new();
     let mut duplicates = Vec::new();
@@ -494,7 +505,7 @@ fn playlist_tracks(list: &Value, enabled: bool, fetch: impl FnMut(&[String]) -> 
 fn playlist_remove_index(list: &Value, track: &Track) -> Res<usize> {
     let items = list.get("tracks").and_then(Value::as_array).ok_or("нет списка треков")?;
     let slot = track.playlist_slot.as_ref().ok_or("Нет ревизии показанного плейлиста. Обновите список")?;
-    if list.get("revision").and_then(Value::as_u64) != Some(slot.revision) {
+    if playlist_revision(list) != Some(slot.revision) {
         return Err("Плейлист изменился. Выберите трек ещё раз после обновления".into());
     }
     let item = items.get(slot.index).ok_or("трек уже отсутствует в плейлисте")?;
@@ -513,6 +524,18 @@ fn removal_uses_unfiltered_server_order() {
     let selected = playlist_entry_track(&list["tracks"][2], track.clone(), Some(12), 2);
     assert_eq!(playlist_remove_index(&list, &selected), Ok(2));
     let mut changed = list.clone();
+    changed["revision"] = json!("12");
+    assert_eq!(playlist_remove_index(&changed, &selected), Ok(2));
+    for malformed in [
+        json!("-12"),
+        json!("+12"),
+        json!(""),
+        json!(12.1),
+        Value::Null,
+    ] {
+        changed["revision"] = malformed;
+        assert!(playlist_remove_index(&changed, &selected).is_err());
+    }
     changed["revision"] = json!(13);
     assert!(playlist_remove_index(&changed, &selected).is_err());
     assert!(playlist_remove_index(&list, &track).is_err());
@@ -830,6 +853,137 @@ fn missing_tracks_are_resolved_in_pages_without_losing_duplicate_playlist_slots(
     assert!(playlist_tracks(&list, false, |chunk| {
         if chunk[0] == "250" { Err("interrupted".to_owned()) } else { Ok(Vec::new()) }
     }).is_err());
+}
+
+#[cfg(test)]
+mod playlist_write_tests {
+    use super::*;
+    use crate::test_server::{Request, Server};
+    use std::sync::mpsc;
+
+    fn start_insert(server: &Server) -> mpsc::Receiver<Res<()>> {
+        let api = server.api();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut a = parse_track(&json!({"id": 13, "title": "A"})).unwrap();
+            a.album_id = Some("20".into());
+            let b = parse_track(&json!({"id": 14, "title": "B"})).unwrap();
+            let _ = tx.send(api.add_to_playlist("42", "5", &[a.clone(), b, a]));
+        });
+        rx
+    }
+
+    fn revision(server: &Server, body: &str) {
+        let req = server.request();
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.path.split('?').next().unwrap(), "/users/42/playlists/5");
+        req.respond(200, body);
+    }
+
+    fn insert(server: &Server, expected: &str) -> Request {
+        let req = server.request();
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/users/42/playlists/5/change-relative");
+        let url = reqwest::Url::parse(&format!("http://localhost/?{}", req.body)).unwrap();
+        let fields: std::collections::HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(fields["revision"], expected);
+        assert_eq!(fields["kind"], "5");
+        let diff: Value = serde_json::from_str(&fields["diff"]).unwrap();
+        assert_eq!(
+            diff,
+            json!([{"op":"insert","at":0,"tracks":[
+                {"id":"13","albumId":"20"},{"id":"14"},{"id":"13","albumId":"20"}
+            ]}])
+        );
+        req
+    }
+
+    #[test]
+    fn playlist_insert_retries_only_a_confirmed_conflict_once_and_preserves_every_slot() {
+        for status in [200, 412, 503] {
+            let server = Server::new();
+            let response = start_insert(&server);
+            revision(&server, r#"{"result":{"revision":8}}"#);
+            insert(&server, "8").respond(412, "{}");
+            revision(&server, r#"{"result":{"revision":"9"}}"#);
+            insert(&server, "9").respond(status, "{}");
+            assert_eq!(
+                response
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .is_ok(),
+                status == 200
+            );
+            server.assert_idle();
+        }
+    }
+
+    #[test]
+    fn playlist_insert_never_assumes_a_revision_or_repeats_a_write_after_an_uncertain_response() {
+        for body in ["{}", r#"{"result":{"revision":7}}"#] {
+            let server = Server::new();
+            let response = start_insert(&server);
+            revision(&server, body);
+            if body != "{}" {
+                drop(insert(&server, "7"));
+            }
+            assert!(response
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .is_err());
+            server.assert_idle();
+        }
+    }
+
+    #[test]
+    fn playlist_removal_does_not_retry_against_a_different_revision() {
+        let server = Server::new();
+        let api = server.api();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let t = parse_track(&json!({"id": 13, "title": "A"})).unwrap();
+            let t = playlist_entry_track(&json!({"albumId":20}), t, Some(8), 1);
+            let _ = tx.send(api.remove_from_playlist("42", "5", &t));
+        });
+        revision(
+            &server,
+            r#"{"result":{"revision":8,"tracks":[{"id":13,"albumId":20},{"id":13,"albumId":20}]}}"#,
+        );
+        let req = server.request();
+        let url = reqwest::Url::parse(&format!("http://localhost/?{}", req.body)).unwrap();
+        let fields: std::collections::HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(fields["revision"], "8");
+        let diff: Value = serde_json::from_str(&fields["diff"]).unwrap();
+        assert_eq!(
+            diff[0],
+            json!({"op":"delete","from":1,"to":2,"tracks":[{"id":"13","albumId":"20"}]})
+        );
+        req.respond(412, "{}");
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().is_err());
+        server.assert_idle();
+    }
+
+    #[test]
+    fn playlist_cover_enforces_the_size_limit_before_loading_the_payload() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("обложка.PNG");
+        let name = path.to_str().unwrap();
+        let mut file = std::fs::File::create(&path).unwrap();
+        assert!(Api::playlist_cover_body(name, "sep").is_err());
+        let image = [0, 1, 2, 254, 255];
+        file.write_all(&image).unwrap();
+        let form = Api::playlist_cover_body(name, "sep").unwrap();
+        let payload = form.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let header = std::str::from_utf8(&form[..payload]).unwrap();
+        assert!(header.contains("Content-Type: image/png"));
+        assert!(header.contains("filename=\"обложка.PNG\""));
+        assert!(!header.contains(dir.path().to_str().unwrap()));
+        assert_eq!(&form[payload..payload + image.len()], &image);
+        assert!(form.ends_with(b"\r\n--sep--\r\n"));
+        file.set_len(20_000_001).unwrap();
+        assert!(Api::playlist_cover_body(name, "sep").is_err());
+    }
 }
 
 #[cfg(test)]
@@ -2298,30 +2452,62 @@ impl Api {
     /// Добавляет треки в начало плейлиста одним запросом, порядок сохраняется.
     /// Ревизию берём свежую, иначе API отвечает 412.
     pub fn add_to_playlist(&self, uid: &str, kind: &str, tracks: &[Track]) -> Res<()> {
-        let v = self.get(&format!("/users/{uid}/playlists/{kind}"), &[])?;
-        let revision = v.get("revision").and_then(|r| r.as_u64()).unwrap_or(1).to_string();
-        let items: Vec<_> = tracks
-            .iter()
-            .map(|t| {
-                let mut item = json!({ "id": t.id });
-                if let Some(a) = &t.album_id {
-                    item["albumId"] = json!(a);
-                }
-                item
-            })
-            .collect();
-        let diff = json!([{ "op": "insert", "at": 0, "tracks": items }]).to_string();
-        self.send(
-            self.req(Method::POST, &format!("/users/{uid}/playlists/{kind}/change-relative"))
-                .form(&[("kind", kind), ("revision", revision.as_str()), ("diff", diff.as_str())]),
-        )
-        .map(|_| ())
+        if tracks.is_empty() {
+            return Ok(());
+        }
+        #[derive(serde::Serialize)]
+        struct Entry<'a> {
+            id: &'a str,
+            #[serde(rename = "albumId", skip_serializing_if = "Option::is_none")]
+            album: Option<&'a str>,
+        }
+        #[derive(serde::Serialize)]
+        struct Insert<'a> {
+            op: &'static str,
+            at: usize,
+            tracks: Vec<Entry<'a>>,
+        }
+        let diff = serde_json::to_string(&[Insert {
+            op: "insert",
+            at: 0,
+            tracks: tracks
+                .iter()
+                .map(|t| Entry {
+                    id: &t.id,
+                    album: t.album_id.as_deref(),
+                })
+                .collect(),
+        }])
+        .map_err(|e| e.to_string())?;
+        let path = format!("/users/{uid}/playlists/{kind}");
+        let insert = || {
+            let revision = playlist_revision(&self.get(&path, &[])?)
+                .ok_or("нет ревизии плейлиста")?
+                .to_string();
+            self.send_text(
+                self.req(Method::POST, &format!("{path}/change-relative"))
+                    .form(&[
+                        ("kind", kind),
+                        ("revision", revision.as_str()),
+                        ("diff", diff.as_str()),
+                    ]),
+            )
+        };
+        let response = insert()?;
+        let (status, text) = if response.0.as_u16() == 412 {
+            insert()?
+        } else {
+            response
+        };
+        Self::parse_result(status, &text).map(|_| ())
     }
 
     /// Индекс и ревизия должны относиться к одному снимку плейлиста.
     pub fn remove_from_playlist(&self, uid: &str, kind: &str, t: &Track) -> Res<()> {
         let v = self.get(&format!("/users/{uid}/playlists/{kind}"), &[])?;
-        let revision = v.get("revision").and_then(Value::as_u64).ok_or("нет ревизии плейлиста")?.to_string();
+        let revision = playlist_revision(&v)
+            .ok_or("нет ревизии плейлиста")?
+            .to_string();
         let at = playlist_remove_index(&v, t)?;
         let mut item = json!({ "id": t.id });
         if let Some(a) = t.playlist_slot.as_ref().and_then(|slot| slot.album.as_ref()).or(t.album_id.as_ref()) {
@@ -2344,14 +2530,45 @@ impl Api {
         self.send(self.req(Method::POST, &format!("/users/{uid}/playlists/{kind}/delete"))).map(|_| ())
     }
 
+    fn playlist_cover_body(file: &str, boundary: &str) -> Res<Vec<u8>> {
+        use std::io::Read;
+        let mut image = std::fs::File::open(file).map_err(|e| e.to_string())?;
+        let info = image.metadata().map_err(|e| e.to_string())?;
+        if !info.is_file() || info.len() == 0 {
+            return Err("нет данных изображения".into());
+        }
+        if info.len() > 20_000_000 {
+            return Err("файл больше 20 МБ".into());
+        }
+        let mime = if file.to_lowercase().ends_with(".png") {
+            "image/png"
+        } else {
+            "image/jpeg"
+        };
+        let name = file
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("cover.jpg")
+            .replace(['"', '\r', '\n'], "");
+        let start = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{name}\"\r\nContent-Type: {mime}\r\n\r\n");
+        let end = format!("\r\n--{boundary}--\r\n");
+        let mut body = Vec::with_capacity(start.len() + info.len() as usize + end.len());
+        body.extend_from_slice(start.as_bytes());
+        body.resize(body.len() + info.len() as usize, 0);
+        image
+            .read_exact(&mut body[start.len()..])
+            .map_err(|e| e.to_string())?;
+        if image.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
+            return Err("файл изменился при чтении".into());
+        }
+        body.extend_from_slice(end.as_bytes());
+        Ok(body)
+    }
+
     /// Загружает обложку (поле формы `image`, как у оригинала), возвращает адрес новой.
-    pub fn upload_playlist_cover(&self, uid: &str, kind: &str, file: &str, bytes: Vec<u8>) -> Res<String> {
+    pub fn upload_playlist_cover(&self, uid: &str, kind: &str, file: &str) -> Res<String> {
         let boundary = format!("----yml{:x}", now().as_nanos());
-        let mime = if file.to_lowercase().ends_with(".png") { "image/png" } else { "image/jpeg" };
-        let name = file.rsplit(['\\', '/']).next().unwrap_or("cover.jpg").replace('"', "");
-        let mut body = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{name}\"\r\nContent-Type: {mime}\r\n\r\n").into_bytes();
-        body.extend(bytes);
-        body.extend(format!("\r\n--{boundary}--\r\n").into_bytes());
+        let body = Self::playlist_cover_body(file, &boundary)?;
         let v = self.send(
             self.req(Method::POST, &format!("/users/{uid}/playlists/{kind}/cover/upload"))
                 .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))

@@ -3,6 +3,7 @@
 slint::include_modules!();
 
 mod library;
+mod playlists;
 mod downloads;
 mod transfers;
 mod history_ui;
@@ -157,8 +158,10 @@ struct State {
     artist_tracks: Vec<Track>,
     liked_artists: std::collections::HashSet<String>,
     menu_track: Option<Track>,
+    menu_origin: Option<(Page, Option<String>)>,
     /// Только что созданный плейлист: когда откроется, сразу править название.
     rename_key: Option<String>,
+    playlist_edits: playlists::PlaylistEdits,
     menu_playlists: Vec<Playlist>,
     lyrics_track: Option<String>,
     lyrics_revision: usize,
@@ -710,10 +713,10 @@ impl Ctx {
                 }
             }));
         });
+        self.reload_pins();
         let revision=AI_REVISION.load(Ordering::Acquire);
         crate::net::background(move || {
             let about = api.about();
-            let pins = api.pins();
             let settings = api.account_settings().ok();
             let less_ai = settings.as_ref().and_then(|v| v.get("aiContentReductionEnabled")).and_then(|v| v.as_bool());
             let collection_hue = settings.as_ref().and_then(|v| v.get("userCollectionHue")).and_then(|v| v.as_f64());
@@ -736,10 +739,6 @@ impl Ctx {
                             }
                         }
                         Err(e) => log(format!("профиль: {e}")),
-                    }
-                    match pins {
-                        Ok(p) => c.set_pins(p),
-                        Err(e) => log(format!("pins: {e}")),
                     }
                     if let Some(on) = less_ai.filter(|_|AI_REVISION.load(Ordering::Acquire)==revision) {
                         crate::api::LESS_AI.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -789,11 +788,23 @@ impl Ctx {
         }
         self.images.release_models(&[previous.as_any()]);
         self.st.borrow_mut().pins = pins;
+        self.st.borrow_mut().playlist_edits.pin_revision += 1;
+        self.sync_pin_buttons();
     }
 
     fn navigate(self: &Rc<Self>, page: Page, key: Option<String>, remember: bool) {
         let ui = self.ui();
         let app = ui.global::<App>();
+        {
+            let mut st = self.st.borrow_mut();
+            st.playlist_edits.navigation += 1;
+            st.menu_origin = None;
+            st.menu_track = None;
+            st.menu_playlists.clear();
+        }
+        app.set_menu_open(false);
+        app.set_submenu_open(-1);
+        app.set_menu_playlists(ModelRc::default());
         let from = app.get_page();
         let key = key.or_else(|| (page == Page::Search).then(|| app.get_search_text().to_string()));
         if let Some(net) = self.st.borrow().net.clone() {
@@ -1329,6 +1340,7 @@ impl Ctx {
             }
         }
         app.set_list_title(l.title.clone().into());
+        if l.playlist.is_some() { self.show_pending_playlist_fields(&app); }
         if l.playlist.is_some() && self.st.borrow().rename_key.is_some() && self.st.borrow().rename_key == self.st.borrow().list_key {
             self.st.borrow_mut().rename_key = None;
             app.set_list_edit_request(1);
@@ -2256,7 +2268,9 @@ fn context(
             artist_tracks: Vec::new(),
             liked_artists: Default::default(),
             menu_track: None,
+            menu_origin: None,
             rename_key: None,
+            playlist_edits: Default::default(),
             menu_playlists: Vec::new(),
             lyrics_track: None,
             lyrics_revision: 0,
@@ -2443,27 +2457,7 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
             c.show_album_tab();
         })
     });
-    app.on_create_playlist(|| {
-        with_ctx(|c| {
-            let Some(net) = c.st.borrow().net.clone() else { return };
-            let title = crate::i18n::tr("Новый плейлист");
-            crate::net::background(move || match net.api.create_playlist(&net.uid, &title) {
-                Ok(pl) => {
-                    net.refresh("playlists");
-                    net.refresh("collection");
-                    let key = format!("playlist:{}:{}", pl.uid, pl.kind);
-                    let _ = slint::invoke_from_event_loop(move || {
-                        with_ctx(|c| {
-                            if !c.current_session(&net) { return; }
-                            c.st.borrow_mut().rename_key = Some(key.clone());
-                            c.navigate(Page::List, Some(key), true);
-                        })
-                    });
-                }
-                Err(e) => net.say(format!("{}: {e}", crate::i18n::tr("Не удалось создать плейлист"))),
-            });
-        })
-    });
+    app.on_create_playlist(|| with_ctx(|c| c.create_playlist()));
     app.on_play_likes_preview(|i| {
         with_ctx(|c| {
             let Some(data) = c.collection() else { return };
@@ -3325,6 +3319,7 @@ impl Ctx {
             st.liked_albums.clear();
             st.liked_playlists.clear();
             st.pending_entities.clear();
+            st.playlist_edits = Default::default();
             st.entity_changes.clear();
             st.wheel.clear();
             st.cards.clear();
@@ -3339,6 +3334,7 @@ impl Ctx {
             st.results_shown = None;
             st.results.clear();
             st.menu_track = None;
+            st.menu_origin = None;
             st.menu_playlists.clear();
             st.trailer = None;
             st.list_key = None;
@@ -3725,7 +3721,7 @@ impl Ctx {
                 app.set_ar_listeners(a.listeners.map(crate::net::listeners_word).unwrap_or_default().into());
                 app.set_ar_tint(a.color.map(|c| Color::from_argb_u8(178, c[0], c[1], c[2])).unwrap_or(Color::from_argb_u8(0, 0, 0, 0)));
                 app.set_ar_liked(self.st.borrow().liked_artists.contains(&a.id));
-                app.set_ar_pinned(self.st.borrow().pins.iter().any(|p| p.target == key));
+                app.set_ar_pinned(self.is_pinned(&key));
                 app.set_ar_popular(self.track_model(&a.popular));
                 let fam = if a.familiar_tracks > 0 || a.familiar_albums > 0 {
                     let mut s = tracks_word(a.familiar_tracks);
@@ -3813,6 +3809,7 @@ impl Ctx {
     }
 
     fn open_menu_for(self: &Rc<Self>, t: Track, x: f32, y: f32, below: bool) {
+        self.st.borrow_mut().menu_origin = None;
         let ui = self.ui();
         let icons = ui.global::<Icons>();
         let current = self.player.state().track.is_some_and(|c| c.id == t.id);
@@ -4170,7 +4167,9 @@ impl Ctx {
             items.push(self.menu_entry("list-delete", "Удалить плейлист", icons.get_bucket_small(), false));
         }
         // Без трека menu_playlist добавит весь открытый список.
+        let origin = self.here();
         self.st.borrow_mut().menu_track = None;
+        self.st.borrow_mut().menu_origin = Some(origin);
         self.show_menu(items, x, y, true);
         self.load_menu_playlists();
     }
@@ -4182,28 +4181,6 @@ impl Ctx {
             "likes" => Some(format!("playlist:{}:3", st.uid)),
             k => Some(k.strip_prefix("artist-tracks:").or_else(|| k.strip_prefix("familiar:")).map_or_else(|| k.to_string(), |id| format!("artist:{id}"))),
         }
-    }
-
-    fn is_pinned(&self, target: &str) -> bool {
-        self.st.borrow().pins.iter().any(|p| p.target == target)
-    }
-
-    fn toggle_pin(self: &Rc<Self>, target: String) {
-        let Some(net) = self.st.borrow().net.clone() else { return };
-        let pin = !self.is_pinned(&target);
-        let ui = self.ui();
-        let app = ui.global::<App>();
-        if target.starts_with("artist:") {
-            app.set_ar_pinned(pin);
-        } else {
-            app.set_pinned(pin);
-        }
-        crate::net::background(move || {
-            if let Err(e) = net.api.pin(&target, pin) {
-                net.say(format!("Не удалось закрепить: {e}"));
-            }
-            Self::reload_pins(&net);
-        });
     }
 
     /// Свой открытый плейлист: (uid, kind, название).
@@ -4221,72 +4198,22 @@ impl Ctx {
         net.refresh("collection");
     }
 
-    /// `field` — `name` или `description`.
-    fn list_save(self: &Rc<Self>, field: &'static str, text: String) {
-        let Some((uid, kind, _)) = self.own_playlist() else { return };
-        let Some(net) = self.st.borrow().net.clone() else { return };
-        let ui = self.ui();
-        let app = ui.global::<App>();
-        let text = text.trim().to_string();
-        if field == "name" {
-            if text.is_empty() || text == app.get_list_title().as_str() {
-                return;
-            }
-            app.set_list_title(text.clone().into());
-            let target = format!("playlist:{uid}:{kind}");
-            let mut pins = self.st.borrow().pins.clone();
-            if let Some(p) = pins.iter_mut().find(|p| p.target == target) {
-                p.title = text.clone();
-                self.set_pins(pins);
-            }
-        } else {
-            if text == app.get_list_desc_raw().as_str() {
-                return;
-            }
-            app.set_list_desc_raw(text.clone().into());
-            let shown = if text.is_empty() { format!("{} ...", crate::i18n::tr("Добавить описание")) } else { text.clone() };
-            app.set_list_desc(shown.into());
-        }
-        crate::net::background(move || {
-            match net.api.set_playlist_field(&uid, &kind, field, &text) {
-                Ok(()) => {}
-                Err(e) => {
-                    let what = if field == "name" { "Не удалось изменить название плейлиста" } else { "Не удалось изменить описание плейлиста" };
-                    net.say(format!("{}: {e}", crate::i18n::tr(what)));
-                }
-            }
-            Self::refresh_playlist(&net, &uid, &kind);
-            Self::reload_pins(&net);
-        });
-    }
-
-    fn reload_pins(net: &Net) {
-        if let Ok(p) = net.api.pins() {
-            let net = net.clone();
-            let _ = slint::invoke_from_event_loop(move || with_ctx(|c| {
-                if c.current_session(&net) { c.set_pins(p); }
-            }));
-        }
-    }
-
     fn list_change_cover(self: &Rc<Self>) {
         let Some((uid, kind, _)) = self.own_playlist() else { return };
         let Some(net) = self.st.borrow().net.clone() else { return };
         let ui = self.ui();
         let Some(path) = sys::pick_image(ui.window(), &crate::i18n::tr("Изменить обложку")) else { return };
-        crate::net::background(move || {
-            let res = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| {
-                // Ограничение оригинала: файл до 20 МБ.
-                if bytes.len() > 20_000_000 {
-                    return Err("файл больше 20 МБ".to_string());
-                }
-                net.api.upload_playlist_cover(&uid, &kind, &path, bytes)
-            });
+        net.edit_playlist(format!("playlist:{uid}:{kind}"), move |net| {
+            let res = net.api.upload_playlist_cover(&uid, &kind, &path);
             if let Err(e) = res {
                 net.say(format!("{}: {e}", crate::i18n::tr("Не удалось изменить обложку плейлиста")));
+                return;
             }
-            Self::refresh_playlist(&net, &uid, &kind);
-            Self::reload_pins(&net);
+            Self::refresh_playlist(net, &uid, &kind);
+            let net = net.clone();
+            let _ = slint::invoke_from_event_loop(move || with_ctx(|c| {
+                if c.current_session(&net) { c.reload_pins(); }
+            }));
         });
     }
 
@@ -4300,31 +4227,12 @@ impl Ctx {
         }) else {
             return;
         };
-        crate::net::background(move || {
+        net.edit_playlist(format!("playlist:{uid}:{kind}"), move |net| {
             match net.api.remove_from_playlist(&uid, &kind, &t) {
                 Ok(()) => net.say(format!("Трек «{}» удален из плейлиста «{title}»", t.title)),
                 Err(e) => net.say(format!("{}: {e}", crate::i18n::tr("Не удалось удалить трек из плейлиста"))),
             }
-            Self::refresh_playlist(&net, &uid, &kind);
-        });
-    }
-
-    fn list_delete(self: &Rc<Self>) {
-        let Some((uid, kind, _)) = self.own_playlist() else { return };
-        let Some(net) = self.st.borrow().net.clone() else { return };
-        let target = format!("playlist:{uid}:{kind}");
-        if self.is_pinned(&target) {
-            let p: Vec<_> = self.st.borrow().pins.iter().filter(|p| p.target != target).cloned().collect();
-            self.set_pins(p);
-        }
-        self.go_back();
-        crate::net::background(move || {
-            if let Err(e) = net.api.delete_playlist(&uid, &kind) {
-                net.say(format!("{}: {e}", crate::i18n::tr("Не удалось удалить плейлист")));
-            }
-            net.refresh("playlists");
-            net.refresh("collection");
-            Self::reload_pins(&net);
+            Self::refresh_playlist(net, &uid, &kind);
         });
     }
 
@@ -4404,6 +4312,9 @@ impl Ctx {
             self.menu_entry("artist-vibe", "Моя волна по исполнителю", icons.get_m_vibe(), false),
             self.menu_entry("artist-share", "Поделиться", icons.get_m_share(), false),
         ];
+        let origin = self.here();
+        self.st.borrow_mut().menu_track = None;
+        self.st.borrow_mut().menu_origin = Some(origin);
         self.show_menu(items, x, y, false);
     }
 
@@ -4432,14 +4343,23 @@ impl Ctx {
         }
     }
 
+    fn current_menu(&self, page: Page) -> bool {
+        let current = self.here();
+        current.0 == page && current.1.is_some() && self.st.borrow().menu_origin.as_ref() == Some(&current)
+    }
+
     fn menu_action(self: &Rc<Self>, id: &str) {
-        if matches!(id, "make-public" | "make-private") {
+        let visibility = matches!(id, "make-public" | "make-private");
+        if (visibility || id.starts_with("list-")) && !self.current_menu(Page::List) {
+            return;
+        }
+        if visibility {
             let Some((uid, kind, _)) = self.own_playlist() else { return };
             let Some(net) = self.st.borrow().net.clone() else { return };
             let public = id == "make-public";
-            crate::net::interactive(move || {
+            net.edit_playlist(format!("playlist:{uid}:{kind}"), move |net| {
                 let result = net.api.playlist_visibility(&uid, &kind, public);
-                Self::refresh_playlist(&net, &uid, &kind);
+                Self::refresh_playlist(net, &uid, &kind);
                 match result {
                     Ok(()) => net.say(if public { "Плейлист открыт" } else { "Плейлист приватный" }),
                     Err(e) => net.say(format!("Не удалось изменить доступ: {e}")),
@@ -4448,6 +4368,7 @@ impl Ctx {
             return;
         }
         if let Some(rest) = id.strip_prefix("artist-") {
+            if !self.current_menu(Page::Artist) { return; }
             let Some((aid, name)) = self.current_artist() else { return };
             match rest {
                 "block" => self.toggle_block(&aid, &name),
@@ -4584,16 +4505,18 @@ impl Ctx {
             (st.menu_track.clone(), st.menu_playlists.get(i).cloned(), st.net.clone())
         };
         let (Some(pl), Some(net)) = (pl, net) else { return };
+        if self.st.borrow().playlist_edits.deleting.contains(&format!("playlist:{}:{}", pl.uid, pl.kind)) { return; }
         if let Some(t) = t {
             let title = t.title.clone();
-            net.add_to_playlist(&pl, vec![t], title);
+            net.add_to_playlist(&pl, Arc::from([t]), title);
             return;
         }
+        if !self.current_menu(Page::List) { return; }
         // Меню открыто у альбома или плейлиста — добавляем все его треки.
         let Some(data) = self.list() else { return };
         let Data::List(l) = &*data else { return };
         if !l.tracks.is_empty() {
-            net.add_to_playlist(&pl, l.tracks.to_vec(), l.title.clone());
+            net.add_to_playlist(&pl, l.tracks.clone(), l.title.clone());
         }
     }
 
@@ -5226,7 +5149,9 @@ fn register_extra(app: &App) {
     app.on_list_save_title(|t| with_ctx(|c| c.list_save("name", t.to_string())));
     app.on_list_save_desc(|t| with_ctx(|c| c.list_save("description", t.to_string())));
     app.on_list_change_cover(|| with_ctx(|c| c.list_change_cover()));
-    app.on_list_remove_track(|i| with_ctx(|c| c.list_remove_track(i.max(0) as usize)));
+    app.on_list_remove_track(|i| {
+        if let Ok(i) = usize::try_from(i) { with_ctx(|c| c.list_remove_track(i)); }
+    });
     app.on_account_action(|id| with_ctx(|c| c.account_action(&id)));
     app.on_setting(|id| with_ctx(|c| c.setting(&id)));
     app.on_open_grid(|block, title| {
@@ -5313,7 +5238,9 @@ fn register_extra(app: &App) {
             c.toast("Код скопирован");
         })
     });
-    app.on_menu_playlist(|i| with_ctx(|c| c.menu_playlist(i.max(0) as usize)));
+    app.on_menu_playlist(|i| {
+        if let Ok(i) = usize::try_from(i) { with_ctx(|c| c.menu_playlist(i)); }
+    });
     app.on_jump_queue(|i| with_ctx(|c| c.player.send(Cmd::Jump(i.max(0) as usize))));
     app.on_open_plus(|| sys::open_url("https://plus.yandex.ru/"));
     app.on_open_wave_fact(|| {

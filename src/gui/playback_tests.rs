@@ -961,6 +961,107 @@ fn tracks_page(kind: ListKind, tracks: Vec<Track>) -> Data {
     })
 }
 
+fn show_test_playlist(ctx: &Rc<Ctx>, net: &Net, kind: &str) -> Playlist {
+    let key = format!("playlist:42:{kind}");
+    let playlist = crate::api::parse_playlist(&serde_json::json!({
+        "uid":42, "kind":kind, "title":format!("Плейлист {kind}"), "visibility":"private"
+    }))
+    .unwrap();
+    let Data::List(mut list) = tracks_page(ListKind::Playlist, vec![view_track(11)]) else {
+        unreachable!()
+    };
+    list.title = playlist.title.clone();
+    list.playlist = Some(playlist.clone());
+    net.seed(&key, Some(Ok(Data::List(list))));
+    net.seed(
+        "playlists",
+        Some(Ok(Data::Playlists(vec![playlist.clone()]))),
+    );
+    ctx.navigate(Page::List, Some(key), true);
+    playlist
+}
+
+#[test]
+fn playlist_menu_cannot_apply_a_delayed_action_to_the_new_page_or_a_return_visit() {
+    let server = crate::test_server::Server::new();
+    let (ctx, ui, net, _) = test_view(server.api());
+    let app = ui.global::<App>();
+    show_test_playlist(&ctx, &net, "5");
+    app.invoke_open_list_menu(8., 10.);
+    assert!(app.get_menu_open());
+    assert_eq!(app.get_menu_playlists().row_count(), 1);
+    show_test_playlist(&ctx, &net, "9");
+    assert!(!app.get_menu_open());
+    assert_eq!(app.get_menu_playlists().row_count(), 0);
+    app.invoke_menu_action("list-delete".into());
+    app.invoke_menu_action("list-rename".into());
+    app.invoke_menu_playlist(0);
+    assert_eq!(app.get_list_edit_request(), 0);
+    assert!(ctx.st.borrow().playlist_edits.deleting.is_empty());
+    ctx.go_back();
+    assert_eq!(app.get_list_title(), "Плейлист 5");
+    app.invoke_menu_action("list-rename".into());
+    assert_eq!(app.get_list_edit_request(), 0);
+    app.invoke_open_list_menu(8., 10.);
+    app.set_menu_open(false);
+    app.invoke_menu_action("list-rename".into());
+    assert_eq!(app.get_list_edit_request(), 1);
+    server.assert_idle();
+}
+
+#[test]
+fn deleted_playlist_leaves_no_stale_pin_forward_entry_or_collection_row() {
+    let server = crate::test_server::Server::new();
+    let (ctx, ui, net, _) = test_view(server.api());
+    let app = ui.global::<App>();
+    let target = "playlist:42:5";
+    let p = show_test_playlist(&ctx, &net, "5");
+    let other =
+        crate::api::parse_playlist(&serde_json::json!({"uid":42, "kind":50, "title":"Другой"}))
+            .unwrap();
+    net.seed(
+        "collection",
+        Some(Ok(Data::Collection(Collection {
+            playlist_tabs: vec![
+                ("Все".into(), vec![p.clone(), other.clone()]),
+                ("Мои".into(), vec![p.clone()]),
+            ],
+            ..Default::default()
+        }))),
+    );
+    net.seed("playlists", Some(Ok(Data::Playlists(vec![p, other]))));
+    ctx.set_pins(vec![Pin {
+        target: target.into(),
+        title: "Тест".into(),
+        subtitle: String::new(),
+        cover: None,
+        round: false,
+    }]);
+    assert!(app.get_pinned());
+    ctx.navigate(Page::Collection, None, true);
+    assert_eq!(app.get_playlists().row_count(), 2);
+    ctx.go_back();
+    ctx.go_back();
+    assert_eq!(app.get_page(), Page::Search);
+    assert!(app.get_can_forward());
+    ctx.go_forward();
+    net.forget_playlist(target);
+    ctx.playlist_deleted(target, "42", "5");
+    assert_eq!(app.get_page(), Page::Search);
+    assert!(!app.get_can_back());
+    assert_eq!(app.get_pins().row_count(), 0);
+    assert!(net.peek(target).is_none());
+    assert_eq!(ctx.st.borrow().forward.len(), 1);
+    ctx.go_forward();
+    assert_eq!(app.get_page(), Page::Collection);
+    assert_eq!(app.get_playlists().row_count(), 1);
+    assert_eq!(app.get_playlists().row_data(0).unwrap().title, "Другой");
+    assert_eq!(ctx.st.borrow().playlists[0].kind, "50");
+    let data = net.get("playlists").unwrap().unwrap();
+    assert!(matches!(data.as_ref(), Data::Playlists(v) if v.len()==1 && v[0].kind=="50"));
+    server.assert_idle();
+}
+
 #[test]
 fn lists_check_the_source_the_filtered_row_and_duplicate_occurrences_before_toggling() {
     let (ctx, ui, net, commands) = test_view(Api::new(""));
