@@ -15,8 +15,6 @@ pub const POLL: Duration = Duration::from_secs(30 * 60);
 /// Имя exe в релизе.
 const ASSET: &str = concat!(env!("CARGO_PKG_NAME"), ".exe");
 
-/// Проверка включена в настройках («Проверять обновления»).
-pub static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 pub const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 pub const AVAILABLE: bool =
     !REPOSITORY.is_empty() && option_env!("MUSIC_RUST_PUBLIC_UPDATES").is_some();
@@ -53,16 +51,18 @@ fn client() -> Result<reqwest::blocking::Client, String> {
 
 /// «v1.2.3» / «1.2.3» → (1, 2, 3). Пре-релизы (`/releases/latest` их и так не отдаёт) не нужны.
 fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
-    let mut it = s
-        .trim()
-        .trim_start_matches('v')
-        .split(['.', '-'])
-        .map(|p| p.parse::<u32>());
-    Some((
-        it.next()?.ok()?,
-        it.next()?.ok()?,
-        it.next().unwrap_or(Ok(0)).ok()?,
-    ))
+    let mut parts = s.strip_prefix('v').unwrap_or(s).split('.');
+    let number = |value: &str| {
+        if value.bytes().all(|c| c.is_ascii_digit()) {
+            value.parse::<u32>().ok()
+        } else {
+            None
+        }
+    };
+    let major = number(parts.next()?)?;
+    let minor = number(parts.next()?)?;
+    let patch = number(parts.next().unwrap_or("0"))?;
+    parts.next().is_none().then_some((major, minor, patch))
 }
 
 /// Последний релиз, если он новее запущенной версии.
@@ -83,6 +83,33 @@ pub fn check() -> Result<Option<Release>, String> {
         return Err(format!("GitHub: HTTP {}", resp.status()));
     }
     let v: serde_json::Value = resp.json().map_err(|e| e.to_string())?;
+    parse_release(&v)
+}
+
+fn executable(asset: &serde_json::Value, tag: &str) -> Option<(String, u64, String)> {
+    let path = format!("{}/download/{tag}/{ASSET}", releases_url());
+    if asset.get("name")?.as_str()? != ASSET
+        || asset.get("browser_download_url")?.as_str()? != path
+        || asset.get("state").is_some_and(|s| s != "uploaded")
+    {
+        return None;
+    }
+    let size = asset.get("size")?.as_u64()?;
+    let sha = asset.get("digest")?.as_str()?.strip_prefix("sha256:")?;
+    if size == 0 || sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((path, size, sha.to_ascii_lowercase()))
+}
+
+fn parse_release(v: &serde_json::Value) -> Result<Option<Release>, String> {
+    if v.get("draft")
+        .is_some_and(|state| state.as_bool() != Some(false))
+        || v.get("prerelease")
+            .is_some_and(|state| state.as_bool() != Some(false))
+    {
+        return Ok(None);
+    }
     let tag = v
         .get("tag_name")
         .and_then(|t| t.as_str())
@@ -95,45 +122,31 @@ pub fn check() -> Result<Option<Release>, String> {
     if latest <= current {
         return Ok(None);
     }
-    #[cfg(target_os = "macos")]
-    if !v
+    let assets = v
         .get("assets")
-        .and_then(|assets| assets.as_array())
-        .is_some_and(|assets| {
-            assets.iter().any(|asset| {
-                asset.get("name").and_then(|name| name.as_str())
-                    == Some(concat!(env!("CARGO_PKG_NAME"), "-macos-arm64.dmg"))
-            })
+        .and_then(|a| a.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if cfg!(target_os = "macos")
+        && !assets.iter().any(|a| {
+            a.get("name").and_then(|n| n.as_str())
+                == Some(concat!(env!("CARGO_PKG_NAME"), "-macos-arm64.dmg"))
+                && a.get("state").is_none_or(|s| s == "uploaded")
+                && a.get("size")
+                    .and_then(|s| s.as_u64())
+                    .is_some_and(|n| n > 0)
         })
     {
         return Ok(None);
     }
-    // На Linux exe не нужен: новый пакет ставится со страницы релиза.
-    let assets = v
-        .get("assets")
-        .and_then(|a| a.as_array())
-        .filter(|_| cfg!(windows));
-    let exe = assets.and_then(|assets| {
-        let a = assets
-            .iter()
-            .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(ASSET))?;
-        let url = a.get("browser_download_url")?.as_str()?.to_string();
-        let size = a.get("size")?.as_u64()?;
-        let sha = a
-            .get("digest")?
-            .as_str()?
-            .strip_prefix("sha256:")?
-            .to_ascii_lowercase();
-        Some((url, size, sha))
-    });
+    let exe = if cfg!(all(windows, target_arch = "x86_64")) {
+        assets.iter().find_map(|asset| executable(asset, tag))
+    } else {
+        None
+    };
     Ok(Some(Release {
         version: tag.trim_start_matches('v').to_string(),
-        // Страницу откроет браузер системы: адрес из ответа берём, только если это https.
-        page: v
-            .get("html_url")
-            .and_then(|u| u.as_str())
-            .and_then(crate::client::browser_url)
-            .unwrap_or_else(|| env!("CARGO_PKG_REPOSITORY").to_string()),
+        page: format!("{}/tag/{tag}", releases_url()),
         exe,
     }))
 }
@@ -477,7 +490,76 @@ mod tests {
         assert_eq!(parse_version("v0.2.0"), Some((0, 2, 0)));
         assert_eq!(parse_version("1.10"), Some((1, 10, 0)));
         assert!(parse_version("v0.10.0") > parse_version("0.9.9"));
-        assert_eq!(parse_version("latest"), None);
+        for s in [
+            "latest",
+            "vv1.0.0",
+            "1.2.3-beta",
+            "1.2.3.4",
+            "1.2-15",
+            "1.2.",
+            "1.+2.3",
+            "v1.2/3",
+        ] {
+            assert_eq!(parse_version(s), None);
+        }
+    }
+
+    #[test]
+    fn only_a_complete_release_for_this_project_is_installable() {
+        let tag = "v1000.20.1";
+        let url = format!("{}/download/{tag}/{ASSET}", releases_url());
+        let hash = "A8".repeat(32);
+        let asset = serde_json::json!({
+            "name": ASSET, "size": 1536, "digest":format!("sha256:{hash}"),
+            "state":"uploaded","browser_download_url":url,
+        });
+        let file = executable(&asset, tag).unwrap();
+        assert_eq!(file, (url, 1536, hash.to_ascii_lowercase()));
+        for (field, bad) in [
+            ("size", serde_json::json!(0)),
+            ("state", "starter".into()),
+            ("digest", "sha256:0011".into()),
+            ("digest", format!("sha256:{}", "xx".repeat(32)).into()),
+            (
+                "browser_download_url",
+                "https://example.org/music-rust.exe".into(),
+            ),
+            (
+                "browser_download_url",
+                format!("{}/download/v0.1.1/{ASSET}", releases_url()).into(),
+            ),
+        ] {
+            let mut other = asset.clone();
+            other[field] = bad;
+            assert!(executable(&other, tag).is_none());
+        }
+        let mut release = serde_json::json!({
+            "tag_name": tag, "html_url":"https://example.org/", "draft":false,"prerelease":false,
+            "assets":[asset,{"name":"music-rust-macos-arm64.dmg","state":"uploaded","size":1000}]
+        });
+        let result = parse_release(&release).unwrap().unwrap();
+        assert_eq!(result.version, "1000.20.1");
+        assert_eq!(result.page, format!("{}/tag/{tag}", releases_url()));
+        assert_eq!(
+            result.exe.is_some(),
+            cfg!(all(windows, target_arch = "x86_64"))
+        );
+        for field in ["draft", "prerelease"] {
+            release[field] = true.into();
+            assert!(parse_release(&release).unwrap().is_none());
+            release[field] = false.into();
+        }
+        release["assets"][0]["digest"] = serde_json::Value::Null;
+        assert!(parse_release(&release).unwrap().unwrap().exe.is_none());
+        release["assets"][1]["size"] = 0.into();
+        assert_eq!(
+            parse_release(&release).unwrap().is_none(),
+            cfg!(target_os = "macos")
+        );
+        release["tag_name"] = env!("CARGO_PKG_VERSION").into();
+        assert!(parse_release(&release).unwrap().is_none());
+        release["tag_name"] = "v1000.0.1-alpha".into();
+        assert!(parse_release(&release).is_err());
     }
 
     #[test]

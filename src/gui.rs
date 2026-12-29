@@ -222,6 +222,7 @@ struct Ctx {
     lyric_tick: Timer,
     volume_save: Timer,
     eq_save: Timer,
+    updates: UpdatePoll,
     #[cfg(any(windows, target_os = "macos"))]
     wave_visual: Rc<wave_visual::WaveVisual>,
     #[cfg(target_os = "macos")]
@@ -2101,14 +2102,81 @@ fn system_dark()->bool{
     { !sys::system_light_theme() }
 }
 
-thread_local! {
-    /// Найденный новый релиз — для кнопки «Обновить».
-    static UPDATE: RefCell<Option<crate::update::Release>> = const { RefCell::new(None) };
+#[derive(Default)]
+struct UpdatePoll {
+    timer: Timer,
+    revision: Cell<u64>,
+    in_flight: Cell<bool>,
+    release: RefCell<Option<crate::update::Release>>,
 }
 
-/// Проверка обновлений в фоне (первая — через 10 с после запуска) и кнопка «Обновить» в тосте.
+impl UpdatePoll {
+    const RECHECK: Duration = Duration::from_millis(250);
+
+    fn configure(&self, app: &App<'_>, delay: Duration) {
+        self.revision.set(self.revision.get().wrapping_add(1));
+        self.timer.stop();
+        if app.get_check_updates() && app.get_updates_available() {
+            if !self.in_flight.get() {
+                self.schedule(delay);
+            }
+        } else {
+            self.release.take();
+            app.set_update_version(SharedString::new());
+        }
+    }
+
+    fn schedule(&self, delay: Duration) {
+        self.timer.start(TimerMode::SingleShot, delay, || {
+            with_ctx(|c| {
+                let updates = &c.updates;
+                if updates.in_flight.replace(true) {
+                    return;
+                }
+                let revision = updates.revision.get();
+                let worker = std::thread::Builder::new().spawn(move || {
+                    let result = crate::update::check();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_ctx(|c| c.updates.finish(&c.ui().global::<App>(), revision, result));
+                    });
+                });
+                if let Err(e) = worker {
+                    updates.finish(&c.ui().global::<App>(), revision, Err(e.to_string()));
+                }
+            });
+        });
+    }
+
+    fn finish(
+        &self,
+        app: &App<'_>,
+        revision: u64,
+        result: Result<Option<crate::update::Release>, String>,
+    ) {
+        self.in_flight.set(false);
+        if !app.get_check_updates() || !app.get_updates_available() {
+            return;
+        }
+        if revision != self.revision.get() {
+            self.schedule(Self::RECHECK);
+            return;
+        }
+        match result {
+            Ok(release) => {
+                let version = release
+                    .as_ref()
+                    .map(|r| r.version.as_str())
+                    .unwrap_or_default();
+                app.set_update_version(version.into());
+                self.release.replace(release);
+            }
+            Err(e) => log(format!("обновления: {e}")),
+        }
+        self.schedule(crate::update::POLL);
+    }
+}
+
 static AI_REVISION:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
-static UPDATE_REVISION:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 
 fn show_update_settings(app: &App<'_>, cfg: &Config) {
     app.set_check_updates(cfg.check_updates);
@@ -2120,59 +2188,45 @@ fn start_updates(ui: &AppWindow) {
     if !crate::update::AVAILABLE {
         return;
     }
-    let weak = ui.as_weak();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(10));
-        loop {
-            if !crate::update::ENABLED.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_secs(60));
-                continue;
+    let app = ui.global::<App>();
+    with_ctx(|c| c.updates.configure(&app, Duration::from_secs(10)));
+    app.on_update_changes(|| {
+        with_ctx(|c| {
+            if let Some(r) = c.updates.release.borrow().as_ref() {
+                sys::open_url(&r.page);
             }
-            let revision=UPDATE_REVISION.load(Ordering::Acquire);
-            match crate::update::check() {
-                Ok(release)=>{
-                    let weak=weak.clone();
-                    let _=slint::invoke_from_event_loop(move||{
-                        if !crate::update::ENABLED.load(Ordering::Acquire)||revision!=UPDATE_REVISION.load(Ordering::Acquire){return;}
-                        if let Some(ui)=weak.upgrade(){
-                            ui.global::<App>().set_update_version(release.as_ref().map(|r|r.version.clone()).unwrap_or_default().into());
-                            UPDATE.with(|u|*u.borrow_mut()=release);
-                        }
-                    });
-                }
-                Err(e) => log(format!("обновления: {e}")),
+        })
+    });
+    app.on_update_install(|| {
+        with_ctx(|c| {
+            let ui = c.ui();
+            let app = ui.global::<App>();
+            if app.get_update_busy() || !app.get_check_updates() {
+                return;
             }
-            std::thread::sleep(crate::update::POLL);
-        }
-    });
-    ui.global::<App>().on_update_changes(|| {
-        if let Some(r) = UPDATE.with(|u| u.borrow().clone()) {
-            sys::open_url(&r.page);
-        }
-    });
-    ui.global::<App>().on_update_install(|| {
-        let Some(r) = UPDATE.with(|u| u.borrow().clone()) else { return };
-        // В релизе нет exe — обновить можно только руками, ведём на страницу.
-        if r.exe.is_none() {
-            sys::open_url(&r.page);
-            return;
-        }
-        with_ctx(|c| c.ui().global::<App>().set_update_busy(true));
-        std::thread::spawn(move || {
-            let res = crate::update::install(&r).and_then(|exe| crate::update::relaunch(&exe));
-            let _ = slint::invoke_from_event_loop(move || match res {
-                // Новая версия ждёт, пока мы закроемся.
-                Ok(()) => quit(),
-                Err(e) => {
-                    log(format!("обновление: {e}"));
-                    with_ctx(|c| {
-                        c.ui().global::<App>().set_update_busy(false);
-                        c.toast(format!("Не удалось обновить: {e}"));
-                    });
-                    sys::open_url(&r.page);
-                }
+            let Some(r) = c.updates.release.borrow().clone() else {
+                return;
+            };
+            if r.exe.is_none() {
+                sys::open_url(&r.page);
+                return;
+            }
+            app.set_update_busy(true);
+            std::thread::spawn(move || {
+                let res = crate::update::install(&r).and_then(|exe| crate::update::relaunch(&exe));
+                let _ = slint::invoke_from_event_loop(move || match res {
+                    Ok(()) => quit(),
+                    Err(e) => {
+                        log(format!("обновление: {e}"));
+                        with_ctx(|c| {
+                            c.ui().global::<App>().set_update_busy(false);
+                            c.toast(format!("Не удалось обновить: {e}"));
+                        });
+                        sys::open_url(&r.page);
+                    }
+                });
             });
-        });
+        })
     });
 }
 
@@ -2379,6 +2433,7 @@ fn context(
         lyric_tick: Timer::default(),
         volume_save: Timer::default(),
         eq_save: Timer::default(),
+        updates: UpdatePoll::default(),
         #[cfg(any(windows, target_os = "macos"))]
         wave_visual: wave_visual::WaveVisual::attach(ui, player.eq.spectrum.clone()),
         #[cfg(target_os = "macos")]
@@ -2487,8 +2542,6 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
     apply_mode(&ui, lite);
     load_assets(&ui);
     load_id_icons(&ui);
-    crate::update::ENABLED.store(cfg.check_updates, Ordering::Relaxed);
-    start_updates(&ui);
 
     crate::api::ALLOW_EXPLICIT.store(cfg.allow_explicit, Ordering::Relaxed);
     let player = Player::spawn(notifier());
@@ -2545,6 +2598,7 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
         app.set_maximized(true);
     }
     let ctx = context(&ui, &player, Images::new(lite), discord, cfg, dark, lite);
+    start_updates(&ui);
 
     app.on_play_pause(|| play_from_controls(true));
     let p = player.clone();
@@ -4310,12 +4364,7 @@ impl Ctx {
             "check-updates" => {
                 let on = !app.get_check_updates();
                 app.set_check_updates(on);
-                UPDATE_REVISION.fetch_add(1,Ordering::AcqRel);
-                crate::update::ENABLED.store(on, Ordering::Release);
-                if !on {
-                    app.set_update_version(SharedString::new());
-                    UPDATE.with(|u| *u.borrow_mut() = None);
-                }
+                self.updates.configure(&app, UpdatePoll::RECHECK);
                 let mut st = self.st.borrow_mut();
                 st.cfg.check_updates = on;
                 st.cfg.save();

@@ -783,6 +783,61 @@ fn view_track(id: usize) -> Track {
 }
 
 #[test]
+fn disabling_updates_cancels_the_timer_and_discards_late_releases() {
+    let (ctx, ui, _, _) = test_view(Api::new(""));
+    let app = ui.global::<App>();
+    let checks = &ctx.updates;
+    let found = || {
+        Ok(Some(crate::update::Release {
+            version: "2.0.0".into(),
+            page: crate::update::releases_url(),
+            exe: None,
+        }))
+    };
+    app.set_updates_available(true);
+    app.set_check_updates(true);
+    checks.configure(&app, Duration::from_secs(10));
+    assert!(checks.timer.running());
+    view_time(9_900);
+    assert!(!checks.in_flight.get());
+    app.set_check_updates(false);
+    checks.configure(&app, UpdatePoll::RECHECK);
+    view_time(31 * 60 * 1000);
+    assert!(!checks.timer.running() && !checks.in_flight.get());
+    app.set_check_updates(true);
+    checks.configure(&app, UpdatePoll::RECHECK);
+    assert!(checks.timer.running());
+    checks.timer.stop();
+    checks.in_flight.set(true);
+    let stale = checks.revision.get();
+    for _ in 0..5 {
+        for enabled in [false, true] {
+            app.set_check_updates(enabled);
+            checks.configure(&app, UpdatePoll::RECHECK);
+            assert!(!checks.timer.running() && checks.in_flight.get());
+        }
+    }
+    checks.finish(&app, stale, found());
+    assert!(app.get_update_version().is_empty() && checks.release.borrow().is_none());
+    assert!(checks.timer.running() && !checks.in_flight.get());
+    checks.timer.stop();
+    checks.in_flight.set(true);
+    checks.finish(&app, checks.revision.get(), found());
+    assert_eq!(app.get_update_version().as_str(), "2.0.0");
+    assert!(checks.release.borrow().is_some() && checks.timer.running());
+    view_time(29 * 60 * 1000);
+    assert!(!checks.in_flight.get());
+    app.set_check_updates(false);
+    checks.configure(&app, UpdatePoll::RECHECK);
+    assert!(app.get_update_version().is_empty() && checks.release.borrow().is_none());
+    assert!(!checks.timer.running());
+    app.set_updates_available(false);
+    app.set_check_updates(true);
+    checks.configure(&app, UpdatePoll::RECHECK);
+    assert!(!checks.timer.running());
+}
+
+#[test]
 fn audio_settings_notify_playback_only_when_changed() {
     let (ctx, ui, _, commands) = test_view(Api::new(""));
     let app = ui.global::<App>();
