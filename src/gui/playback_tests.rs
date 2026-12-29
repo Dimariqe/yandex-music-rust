@@ -737,6 +737,44 @@ fn view_track(id: usize) -> Track {
 }
 
 #[test]
+fn track_menu_and_ratings_stay_on_the_song_the_listener_saw() {
+    let (ctx, ui, _, commands) = test_view(Api::new(""));
+    let app = ui.global::<App>();
+    let show = |id| {
+        ctx.player.set_snapshot(|s| {
+            s.uid = "42".into();
+            s.status = crate::player::Status::Ready;
+            s.track = Some(view_track(id));
+            s.source = Source::List {
+                kind: ListKind::Album,
+                id: "18".into(),
+                title: "Тест".into(),
+            };
+        });
+        ctx.sync_player();
+    };
+    show(10);
+    ctx.open_track_menu(48.0, 65.0);
+    assert!(app
+        .get_menu_items()
+        .iter()
+        .any(|entry| entry.id == "dislike"));
+    show(11);
+    let intent = ctx.player.select();
+    app.invoke_menu_action("dislike".into());
+    assert!(matches!(commands().as_slice(), [Cmd::Dislike(t)] if t.id == "10"));
+    assert!(ctx.player.selected(intent));
+    ctx.player.set_snapshot(|s| s.track = Some(view_track(12)));
+    ctx.rate_displayed_track(false);
+    ctx.rate_displayed_track(true);
+    assert!(
+        matches!(commands().as_slice(), [Cmd::Dislike(a), Cmd::LikeTrack(b)] if a.id == "11" && b.id == "11")
+    );
+    assert_eq!(app.get_track_id(), "11");
+    assert!(ctx.player.selected(intent));
+}
+
+#[test]
 fn search_replaces_actions_immediately_and_allows_retrying_the_same_query() {
     let (ctx, ui, net, commands) = test_view(Api::new(""));
     let app = ui.global::<App>();

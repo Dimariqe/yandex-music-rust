@@ -131,7 +131,7 @@ pub enum Cmd {
     Volume(f32),
     Speed(f32),
     LikeTrack(Track),
-    Dislike,
+    Dislike(Track),
     Wave(Source),
     TrackWave(Track),
     SetWaveFilters { source: Source, finish: WaveFilterResult },
@@ -163,13 +163,18 @@ enum Msg {
     SeekReady { gen:u64, revision:u64, result:Option<(Decoder,f32)> },
     Audio { gen: u64, res: Res<Audio>, cue: f32 },
     Prefetch { id: String, revision: u64, res: Res<Audio> },
-    Error(String),
+    DislikeFailed(u64, String),
 }
 
 type Notify = Arc<dyn Fn() + Send + Sync>;
 type WaveFilterResult = Box<dyn FnOnce(Res<()>) + Send>;
 type Job = Box<dyn FnOnce() + Send>;
-pub type Likes = Arc<Mutex<HashSet<String>>>;
+pub type Likes = Arc<Mutex<Arc<HashSet<String>>>>;
+
+struct PendingLike {
+    initial: bool,
+    feedback: Option<(String, serde_json::Value)>,
+}
 
 #[derive(Clone)]
 pub struct Player {
@@ -221,7 +226,9 @@ impl Player {
 
     pub fn send(&self, c: Cmd) {
         if matches!(c, Cmd::PlayList { .. } | Cmd::PlayDownloads { .. } | Cmd::TrackWave(_) | Cmd::Wave(_) | Cmd::Prev | Cmd::Next
-            | Cmd::Jump(_) | Cmd::Login { .. } | Cmd::Logout | Cmd::PlayPause | Cmd::Pause | Cmd::Dislike | Cmd::SetWaveFilters { .. }) {
+            | Cmd::Jump(_) | Cmd::Login { .. } | Cmd::Logout | Cmd::PlayPause | Cmd::Pause | Cmd::SetWaveFilters { .. })
+            || matches!(&c, Cmd::Dislike(t) if self.shared.lock().unwrap().track.as_ref().is_some_and(|s| s.id == t.id))
+        {
             self.select();
         }
         let _ = self.tx.send(Msg::Cmd(c));
@@ -253,7 +260,7 @@ impl Player {
         self.shared.lock().unwrap().error.take().map(|(message, _)| message)
     }
 
-    pub fn liked_ids(&self) -> HashSet<String> {
+    pub fn liked_ids(&self) -> Arc<HashSet<String>> {
         self.likes.lock().unwrap().clone()
     }
 
@@ -810,8 +817,8 @@ struct Engine {
     shared: Arc<Mutex<Shared>>,
     likes: Likes,
     account_generation: u64,
-    changed_likes: std::collections::HashMap<String, bool>,
-    pending_likes: HashSet<String>,
+    removed_likes: HashSet<String>,
+    pending_likes: std::collections::HashMap<String, PendingLike>,
     notify: Notify,
     eq: Arc<EqParams>,
     audio: Option<(PlaybackOutput, Sink)>,
@@ -897,7 +904,6 @@ struct Engine {
 
 impl Engine {
     fn new(tx: Sender<Msg>, shared: Arc<Mutex<Shared>>, likes: Likes, notify: Notify, eq: Arc<EqParams>) -> Self {
-        // Фидбек и лайки — по порядку в отдельном потоке, чтобы не блокировать плеер.
         let (bg, bg_rx) = mpsc::channel::<Job>();
         thread::Builder::new()
             .name("bg".into())
@@ -913,7 +919,7 @@ impl Engine {
             shared,
             likes,
             account_generation: 0,
-            changed_likes: Default::default(),
+            removed_likes: Default::default(),
             pending_likes: Default::default(),
             notify,
             eq,
@@ -1460,10 +1466,10 @@ impl Engine {
     fn reset_account(&mut self) {
         self.reset();
         self.account_generation += 1;
-        self.changed_likes.clear();
-        self.pending_likes.clear();
+        self.removed_likes = Default::default();
+        self.pending_likes = Default::default();
         self.sh().like_notice = None;
-        self.likes.lock().unwrap().clear();
+        *self.likes.lock().unwrap() = Default::default();
         self.sh().likes_revision += 1;
     }
 
@@ -1683,20 +1689,8 @@ impl Engine {
                 }
             }
             Msg::LikeSaved { session, track, liked, result } => {
-                let id = track.id.clone();
-                if session != self.account_generation { return; }
-                self.pending_likes.remove(&id);
-                match result {
-                    Ok(()) => {
-                        self.changed_likes.insert(id, liked);
-                        let mut state = self.sh();
-                        state.library_revision += 1;
-                        state.like_notice = Some((Arc::new(track), liked));
-                    }
-                    Err(e) => {
-                        self.set_liked(&id, !liked);
-                        self.error(format!("Лайк не сохранился: {e}"));
-                    }
+                if session == self.account_generation {
+                    self.finish_like(track, liked, result);
                 }
             }
             Msg::Batch { res, mut feedbacks, replace, gen } => {
@@ -1779,7 +1773,11 @@ impl Engine {
                     }
                 }
             }
-            Msg::Error(e) => self.error(e),
+            Msg::DislikeFailed(session, e) => {
+                if session == self.account_generation {
+                    self.error(format!("Дизлайк не сохранился: {e}"));
+                }
+            }
         }
     }
 
@@ -1906,19 +1904,22 @@ impl Engine {
                 }
             }
             Cmd::LikeTrack(t) => if t.local.is_none() { self.toggle_like(t) },
-            Cmd::Dislike => {
-                if self.current.as_ref().is_some_and(|t|t.local.is_some()) { return; }
-                if let (Some(api), Some(t)) = (self.api.clone(), self.current.as_ref()) {
+            Cmd::Dislike(t) => {
+                if t.local.is_some() { return; }
+                if let Some(api) = self.api.clone() {
                     let id = t.full_id();
                     let uid = self.uid.clone();
                     let tx = self.tx.clone();
-                    let _ = self.bg.send(Box::new(move || {
+                    let session = self.account_generation;
+                    crate::net::library(move || {
                         if let Err(e) = api.dislike(&uid, &id) {
-                            let _ = tx.send(Msg::Error(format!("Дизлайк не сохранился: {e}")));
+                            let _ = tx.send(Msg::DislikeFailed(session, e));
                         }
-                    }));
+                    });
                 }
-                self.advance(End::Dislike);
+                if self.current.as_ref().is_some_and(|current| current.id == t.id && current.local.is_none()) {
+                    self.advance(End::Dislike);
+                }
             }
             Cmd::Wave(src) => self.start_wave(src, true),
             Cmd::TrackWave(mut track) => {
@@ -2086,7 +2087,10 @@ impl Engine {
         if ids.is_empty() { return; }
         let mut likes = self.likes.lock().unwrap();
         let before = likes.len();
-        likes.extend(ids.into_iter().filter(|id| !self.pending_likes.contains(id) && self.changed_likes.get(id) != Some(&false)));
+        let incoming = ids.into_iter().filter(|id| {
+            !self.pending_likes.contains_key(id) && !self.removed_likes.contains(id)
+        });
+        Arc::make_mut(&mut likes).extend(incoming);
         let changed = before != likes.len();
         drop(likes);
         if changed { self.sh().likes_revision += 1; }
@@ -2094,37 +2098,79 @@ impl Engine {
 
     fn set_liked(&self, id: &str, liked: bool) {
         let mut likes = self.likes.lock().unwrap();
-        if liked { likes.insert(id.to_owned()); } else { likes.remove(id); }
+        if likes.contains(id) == liked { return; }
+        let ids = Arc::make_mut(&mut likes);
+        if liked { ids.insert(id.to_owned()); } else { ids.remove(id); }
         drop(likes);
         self.sh().likes_revision += 1;
     }
 
     fn toggle_like(&mut self, t: Track) {
         let Some(api) = self.api.clone() else { return };
-        if !self.pending_likes.insert(t.id.clone()) { return; }
-        let remove = self.likes.lock().unwrap().contains(&t.id);
-        self.set_liked(&t.id, !remove);
-        let (uid, full, tx) = (self.uid.clone(), t.full_id(), self.tx.clone());
+        let initial = self.likes.lock().unwrap().contains(&t.id);
+        self.set_liked(&t.id, !initial);
+        if self.pending_likes.contains_key(&t.id) { return; }
+        let feedback = self.like_feedback(&t.id, !initial);
+        self.pending_likes.insert(t.id.clone(), PendingLike { initial, feedback });
+        self.save_like(api, t, !initial);
+    }
+
+    fn like_feedback(&self, id: &str, liked: bool) -> Option<(String, serde_json::Value)> {
+        if self.session.is_empty() { return None; }
+        let track = self.current.iter().chain(&self.queue).chain(self.history.iter().rev())
+            .find(|t| t.id == id && !t.batch_id.is_empty())?;
+        let kind = if liked { "like" } else { "unlike" };
+        let body = crate::api::session_event(kind, Some(&track.full_id()), None, None, &track.batch_id, &self.rotor_from());
+        Some((self.session.clone(), body))
+    }
+
+    fn save_like(&self, api: Api, track: Track, liked: bool) {
+        let uid = self.uid.clone();
+        let tx = self.tx.clone();
         let session = self.account_generation;
-        let track = t.clone();
-        let _ = self.bg.send(Box::new(move || {
-            let result = api.like(&uid, &full, remove);
-            let _ = tx.send(Msg::LikeSaved { session, track, liked: !remove, result });
-        }));
-        // Лайк трека из волны оригинал сообщает и самой волне, чтобы она его учла.
-        if self.session.is_empty() {
-            return;
+        crate::net::library(move || {
+            let result = api.like(&uid, &track.full_id(), !liked);
+            let _ = tx.send(Msg::LikeSaved { session, track, liked, result });
+        });
+    }
+
+    fn finish_like(&mut self, track: Track, liked: bool, result: Res<()>) {
+        let desired = self.likes.lock().unwrap().contains(&track.id);
+        let Some(change) = self.pending_likes.remove(&track.id) else { return };
+        if result.is_ok() && liked != desired {
+            if let Some(api) = self.api.clone() {
+                self.pending_likes.insert(track.id.clone(), change);
+                self.save_like(api, track, desired);
+                return;
+            }
         }
-        let in_wave = self
-            .current
-            .iter()
-            .chain(self.queue.iter())
-            .chain(self.history.iter())
-            .find(|w| w.id == t.id && !w.batch_id.is_empty())
-            .cloned();
-        if let Some(w) = in_wave {
-            self.feedback(if remove { "unlike" } else { "like" }, Some(&w), None);
+        let actual = if result.is_ok() { liked } else { !liked };
+        if actual != desired { self.set_liked(&track.id, actual); }
+        if let Err(e) = &result {
+            if actual != desired {
+                self.error(format!("Лайк не сохранился: {e}"));
+            } else {
+                log(format!("like: {e}"));
+            }
         }
+        if result.is_ok() || change.initial != actual {
+            if actual {
+                self.removed_likes.remove(&track.id);
+            } else {
+                self.removed_likes.insert(track.id.clone());
+            }
+        }
+        if change.initial == actual { return; }
+        if let (Some((session, body)), Some(api)) = (change.feedback, self.api.clone()) {
+            let _ = self.bg.send(Box::new(move || {
+                if let Err(e) = api.session_feedback(&session, &body) {
+                    log(format!("feedback: {e}"));
+                }
+            }));
+        }
+        let mut state = self.sh();
+        state.library_revision += 1;
+        if result.is_ok() { state.like_notice = Some((Arc::new(track), actual)); }
     }
 
     // ---------- очередь ----------
@@ -3267,71 +3313,141 @@ mod tests {
 
     #[test]
     fn changing_station_releases_an_unanswered_request_and_starts_the_new_one() {
-        use std::io::{BufRead, BufReader, Read, Write};
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = server.local_addr().unwrap();
+        let server = crate::test_server::Server::new();
         let limit = Duration::from_secs(5);
-        let (sent, started) = mpsc::channel();
-        let reply = thread::spawn(move || {
-            for id in ["1", "2"] {
-                let (mut socket, _) = server.accept().unwrap();
-                socket.set_read_timeout(Some(limit)).unwrap();
-                let mut input = BufReader::new(&socket);
-                let mut line = String::new();
-                input.read_line(&mut line).unwrap();
-                assert!(line.starts_with("POST /rotor/session/new "));
-                let mut length = 0;
-                loop {
-                    line.clear();
-                    assert!(input.read_line(&mut line).unwrap() > 0);
-                    if line.trim().is_empty() { break; }
-                    if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        length = len.trim().parse().unwrap();
-                    }
-                }
-                let mut body = vec![0; length];
-                input.read_exact(&mut body).unwrap();
-                let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                assert_eq!(data["seeds"][0], format!("artist:{id}"));
-                assert!(data.get("queue").is_none());
-                if id == "1" {
-                    sent.send(()).unwrap();
-                    match input.read(&mut [0]) {
-                        Ok(0) => {}
-                        Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted) => {}
-                        other => panic!("stale connection {other:?}"),
-                    }
-                } else {
-                    let body = r#"{"result":{"radioSessionId":"new","batchId":"b","sequence":[{"track":{"id":21,"title":"Test"}}]}}"#;
-                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-                }
-            }
-        });
         let (tx, rx) = mpsc::channel();
         let mut e = test_engine();
         e.tx = tx;
-        e.api = Some(Api::local(addr));
+        e.api = Some(server.api());
         e.current = Some(test_song(7));
         let station = |id| Cmd::Wave(Source::Seed {
             station: format!("artist:{id}"), header: String::new(), title: String::new(),
         });
+        let check = |id| {
+            let req = server.request();
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.path, "/rotor/session/new");
+            let data: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(data["seeds"][0], format!("artist:{id}"));
+            assert!(data.get("queue").is_none());
+            req
+        };
         e.cmd(station(1));
-        started.recv_timeout(limit).unwrap();
+        let first = check(1);
         e.cmd(station(2));
+        first.expect_closed();
         let deadline = Instant::now() + limit;
-        while e.session != "new" {
+        while !e.fetching {
             assert!(Instant::now() < deadline);
             e.tick();
-            if let Ok(msg) = rx.recv_timeout(Duration::from_millis(5)) {
-                if matches!(&msg, Msg::Batch { gen, .. } if *gen == e.batch_gen) {
-                    e.api = None;
-                }
-                e.handle(msg);
-            }
+            thread::sleep(Duration::from_millis(1));
         }
-        reply.join().unwrap();
+        check(2).respond(200, r#"{"result":{"radioSessionId":"new","batchId":"b","sequence":[{"track":{"id":21,"title":"Test"}}]}}"#);
+        e.api = None;
+        while e.session != "new" {
+            e.handle(rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap());
+        }
         assert_eq!(e.current.as_ref().unwrap().id, "21");
         assert!(e.sh().error.is_none());
+    }
+
+    #[test]
+    fn likes_snapshot_is_shared_until_the_next_write() {
+        let mut e = test_engine();
+        let (mut player, _) = Player::recording();
+        player.likes = e.likes.clone();
+        e.merge_likes((1..=6000).map(|id| id.to_string()).collect());
+        let before = player.liked_ids();
+        assert!(Arc::ptr_eq(&before, &player.liked_ids()));
+        e.set_liked("7", false);
+        assert!(before.contains("7"));
+        assert!(!player.is_liked("7"));
+        assert_eq!(player.liked_ids().len(), 5999);
+        e.cmd(Cmd::Logout);
+        assert!(player.liked_ids().is_empty());
+    }
+
+    #[test]
+    fn disliking_a_previous_song_does_not_skip_the_new_track_or_warn_after_logout() {
+        let server = crate::test_server::Server::new();
+        let (tx, rx) = mpsc::channel();
+        let mut e = test_engine();
+        e.tx = tx;
+        e.api = Some(server.api());
+        e.uid = "local".into();
+        e.current = Some(test_song(12));
+        e.queue.push_back(test_song(13));
+        e.cmd(Cmd::Dislike(test_song(11)));
+        let req = server.request();
+        assert_eq!(req.path, "/users/local/dislikes/tracks/add-multiple");
+        assert_eq!(req.body, "track-ids=11");
+        assert_eq!(e.current.as_ref().unwrap().id, "12");
+        e.cmd(Cmd::Logout);
+        req.respond(503, "{}");
+        e.handle(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(e.sh().error.is_none());
+        e.current = Some(test_song(21));
+        e.queue.push_back(test_song(22));
+        e.cmd(Cmd::Dislike(test_song(21)));
+        assert_eq!(e.current.as_ref().unwrap().id, "22");
+    }
+
+    #[test]
+    fn quick_like_changes_commit_only_the_last_confirmed_preference_to_the_wave() {
+        let limit = Duration::from_secs(5);
+        for (initial, toggles, statuses, saved) in [
+            (false, 1, &[200][..], true),
+            (false, 2, &[200, 200], false),
+            (true, 2, &[200, 200], true),
+            (false, 15, &[200], true),
+            (true, 20, &[200, 200], true),
+            (false, 1, &[503], false),
+            (false, 2, &[503], false),
+            (false, 2, &[200, 503], true),
+            (true, 2, &[200, 503], false),
+            (true, 1, &[503], true),
+        ] {
+            let server = crate::test_server::Server::new();
+            let (tx, rx) = mpsc::channel();
+            let mut e = test_engine();
+            e.tx = tx;
+            e.api = Some(server.api());
+            e.uid = "local".into();
+            e.session = "old".into();
+            let mut track = test_song(10);
+            track.batch_id = "batch".into();
+            e.current = Some(track.clone());
+            e.set_liked("10", initial);
+            for _ in 0..toggles { e.cmd(Cmd::LikeTrack(track.clone())); }
+            let desired = initial ^ (toggles % 2 == 1);
+            assert_eq!(e.likes.lock().unwrap().contains("10"), desired);
+            e.session = "new".into();
+            for (i, &status) in statuses.iter().enumerate() {
+                let req = server.request();
+                let action = if initial ^ (i == 1) { "remove" } else { "add-multiple" };
+                assert_eq!(req.path, format!("/users/local/likes/tracks/{action}"));
+                assert_eq!(req.body, "track-ids=10");
+                req.respond(status, "{}");
+                e.handle(rx.recv_timeout(limit).unwrap());
+            }
+            assert!(e.pending_likes.is_empty());
+            assert_eq!(e.likes.lock().unwrap().contains("10"), saved);
+            assert_eq!(e.sh().error.is_some(), desired != saved);
+            assert_eq!(e.sh().like_notice.is_some(), desired == saved && saved != initial);
+            assert_eq!(e.sh().library_revision, u64::from(initial != saved));
+            if initial != saved {
+                let req = server.request();
+                assert_eq!(req.path, "/rotor/session/old/feedback/");
+                let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+                assert_eq!(body["batchId"], "batch");
+                assert_eq!(body["event"]["type"], if saved { "like" } else { "unlike" });
+                req.respond(200, "{}");
+            }
+            let (tx, flushed) = mpsc::channel();
+            e.bg.send(Box::new(move || tx.send(()).unwrap())).unwrap();
+            flushed.recv_timeout(limit).unwrap();
+            server.assert_idle();
+        }
     }
 
     #[test]
@@ -4405,14 +4521,15 @@ mod tests {
     fn like_failure_rolls_back_and_previous_login_cannot_mutate_new_account() {
         let mut e = test_engine();
         let session = e.account_generation;
-        e.pending_likes.insert("1".into());
+        e.pending_likes.insert("1".into(), PendingLike { initial: false, feedback: None });
         e.set_liked("1", true);
         e.handle(Msg::LikeSaved { session, track:test_song(1), liked:true, result:Err("offline".into()) });
         assert!(!e.likes.lock().unwrap().contains("1"));
         assert!(e.sh().like_notice.is_none());
+        e.pending_likes.insert("2".into(), PendingLike { initial: true, feedback: None });
         e.handle(Msg::LikeSaved { session, track:test_song(2), liked:false, result:Ok(()) });
         e.handle(Msg::Likes(session, Ok(vec!["2".into(), "3".into()])));
-        assert_eq!(*e.likes.lock().unwrap(), HashSet::from(["3".into()]));
+        assert_eq!(**e.likes.lock().unwrap(), HashSet::from(["3".into()]));
         e.cmd(Cmd::Logout);
         e.handle(Msg::Likes(session, Ok(vec!["1".into()])));
         e.handle(Msg::LikeSaved { session, track:test_song(4), liked:false, result:Err("offline".into()) });

@@ -39,6 +39,8 @@ mod stream;
 #[cfg_attr(target_os = "linux", path = "sys/linux.rs")]
 #[cfg_attr(target_os = "macos", path = "sys/macos.rs")]
 mod sys;
+#[cfg(test)]
+mod test_server;
 mod tags;
 #[cfg(windows)]
 mod tray;

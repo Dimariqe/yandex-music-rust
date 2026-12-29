@@ -2372,14 +2372,8 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
     app.on_seek(move |s| p.send(Cmd::Seek(s)));
     let p = player.clone();
     app.on_seek_by(move |s| p.send(Cmd::SeekBy(s)));
-    let p = player.clone();
-    app.on_like(move || {
-        if let Some(t) = p.state().track {
-            with_ctx(|c| c.like(t));
-        }
-    });
-    let p = player.clone();
-    app.on_dislike(move || p.send(Cmd::Dislike));
+    app.on_like(|| with_ctx(|c| c.rate_displayed_track(true)));
+    app.on_dislike(|| with_ctx(|c| c.rate_displayed_track(false)));
     let p = player.clone();
     app.on_cycle_repeat(move || {
         let next = match p.state().repeat {
@@ -3814,7 +3808,7 @@ impl Ctx {
     // ---------- меню трека ----------
 
     fn open_track_menu(self: &Rc<Self>, x: f32, y: f32) {
-        let Some(t) = self.player.state().track else { return };
+        let Some(t) = self.st.borrow().displayed_track.clone() else { return };
         self.open_menu_for(t, x, y, false);
     }
 
@@ -4548,7 +4542,7 @@ impl Ctx {
                 self.player.send(Cmd::Enqueue { track: t, next: false });
                 self.toast("Трек добавлен в конец очереди");
             }
-            "dislike" => self.player.send(Cmd::Dislike),
+            "dislike" => self.player.send(Cmd::Dislike(t)),
             "lyrics" => self.open_fullscreen(2),
             "share-link" => {
                 sys::copy_text(&track_link(&t));
@@ -5037,6 +5031,15 @@ impl Ctx {
         self.images.trim();
         if self.lite.get() {
             sys::release_memory();
+        }
+    }
+
+    fn rate_displayed_track(self: &Rc<Self>, liked: bool) {
+        let Some(track) = self.st.borrow().displayed_track.clone() else { return };
+        if liked {
+            self.like(track);
+        } else {
+            self.player.send(Cmd::Dislike(track));
         }
     }
 
