@@ -937,9 +937,49 @@ struct WaveRetry {
     replace: bool,
 }
 
+#[derive(Default)]
+struct PlayReports {
+    waiting: Mutex<Option<VecDeque<serde_json::Value>>>,
+    load: Load,
+}
+
+impl PlayReports {
+    fn submit(self: &Arc<Self>, api: Api, uid: String, mut play: serde_json::Value) {
+        {
+            let mut waiting = self.waiting.lock().unwrap();
+            if let Some(queue) = waiting.as_mut() {
+                queue.push_back(play);
+                return;
+            }
+            *waiting = Some(VecDeque::new());
+        }
+        let reports = self.clone();
+        crate::net::background(move || loop {
+            if let Err(e) = api.plays(&uid, &play, &reports.load) {
+                if reports.load.cancelled() {
+                    return;
+                }
+                log(format!("plays: {e}"));
+            }
+            let mut waiting = reports.waiting.lock().unwrap();
+            let Some(next) = waiting.as_mut().and_then(VecDeque::pop_front) else {
+                *waiting = None;
+                return;
+            };
+            play = next;
+        });
+    }
+
+    fn cancel(&self) {
+        self.load.cancel();
+        *self.waiting.lock().unwrap() = None;
+    }
+}
+
 struct Engine {
     tx: Sender<Msg>,
     bg: Sender<Job>,
+    reports: Arc<PlayReports>,
     shared: Arc<Mutex<Shared>>,
     likes: Likes,
     account_generation: u64,
@@ -1047,6 +1087,7 @@ impl Engine {
         Engine {
             tx,
             bg,
+            reports: Arc::default(),
             shared,
             likes,
             account_generation: 0,
@@ -1637,12 +1678,7 @@ impl Engine {
             play["isFromAutoflow"] = false.into();
             play["isFromPumpkin"] = false.into();
         }
-        let uid = self.uid.clone();
-        let _ = self.bg.send(Box::new(move || {
-            if let Err(e) = api.plays(&uid, &play) {
-                log(format!("plays: {e}"));
-            }
-        }));
+        self.reports.submit(api, self.uid.clone(), play);
     }
 
     /// queue для следующего пакета, как у оригинала: трек, на котором сменился трек, и тот,
@@ -1720,6 +1756,7 @@ impl Engine {
     fn reset_account(&mut self) {
         self.reset();
         self.account_generation += 1;
+        std::mem::take(&mut self.reports).cancel();
         self.likes_request.cancel();
         self.removed_likes = Default::default();
         self.pending_likes = Default::default();
@@ -3937,6 +3974,57 @@ mod tests {
         );
         assert!(matches!(session, WaveSession::Clone(id) if id == "old"));
         assert_eq!(chosen, Some(saved));
+    }
+
+    #[test]
+    fn slow_history_does_not_block_recommendations_or_reorder_events_and_logout_cancels_it() {
+        let server = crate::test_server::Server::new();
+        let mut engine = test_engine();
+        engine.uid = "local".into();
+        engine.api = Some(server.api());
+        engine.session = "live".into();
+        engine.played_station = WAVE.into();
+        let finish = |e: &mut Engine, id, feedback| {
+            let mut song = test_song(id);
+            song.wave_batch = Some(crate::api::WaveBatch::new("batch", "live", WAVE));
+            e.begin_listen(&song, false);
+            e.end_current(feedback, true, "skip");
+        };
+        let report = |id: &str| {
+            let request = server.request();
+            assert!(request.path.starts_with("/plays?clientNow="));
+            let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+            assert_eq!(body["plays"][0]["trackId"], id);
+            assert_eq!(body["plays"][0]["radioSessionId"], "live");
+            request
+        };
+        finish(&mut engine, 10, Some("skip"));
+        let held = report("10");
+        finish(&mut engine, 11, Some("skip"));
+        finish(&mut engine, 12, Some("skip"));
+        engine.fetch_batch();
+        let req = server.request();
+        assert_eq!(req.path, "/rotor/session/live/tracks");
+        let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+        let ids = body["feedbacks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["event"]["trackId"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["10", "11", "12"]);
+        req.respond(200, r#"{"result":{"batchId":"b","sequence":[]}}"#);
+        held.respond(503, "{}");
+        report("11").respond(200, r#"{"success":false}"#);
+        let last = report("12");
+        finish(&mut engine, 13, None);
+        engine.cmd(Cmd::Logout);
+        last.expect_closed();
+        server.assert_idle();
+        engine.uid = "new".into();
+        engine.api = Some(server.api());
+        finish(&mut engine, 14, None);
+        report("14").respond(204, "");
     }
 
     #[test]

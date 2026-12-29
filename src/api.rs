@@ -2576,7 +2576,8 @@ impl Api {
     }
 
     pub fn account(&self) -> Result<Account, AccountError> {
-        let (status, text) = self.send_text(self.req(Method::GET, "/account/status"))
+        let (status, text) = Load::default()
+            .metadata(self.req(Method::GET, "/account/status"))
             .map_err(AccountError::Unavailable)?;
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(AccountError::Unauthorized);
@@ -2585,8 +2586,12 @@ impl Api {
             return Err(AccountError::Forbidden);
         }
         let v = Self::parse_result(status, &text).map_err(AccountError::Unavailable)?;
-        let acc = v.get("account").ok_or_else(|| AccountError::Unavailable("в ответе нет account".into()))?;
-        let uid = s(acc.get("uid")).ok_or(AccountError::Unauthorized)?;
+        let acc = v
+            .get("account")
+            .ok_or_else(|| AccountError::Unavailable("в ответе нет account".into()))?;
+        let uid = s(acc.get("uid"))
+            .filter(|id| !id.trim().is_empty())
+            .ok_or(AccountError::Unauthorized)?;
         Ok(Account {
             uid,
             login: str_of(acc, "login"),
@@ -3335,7 +3340,7 @@ impl Api {
         let (status, text) = self.send_text(enter(id))?;
         let response: Value = serde_json::from_str(&text).map_err(|_| format!("HTTP {status}"))?;
         if status.is_success() {
-            return parse_wave_room(response.get("result").unwrap_or(&response))
+            return parse_wave_room(&response_data(response, false)?)
                 .ok_or_else(|| "Некорректный ответ при входе в волну".into());
         }
         let error = response.get("error").filter(|error| error.is_object()).unwrap_or(&response);
@@ -3374,16 +3379,15 @@ impl Api {
 
     /// История прослушиваний: оригинал шлёт её при каждой смене трека. Без неё сервер не знает,
     /// что звучало, и рекомендации (волна в том числе) не подстраиваются под вкус.
-    pub fn plays(&self, uid: &str, play: &Value) -> Res<()> {
+    pub fn plays(&self, uid: &str, play: &Value, load: &Load) -> Res<()> {
         let now = iso_now();
         let rb = self
             .desktop_req(Method::POST, "/plays")
             .header("X-Yandex-Music-Multi-Auth-User-Id", uid)
-            .query(&[("clientNow", now.as_str())])
-            .json(&json!({ "plays": [play] }));
-        let (status, text) = self.send_text(rb)?;
+            .query(&[("clientNow", now.as_str())]);
+        let (status, text) = load.post_json(rb, &json!({ "plays": [play] }))?;
         if status.is_success() {
-            Ok(())
+            Self::simple_change_result(&text)
         } else {
             Err(format!("HTTP {status}: {}", short(&text)))
         }
@@ -3891,6 +3895,56 @@ let mp3 = || arr.iter().filter(|x| x.get("codec").and_then(|c| c.as_str()) == So
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_status_and_shared_wave_do_not_accept_invalid_successful_replies() {
+        for (status, reply, expected) in [
+            (401, "{}", 0),
+            (403, "{}", 1),
+            (503, "{}", 2),
+            (200, r#"{"result":{"account":{"uid":"  "}}}"#, 0),
+            (
+                200,
+                r#"{"result":{"account":{"uid":42},"plus":{"hasPlus":true}}}"#,
+                3,
+            ),
+        ] {
+            let server = crate::test_server::Server::new();
+            let api = server.api();
+            let task = std::thread::spawn(move || api.account());
+            let req = server.request();
+            assert_eq!(req.path, "/account/status");
+            req.respond(status, reply);
+            match task.join().unwrap() {
+                Err(AccountError::Unauthorized) => assert_eq!(expected, 0),
+                Err(AccountError::Forbidden) => assert_eq!(expected, 1),
+                Err(AccountError::Unavailable(_)) => assert_eq!(expected, 2),
+                Ok(account) => {
+                    assert_eq!(expected, 3);
+                    assert_eq!(account.uid, "42");
+                    assert!(account.has_plus);
+                }
+            }
+        }
+        for (reply, accepted) in [
+            (r#"{"id":"room"}"#, true),
+            (r#"{"result":{"id":"room"}}"#, true),
+            (
+                r#"{"error":{"name":"denied"},"result":{"id":"room"}}"#,
+                false,
+            ),
+            (r#"{"result":{"id":"room","success":false}}"#, false),
+        ] {
+            let server = crate::test_server::Server::new();
+            let api = server.api();
+            let task = std::thread::spawn(move || api.join_wave_room("room"));
+            let req = server.request();
+            assert_eq!(req.path, "/wave/rooms/room/enter");
+            req.respond(200, reply);
+            assert_eq!(task.join().unwrap().is_ok(), accepted);
+            server.assert_idle();
+        }
+    }
 
     #[test]
     fn large_like_rows_decode_only_their_ids_in_server_order() {
