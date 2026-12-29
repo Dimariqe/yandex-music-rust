@@ -877,6 +877,16 @@ impl PlaybackOutput {
     }
 }
 
+enum PausedOutput {
+    Since(Instant),
+    Preparing {
+        gen: u64,
+        position: f32,
+        ready: Receiver<Decoder>,
+    },
+    Keep,
+}
+
 struct PendingSeek {
     target: f32,
     cancel: crate::stream::ReadCancel,
@@ -911,6 +921,7 @@ struct Engine {
     mix_probe: Option<MixProbe>,
     studio_timing: StudioTiming,
     next_tick: Duration,
+    paused_output: Option<PausedOutput>,
     /// Выход Windows по умолчанию, на котором открыт звук, и когда его последний раз сверяли.
     #[cfg(windows)]
     out_name: Option<String>,
@@ -1016,6 +1027,7 @@ impl Engine {
             mix_probe: None,
             studio_timing: StudioTiming::default(),
             next_tick: Duration::from_millis(200),
+            paused_output: None,
             #[cfg(windows)]
             out_name: None,
             #[cfg(windows)]
@@ -1080,7 +1092,11 @@ impl Engine {
     }
 
     fn wake_after(&self) -> Option<Duration> {
-        if self.paused && self.audio.is_none() && self.overlap.is_none() && self.mix_probe.is_none() {
+        if self.paused
+            && self.audio.is_none()
+            && self.overlap.is_none()
+            && self.mix_probe.as_ref().is_none_or(|p| p.pending.is_none())
+        {
             self.retry_at.map(|retry| retry.at.saturating_duration_since(Instant::now()))
         } else {
             Some(self.next_tick)
@@ -1313,6 +1329,7 @@ impl Engine {
     }
 
     fn after_seek(&mut self){
+        self.paused_output = None;
         if self.overlap.is_some() {
             self.cancel_overlap(OverlapExit::KeepNext);
         }
@@ -1549,6 +1566,7 @@ impl Engine {
     }
 
     fn stop_audio(&mut self) {
+        self.paused_output = None;
         self.download_ticket.cancel();
         self.health.cancel();
         self.cancel_seek();
@@ -1687,8 +1705,85 @@ impl Engine {
 
     // ---------- главный цикл ----------
 
+    fn release_paused_output(&mut self, now: Instant) {
+        if !self.paused || self.audio.is_none() || self.overlap.is_some() {
+            self.paused_output = None;
+            return;
+        }
+        if !self.loaded && self.current.is_none() {
+            self.paused_output = None;
+            self.audio = None;
+            return;
+        }
+        if !self.loaded
+            || self.pending_seek.is_some()
+            || self.song_tempo.is_some()
+            || self.trailer_end.is_some()
+            || self.speed != 1.0
+            || self.health.failed()
+            || self.retry_current
+            || self.held_pos.is_some()
+            || !self.sink().is_some_and(|s| s.is_paused() && !s.empty())
+        {
+            self.paused_output = None;
+            return;
+        }
+        self.next_tick = if self.paused_output.is_none() {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(1)
+        };
+        let state = self.paused_output.get_or_insert(PausedOutput::Since(now));
+        match state {
+            PausedOutput::Since(since)
+                if now.saturating_duration_since(*since) >= Duration::from_secs(60) =>
+            {
+                let Some(buf) = self.current_buf.as_ref().filter(|b| b.complete()).cloned() else {
+                    return;
+                };
+                let position = self.pos();
+                let (send, ready) = mpsc::channel();
+                self.paused_output = Some(PausedOutput::Preparing {
+                    gen: self.gen,
+                    position,
+                    ready,
+                });
+                crate::net::playback(move || {
+                    if let Some((decoder, at)) = Self::prepare_seek(buf.reader(), position) {
+                        if at == position {
+                            let _ = send.send(decoder);
+                        }
+                    }
+                });
+            }
+            PausedOutput::Preparing {
+                gen,
+                position,
+                ready,
+            } => match ready.try_recv() {
+                Ok(decoder) => {
+                    let (gen, position) = (*gen, *position);
+                    self.paused_output = None;
+                    if gen == self.gen && self.pos() == position {
+                        self.health.cancel();
+                        self.audio = None;
+                        self.held_pos = Some(position);
+                        self.cued = Some(decoder);
+                        self.song_cue = position;
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.paused_output = Some(PausedOutput::Keep)
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            },
+            _ => {}
+        }
+    }
+
     fn tick(&mut self) {
         self.next_tick = Duration::from_millis(200);
+        self.release_paused_output(Instant::now());
         let head = self.prefetch_target().map(|t| t.id.as_str());
         let stale = self.prefetch.as_ref().is_some_and(|(id, _)| Some(id.as_str()) != head);
         if self.prefetching.as_deref().is_some_and(|id| {
@@ -2887,6 +2982,7 @@ impl Engine {
     // ---------- загрузка ----------
 
     fn start_current(&mut self) {
+        self.paused_output = None;
         self.cancel_seek();
         self.recoveries=0;
         self.health=Default::default();

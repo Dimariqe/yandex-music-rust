@@ -167,6 +167,68 @@ fn trailer_seek_cannot_change_a_full_play_of_the_same_recording() {
     assert_eq!(e.media_seconds, 0.1);
 }
 
+fn paused_mixer() -> Engine {
+    let mut e = tests::test_engine();
+    let mut song = tests::test_song(41);
+    song.user_requested = true;
+    e.current = Some(song);
+    tests::attach_mixer(&mut e);
+    e.play_loaded(pcm_audio(8192, 48_000 * 4));
+    e.cmd(Cmd::Seek(1.25));
+    e
+}
+
+#[test]
+fn a_long_pause_releases_the_output_after_preparing_the_same_audio_position() {
+    let mut e = paused_mixer();
+    let now = Instant::now();
+    e.release_paused_output(now);
+    assert_eq!(e.wake_after(), Some(Duration::from_millis(100)));
+    e.release_paused_output(now + Duration::from_secs(59));
+    assert!(e.sink().unwrap().is_paused() && e.cued.is_none());
+    assert_eq!(e.wake_after(), Some(Duration::from_secs(1)));
+    while e.audio.is_some() {
+        assert!(now.elapsed() < Duration::from_secs(3));
+        e.release_paused_output(now + Duration::from_secs(61));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(e.paused && e.cued.is_some());
+    assert_eq!(e.pos(), 1.25);
+    assert_eq!(e.wake_after(), None);
+    tests::attach_mixer(&mut e);
+    e.cmd(Cmd::Resume);
+    e.sync();
+    assert!(e.sh().playing && e.cued.is_none());
+    assert_eq!(e.song_cue, 1.25);
+    assert!(!e.sink().unwrap().empty());
+}
+
+#[test]
+fn a_delayed_pause_cannot_override_play_seek_or_logout() {
+    for action in 0..3 {
+        let mut e = paused_mixer();
+        let now = Instant::now();
+        e.release_paused_output(now);
+        e.release_paused_output(now + Duration::from_secs(61));
+        assert!(matches!(
+            e.paused_output,
+            Some(PausedOutput::Preparing { .. })
+        ));
+        match action {
+            0 => e.cmd(Cmd::Resume),
+            1 => e.cmd(Cmd::Seek(2.5)),
+            _ => e.cmd(Cmd::Logout),
+        }
+        e.tick();
+        assert!(e.cued.is_none());
+        match action {
+            0 => assert!(e.sh().playing && e.audio.is_some()),
+            1 => assert!(e.paused && e.audio.is_some() && e.pos() == 2.5),
+            _ => assert!(e.paused && e.current_buf.is_none() && e.audio.is_none()),
+        }
+    }
+}
+
 #[test]
 fn changing_device_preserves_the_excerpt_boundary_only_until_the_trailer_finishes() {
     let (tx, rx) = mpsc::channel();
