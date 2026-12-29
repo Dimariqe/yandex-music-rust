@@ -1820,6 +1820,12 @@ thread_local! {
 static AI_REVISION:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 static UPDATE_REVISION:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 
+fn show_update_settings(app: &App<'_>, cfg: &Config) {
+    app.set_check_updates(cfg.check_updates);
+    app.set_updates_available(crate::update::AVAILABLE);
+    app.set_project_repository(crate::update::REPOSITORY.into());
+}
+
 fn start_updates(ui: &AppWindow) {
     if !crate::update::AVAILABLE {
         return;
@@ -2082,9 +2088,7 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
     app.set_discord_on(cfg.discord_enabled);
     app.set_autostart(sys::autostart_enabled());
     app.set_close_to_tray(cfg.close_to_tray);
-    app.set_check_updates(cfg.check_updates);
-    app.set_updates_available(crate::update::AVAILABLE);
-    app.set_project_repository(crate::update::REPOSITORY.into());
+    show_update_settings(&app, &cfg);
     app.set_allow_explicit(cfg.allow_explicit);
     show_playback_rules(&app, &cfg.playback_rules);
     player.send(Cmd::Rules(cfg.playback_rules.clone()));

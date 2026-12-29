@@ -1066,6 +1066,15 @@ mod tests {
     fn matches_the_beat_phase_across_rates_and_stereo_polarity() {
         let out = drums(44_100, 127.0, 0.17);
         let incoming = drums(48_000, 126.0, 0.08);
+        for (edge, bpm) in [(&out, 127.0), (&incoming, 126.0)] {
+            let detected = edge.measured_bpm().unwrap();
+            assert!((detected - bpm).abs() < 1.0, "expected {bpm} BPM, found {detected}");
+            let levels = edge.levels();
+            assert_eq!(levels.len(), 14);
+            assert!(levels.iter().all(|&(rms, bass, mid, high)| {
+                rms > 0.05 && rms.is_finite() && bass > mid && mid > high && high >= 0.0
+            }));
+        }
         let mix = plan(&out, &incoming, 14.0, 14.0, 6).unwrap();
         let beats = (mix.start + 0.08 - 0.17) / (60.0 / 127.0);
         assert!((beats - beats.round()).abs() < 0.06, "start {}", mix.start);

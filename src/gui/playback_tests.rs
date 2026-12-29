@@ -165,7 +165,6 @@ fn windows_wave_renders_continuously_and_accepts_native_mouse_clicks() {
     use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE};
 
-    assert!(crate::update::AVAILABLE, "official Windows build must check for updates");
     let copied = "Проверка буфера — CUPSIZE 🎵";
     crate::sys::copy_text(copied);
     let clipboard = std::process::Command::new("powershell")
@@ -177,6 +176,10 @@ fn windows_wave_renders_continuously_and_accepts_native_mouse_clicks() {
     crate::windows_backend(slint::BackendSelector::new().backend_name("winit".into()), software).select().unwrap();
     let ui = AppWindow::new().unwrap();
     let app = ui.global::<App>();
+    show_update_settings(&app, &Config::default());
+    assert!(app.get_updates_available(), "official Windows build must check for updates");
+    assert!(app.get_check_updates());
+    assert_eq!(app.get_project_repository().as_str(), crate::update::REPOSITORY);
     app.set_motion(false);
     app.set_windows(true);
     app.set_page(Page::Wave);
