@@ -2,7 +2,8 @@ use crate::gui::{App, AppWindow};
 use crate::player::{Cmd, Player};
 use slint::{ComponentHandle, Timer, TimerMode};
 use souvlaki::{
-    MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig, SeekDirection,
+    MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
+    SeekDirection,
 };
 use std::cell::RefCell;
 use std::time::Duration;
@@ -30,47 +31,59 @@ impl Drop for Session {
     }
 }
 
+fn control_error(stage: &str, _error: &souvlaki::Error) {
+    #[cfg(windows)]
+    crate::config::log(format!("{stage} недоступны. Используем медиаклавиши окна"));
+    #[cfg(not(windows))]
+    crate::config::log(format!("{stage}: {_error}"));
+}
+
 pub fn install(
     ui: &AppWindow,
     player: &Player,
     hwnd: Option<*mut std::ffi::c_void>,
 ) -> Option<Timer> {
+    #[cfg(windows)]
+    let hwnd = Some(hwnd.filter(|window| !window.is_null())?);
     let mut controls = MediaControls::new(PlatformConfig {
         dbus_name: env!("CARGO_PKG_NAME"),
         display_name: env!("APP_NAME"),
         hwnd,
     })
-    .map_err(|error| crate::config::log(format!("Пункт управления: {error}")))
+    .inspect_err(|error| control_error("Системные элементы управления", error))
     .ok()?;
     let weak = ui.as_weak();
     let remote_player = player.clone();
-    controls
-        .attach(move |event| {
-            let player = remote_player.clone();
-            let _ = weak.upgrade_in_event_loop(move |ui| {
-                let app = ui.global::<App>();
-                match event {
-                    MediaControlEvent::Toggle => app.invoke_play_pause(),
-                    MediaControlEvent::Play => crate::gui::play_from_controls(false),
-                    MediaControlEvent::Pause | MediaControlEvent::Stop => player.send(Cmd::Pause),
-                    MediaControlEvent::SetVolume(v) if v.is_finite() => app.invoke_set_volume(v.clamp(0.0, 1.0) as f32),
-                    MediaControlEvent::Next => player.send(Cmd::Next),
-                    MediaControlEvent::Previous => player.send(Cmd::Prev),
-                    MediaControlEvent::Seek(direction) => {
-                        player.send(Cmd::SeekBy(relative_time(direction, Duration::from_secs(2))))
-                    }
-                    MediaControlEvent::SeekBy(direction, duration) => {
-                        player.send(Cmd::SeekBy(relative_time(direction, duration)))
-                    }
-                    MediaControlEvent::SetPosition(pos) => {
-                        player.send(Cmd::Seek(pos.0.as_secs_f32()))
-                    }
-                    _ => {}
+    if let Err(error) = controls.attach(move |event| {
+        let player = remote_player.clone();
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            let app = ui.global::<App>();
+            match event {
+                MediaControlEvent::Toggle => app.invoke_play_pause(),
+                MediaControlEvent::Play => crate::gui::play_from_controls(false),
+                MediaControlEvent::Pause | MediaControlEvent::Stop => player.send(Cmd::Pause),
+                MediaControlEvent::SetVolume(v) if v.is_finite() => {
+                    app.invoke_set_volume(v.clamp(0.0, 1.0) as f32)
                 }
-            });
-        })
-        .map_err(|error| crate::config::log(format!("Медиаклавиши: {error}")))
-        .ok()?;
+                MediaControlEvent::Next => player.send(Cmd::Next),
+                MediaControlEvent::Previous => player.send(Cmd::Prev),
+                MediaControlEvent::Seek(direction) => player.send(Cmd::SeekBy(relative_time(
+                    direction,
+                    Duration::from_secs(2),
+                ))),
+                MediaControlEvent::SeekBy(direction, duration) => {
+                    player.send(Cmd::SeekBy(relative_time(direction, duration)))
+                }
+                MediaControlEvent::SetPosition(pos) => player.send(Cmd::Seek(pos.0.as_secs_f32())),
+                _ => {}
+            }
+        });
+    }) {
+        #[cfg(windows)]
+        let _ = controls.detach();
+        control_error("События медиаклавиш", &error);
+        return None;
+    }
 
     let session = RefCell::new(Session {
         controls,
