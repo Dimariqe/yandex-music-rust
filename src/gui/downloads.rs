@@ -1,11 +1,12 @@
 use super::*;
 use crate::downloads::Catalog;
+use crate::player::TrackSequence;
 use std::path::PathBuf;
 
 #[derive(Default)]
 pub(super) struct State {
     catalog: Arc<Catalog>,
-    view: Arc<[Track]>,
+    view: TrackSequence,
     stop: Arc<AtomicBool>,
     revision: u64,
     filters: Option<(SharedString, i32)>,
@@ -24,18 +25,23 @@ fn refresh_keeps_the_same_song_at_the_top_when_the_library_changes() {
             )
         })
         .collect();
+    let later: TrackSequence = tracks[3..].iter().cloned().collect();
+    let tracks = TrackSequence::from(tracks);
     let offset = -5.0 * 56.0 - 8.0;
     assert_eq!(anchored_offset(offset, &tracks, &tracks), offset);
     assert_eq!(
-        anchored_offset(offset, &tracks[3..], &tracks),
+        anchored_offset(offset, &later, &tracks),
         offset - 3.0 * 56.0
     );
     assert_eq!(
-        anchored_offset(offset, &tracks, &tracks[3..]),
+        anchored_offset(offset, &tracks, &later),
         offset + 3.0 * 56.0
     );
-    assert_eq!(anchored_offset(offset, &tracks, &[]), 0.0);
-    assert_eq!(anchored_offset(0.0, &tracks[3..], &tracks), 0.0);
+    assert_eq!(
+        anchored_offset(offset, &tracks, &TrackSequence::default()),
+        0.0
+    );
+    assert_eq!(anchored_offset(0.0, &later, &tracks), 0.0);
 }
 
 fn selected_folder(input: &str) -> Result<String, &'static str> {
@@ -83,7 +89,7 @@ pub(super) fn bind(app: &App<'_>) {
     });
 }
 
-fn anchored_offset(offset: f32, previous: &[Track], next: &[Track]) -> f32 {
+fn anchored_offset(offset: f32, previous: &TrackSequence, next: &TrackSequence) -> f32 {
     const ROW: f32 = 56.0;
     if offset >= 0.0 || !offset.is_finite() || next.is_empty() {
         return 0.0;
@@ -286,7 +292,7 @@ impl Ctx {
         }
     }
 
-    fn show_downloads(&self, revision: u64, tracks: Arc<[Track]>) {
+    fn show_downloads(&self, revision: u64, tracks: TrackSequence) {
         let mut st = self.st.borrow_mut();
         let d = &mut st.downloads;
         if d.revision != revision {
@@ -305,7 +311,7 @@ impl Ctx {
         d.view = tracks.clone();
         drop(st);
         let rows = Rc::new(TrackRows::new(self.player.clone()));
-        rows.replace(tracks);
+        rows.replace_sequence(tracks);
         app.set_download_summary(label.into());
         app.set_downloads(ModelRc::from(rows));
         app.set_download_offset(offset);
@@ -365,17 +371,7 @@ impl Ctx {
             }
             "play" | "all" => {
                 self.st.borrow_mut().trailer = None;
-                self.player.send(Cmd::PlayList {
-                    source: Source::List {
-                        kind: ListKind::Tracks,
-                        id: "local".into(),
-                        title: "Скачанное".into(),
-                    },
-                    tracks,
-                    start: i,
-                    selected: true,
-                    after: After::Loop,
-                });
+                self.player.send(Cmd::PlayDownloads { tracks, start: i });
                 self.start();
             }
             _ => {}

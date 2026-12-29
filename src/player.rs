@@ -135,6 +135,7 @@ pub enum Cmd {
     TrackWave(Track),
     SetWaveFilters { source: Source, finish: WaveFilterResult },
     WaveRoomLeft(String),
+    PlayDownloads { tracks: TrackSequence, start: usize },
     PlayList { source: Source, tracks: Arc<[Track]>, start: usize, selected: bool, after: After },
     /// Перейти к треку из очереди (индекс в `upcoming`).
     Jump(usize),
@@ -201,7 +202,7 @@ impl Player {
     }
 
     pub fn send(&self, c: Cmd) {
-        if matches!(c, Cmd::PlayList { .. } | Cmd::TrackWave(_) | Cmd::Wave(_) | Cmd::Prev | Cmd::Next
+        if matches!(c, Cmd::PlayList { .. } | Cmd::PlayDownloads { .. } | Cmd::TrackWave(_) | Cmd::Wave(_) | Cmd::Prev | Cmd::Next
             | Cmd::Jump(_) | Cmd::Login { .. } | Cmd::Logout | Cmd::PlayPause | Cmd::Pause | Cmd::Dislike | Cmd::SetWaveFilters { .. }) {
             self.select();
         }
@@ -659,7 +660,7 @@ enum End {
 
 struct ListPlay {
     deferred: VecDeque<Track>,
-    all: Arc<[Track]>,
+    all: TrackSequence,
     after: After,
 }
 
@@ -694,6 +695,8 @@ enum PlaybackOutput {
 }
 
 mod output;
+mod sequence;
+pub(crate) use sequence::TrackSequence;
 
 impl PlaybackOutput {
     fn connect(&self, format: &impl rodio::Source<Item=f32>) -> Result<Sink,rodio::PlayError> {
@@ -1613,6 +1616,33 @@ impl Engine {
         }
     }
 
+    fn play_list(&mut self, source: Source, tracks: TrackSequence, start: usize, selected: bool, after: After) {
+        if tracks.is_empty() {
+            return;
+        }
+        if !crate::api::allow_explicit() && tracks.iter().all(|t| t.explicit) {
+            self.error("Здесь только треки 18+. Их можно включить в меню профиля");
+            return;
+        }
+        if !selected && tracks.iter().all(|t| self.rules.blocked_artist(t) || (!crate::api::allow_explicit() && t.explicit)) {
+            self.error("Все треки в этом списке скрыты фильтрами");
+            return;
+        }
+        self.end_current(Some("skip"), true, "other_track");
+        self.clear_queue();
+        let start = start.min(tracks.len() - 1);
+        self.errors_in_row = 0;
+        let wrap = !self.rules.stop_at_end || self.shuffle || self.repeat == Repeat::All;
+        self.tail_indices.extend(start..tracks.len());
+        if wrap {self.tail_indices.extend(0..start);}
+        if self.shuffle {shuffle(&mut self.tail_indices.make_contiguous()[1..]);}
+        self.list = Some(ListPlay { deferred: VecDeque::new(), all: tracks, after });
+        self.fill_window(1,true);
+        self.queue[0].user_requested = selected;
+        self.set_source(source);
+        self.advance(End::Skip);
+    }
+
     fn cmd(&mut self, c: Cmd) {
         match c {
             Cmd::Login { token, account } => {
@@ -1752,31 +1782,11 @@ impl Engine {
                 }
             }
             Cmd::PlayList { source, tracks, start, selected, after } => {
-                if tracks.is_empty() {
-                    return;
-                }
-                // Играть нечего: текущий трек не трогаем, а говорим, почему ничего не включилось.
-                if !crate::api::allow_explicit() && tracks.iter().all(|t| t.explicit) {
-                    self.error("Здесь только треки 18+. Их можно включить в меню профиля");
-                    return;
-                }
-                if !selected && tracks.iter().all(|t| self.rules.blocked_artist(t) || (!crate::api::allow_explicit() && t.explicit)) {
-                    self.error("Все треки в этом списке скрыты фильтрами");
-                    return;
-                }
-                self.end_current(Some("skip"), true, "other_track");
-                self.clear_queue();
-                let start = start.min(tracks.len() - 1);
-                self.errors_in_row = 0;
-                let wrap = !self.rules.stop_at_end || self.shuffle || self.repeat == Repeat::All;
-                self.tail_indices.extend(start..tracks.len());
-                if wrap {self.tail_indices.extend(0..start);}
-                if self.shuffle {shuffle(&mut self.tail_indices.make_contiguous()[1..]);}
-                self.list = Some(ListPlay { deferred: VecDeque::new(), all: tracks, after });
-                self.fill_window(1,true);
-                self.queue[0].user_requested = selected;
-                self.set_source(source);
-                self.advance(End::Skip);
+                self.play_list(source, tracks.into(), start, selected, after);
+            }
+            Cmd::PlayDownloads { tracks, start } => {
+                let source = Source::List { kind: ListKind::Tracks, id: "local".into(), title: "Скачанное".into() };
+                self.play_list(source, tracks.for_playback(), start, true, After::Loop);
             }
             Cmd::Jump(i) => {
                 if i >= self.queue.len() && !self.blocked_list() && i < self.queue.len() + self.tail_indices.len() + self.appended.len() {
@@ -2584,7 +2594,7 @@ impl Engine {
         };
         if duration <= 0.0 || next_duration <= 0.0 || duration - pos > lead || !buf.complete() { return; }
         if !self.shuffle && matches!(self.source, Source::List { kind: ListKind::Album, .. })
-            && self.list.as_ref().is_some_and(|list| list.all.windows(2).any(|pair| pair[0].id == current.id && pair[1].id == next.id)) {
+            && self.list.as_ref().is_some_and(|list| list.all.iter().zip(list.all.iter().skip(1)).any(|(a, b)| a.id == current.id && b.id == next.id)) {
             return;
         }
         let matching = self.mix_probe.as_ref().is_some_and(|p| p.gen == self.gen && p.next == *id && p.seconds == self.crossfade_seconds && p.advanced == crate::crossfade::models::ready());
@@ -3679,6 +3689,32 @@ mod tests {
     }
 
     #[test]
+    fn download_queue_uses_the_visible_order_after_the_view_is_gone() {
+        let mut engine = test_engine();
+        let source: Arc<[Track]> = (1..=4096).map(test_song).collect();
+        let order: Arc<[usize]> = (0..4096).rev().filter(|i| i % 2 == 0).collect();
+        let selected = TrackSequence::ordered(source.clone(), order.clone());
+        engine.cmd(Cmd::PlayDownloads { tracks: selected, start: 5 });
+        assert!(Arc::ptr_eq(&engine.list.as_ref().unwrap().all.source, &source));
+        assert_eq!(engine.current.as_ref().unwrap().id, source[order[5]].id);
+        assert!(engine.queue.len() < 200);
+        assert_eq!(engine.queue.front().unwrap().id, source[order[6]].id);
+        engine.cmd(Cmd::Jump(160));
+        assert_eq!(engine.current.as_ref().unwrap().id, source[order[166]].id);
+        engine.cmd(Cmd::Shuffle(true));
+        engine.cmd(Cmd::Shuffle(false));
+        assert_eq!(engine.queue.front().unwrap().id, source[order[167]].id);
+        let small = TrackSequence::ordered(source.clone(), Arc::from([211, 57, 3002]));
+        engine.cmd(Cmd::PlayDownloads { tracks: small, start: 0 });
+        assert_eq!(engine.current.as_ref().unwrap().id, source[211].id);
+        assert_eq!(engine.list.as_ref().unwrap().all.source.len(), 3);
+        assert_eq!(engine.queue.front().unwrap().id, source[57].id);
+        engine.advance(End::Finished);
+        assert_eq!(engine.current.as_ref().unwrap().id, source[57].id);
+        assert_eq!(engine.queue.front().unwrap().id, source[3002].id);
+    }
+
+    #[test]
     fn likes_queue_continues_beyond_the_eight_preview_rows() {
         let mut e = test_engine();
         let tracks: Arc<[Track]> = (1..=15).map(test_song).collect();
@@ -3686,7 +3722,7 @@ mod tests {
             source: Source::List { kind: ListKind::Likes, id: "likes".into(), title: "Мне нравится".into() },
             tracks:tracks.clone(), start:7, selected:true, after:After::Wave(Source::Wave),
         });
-        assert!(Arc::ptr_eq(&tracks, &e.list.as_ref().unwrap().all));
+        assert!(Arc::ptr_eq(&tracks, &e.list.as_ref().unwrap().all.source));
         assert_eq!(e.current.as_ref().unwrap().id, "8");
         e.advance(End::Finished);
         assert_eq!(e.current.as_ref().unwrap().id, "9");
@@ -3749,7 +3785,7 @@ mod tests {
             source: Source::List { kind: ListKind::Artist, id: "artist".into(), title: "Artist".into() },
             tracks: tracks.clone(), start: 0, selected: true, after: After::Loop,
         });
-        assert!(Arc::ptr_eq(&tracks, &e.list.as_ref().unwrap().all));
+        assert!(Arc::ptr_eq(&tracks, &e.list.as_ref().unwrap().all.source));
         e.cmd(Cmd::Resume);
         assert!(e.can_plan_pair());
         e.cmd(Cmd::PlayPause);

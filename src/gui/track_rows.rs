@@ -1,10 +1,11 @@
 use super::*;
+use crate::player::TrackSequence;
 use slint::{ModelNotify, ModelTracker};
 use std::collections::{BTreeMap, HashSet};
 
 #[derive(Default)]
 struct Rows {
-    tracks: Arc<[Track]>,
+    tracks: TrackSequence,
     search: Vec<String>,
     view: Option<Vec<usize>>,
     cache: BTreeMap<usize, TrackItem>,
@@ -57,6 +58,10 @@ impl TrackRows {
     }
 
     pub fn replace(&self, tracks: Arc<[Track]>) {
+        self.replace_sequence(tracks.into());
+    }
+
+    pub fn replace_sequence(&self, tracks: TrackSequence) {
         *self.rows.borrow_mut() = Rows {
             tracks,
             ..Default::default()

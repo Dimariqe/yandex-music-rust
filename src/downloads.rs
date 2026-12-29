@@ -1,12 +1,13 @@
 use crate::api::Track;
 use crate::audio_decoder::flac32::{self, WideFlac};
+use crate::player::TrackSequence;
 use flac_codec::metadata::{Picture, PictureType, VorbisComment};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 use symphonia::core::{
     io::{MediaSource, MediaSourceStream},
@@ -472,15 +473,16 @@ fn files(root: &Path, stop: &AtomicBool) -> Result<(Vec<FileEntry>, FolderCovers
     Ok((entries, covers, skipped))
 }
 
+fn search_char(c: char) -> char {
+    match c {
+        'ё' => 'е',
+        c if c.is_alphanumeric() => c,
+        _ => ' ',
+    }
+}
+
 fn normalized(text: &str) -> String {
-    text.to_lowercase()
-        .chars()
-        .map(|c| match c {
-            'ё' => 'е',
-            c if c.is_alphanumeric() => c,
-            _ => ' ',
-        })
-        .collect()
+    text.to_lowercase().chars().map(search_char).collect()
 }
 
 #[derive(Clone)]
@@ -489,11 +491,40 @@ struct Details {
     keywords: Arc<str>,
 }
 
+impl Details {
+    fn new(t: &Track, relative: &Path, stamp: Stamp) -> Self {
+        let path = relative.to_string_lossy();
+        let fields = [
+            t.artists.as_str(),
+            t.title.as_str(),
+            t.album_title.as_str(),
+            t.version.as_str(),
+            path.as_ref(),
+        ];
+        let mut words = String::with_capacity(fields.iter().map(|s| s.len() + 1).sum());
+        for field in fields {
+            words.extend(field.to_lowercase().chars().map(search_char));
+            words.push('\0');
+        }
+        Self {
+            stamp,
+            keywords: words.into(),
+        }
+    }
+
+    fn fields(&self) -> (&str, &str, &str) {
+        let mut parts = self.keywords.split('\0');
+        let mut next = || parts.next().unwrap_or_default();
+        (next(), next(), next())
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Catalog {
     pub(crate) root: PathBuf,
     pub(crate) tracks: Arc<[Track]>,
     details: Arc<[Details]>,
+    orders: Arc<[OnceLock<Arc<[usize]>>; 2]>,
     footprint: usize,
     pub(crate) retains_artwork: bool,
     pub(crate) covers: Arc<FolderCovers>,
@@ -574,21 +605,8 @@ impl Catalog {
                     .as_ref()
                     .and_then(|p| p.strip_prefix(&root).ok())
                     .unwrap_or_else(|| Path::new(""));
-                let keywords = normalized(&format!(
-                    "{} {} {} {} {}",
-                    t.artists,
-                    t.title,
-                    t.version,
-                    t.album_title,
-                    relative.display()
-                ));
-                (
-                    t,
-                    Details {
-                        stamp,
-                        keywords: keywords.into(),
-                    },
-                )
+                let detail = Details::new(&t, relative, stamp);
+                (t, detail)
             } else {
                 skipped += 1;
                 continue;
@@ -614,6 +632,7 @@ impl Catalog {
             root,
             tracks: tracks.into(),
             details: details.into(),
+            orders: Default::default(),
             footprint,
             skipped,
             bytes,
@@ -621,38 +640,81 @@ impl Catalog {
     }
 
     pub(crate) fn cacheable(&self, lite: bool) -> bool {
-        self.footprint.saturating_add(self.covers.footprint()) <= if lite { 3 << 20 } else { 12 << 20 }
+        let extra: usize = self
+            .orders
+            .iter()
+            .filter_map(OnceLock::get)
+            .map(|order| std::mem::size_of_val(order.as_ref()))
+            .sum();
+        self.footprint
+            .saturating_add(self.covers.footprint())
+            .saturating_add(extra)
+            <= if lite { 3 << 20 } else { 12 << 20 }
     }
 
-    pub(crate) fn select(&self, query: &str, order: i32) -> Arc<[Track]> {
+    pub(crate) fn select(&self, query: &str, order: i32) -> TrackSequence {
         let query = normalized(query);
         let tokens: Vec<_> = query.split_whitespace().take(32).collect();
-        if tokens.is_empty() && order == 0 {
-            return self.tracks.clone();
+        let cache = match order {
+            1 => Some(&self.orders[0]),
+            2 => Some(&self.orders[1]),
+            _ => None,
+        };
+        let tracks = self.tracks.clone();
+        let matches: Vec<_> = if tokens.is_empty() {
+            Vec::new()
+        } else {
+            self.details
+                .iter()
+                .map(|detail| tokens.iter().all(|word| detail.keywords.contains(word)))
+                .collect()
+        };
+        let count = matches.iter().filter(|&&b| b).count();
+        let full = matches.is_empty() || count == matches.len();
+        if full && cache.is_none() {
+            return tracks.into();
         }
-        let mut tracks: Vec<_> = self
-            .tracks
-            .iter()
-            .zip(self.details.iter())
-            .filter(|(_, detail)| tokens.iter().all(|word| detail.keywords.contains(word)))
-            .map(|(track, _)| track)
-            .collect();
-        match order {
-            1 => tracks.sort_by_cached_key(|t| (normalized(&t.artists), normalized(&t.title))),
-            2 => tracks.sort_by_cached_key(|t| {
+        let indices = 0..tracks.len();
+        if let Some(cache) =
+            cache.filter(|c| full || count >= tracks.len() / 4 || c.get().is_some())
+        {
+            let sorted = cache.get_or_init(|| {
+                let mut all: Vec<_> = indices.collect();
+                self.sort(&mut all, order);
+                all.into()
+            });
+            let order = if full {
+                sorted.clone()
+            } else {
+                sorted.iter().copied().filter(|&i| matches[i]).collect()
+            };
+            return TrackSequence::ordered(tracks, order);
+        }
+        let mut selected: Vec<_> = indices.filter(|&i| matches[i]).collect();
+        if cache.is_some() {
+            self.sort(&mut selected, order);
+        }
+        TrackSequence::ordered(tracks, selected.into())
+    }
+
+    fn sort(&self, indices: &mut [usize], order: i32) {
+        if order == 1 {
+            indices.sort_by_cached_key(|&i| {
+                let (artist, title, _) = self.details[i].fields();
+                (artist, title)
+            });
+        } else {
+            indices.sort_by_cached_key(|&i| {
+                let t = &self.tracks[i];
+                let (_, title, album) = self.details[i].fields();
                 (
-                    t.local
-                        .as_deref()
-                        .and_then(|p| p.parent())
-                        .map(Path::to_owned),
-                    normalized(&t.album_title),
+                    t.local.as_deref().and_then(|p| p.parent()),
+                    album,
                     t.position.unwrap_or(u32::MAX),
-                    normalized(&t.title),
+                    title,
                 )
-            }),
-            _ => {}
+            });
         }
-        tracks.into_iter().cloned().collect()
     }
 }
 
@@ -808,7 +870,7 @@ mod tests {
         assert_eq!(t.position, Some(1));
         assert!(t.duration_ms > 1_000);
         assert_eq!(artwork(&first).unwrap(), b"\x89PNG\r\n\x1a\nabc");
-        assert!(Arc::ptr_eq(&lib.tracks, &lib.select("", 0)));
+        assert!(std::ptr::eq(&lib.tracks[0], &lib.select("", 0)[0]));
         assert_eq!(lib.select("", 1)[0].title, "Белый");
         assert_eq!(lib.select("", 2)[0].title, "Жёлтый");
         assert_eq!(scan(dir.path()).select("желтый", 0)[0].id, t.id);
@@ -816,6 +878,7 @@ mod tests {
             Catalog::scan(dir.path().into(), &lib, &AtomicBool::new(false), |_, _| {}).unwrap();
         assert!(Arc::ptr_eq(&lib.tracks, &warm.tracks));
         assert!(Arc::ptr_eq(&lib.details, &warm.details));
+        assert!(Arc::ptr_eq(&lib.orders, &warm.orders));
         assert!(warm.cacheable(true));
         assert!(Arc::ptr_eq(
             &lib.details[0].keywords,
@@ -826,11 +889,68 @@ mod tests {
         let changed =
             Catalog::scan(dir.path().into(), &warm, &AtomicBool::new(false), |_, _| {}).unwrap();
         assert!(!Arc::ptr_eq(&warm.tracks, &changed.tracks));
+        assert!(!Arc::ptr_eq(&warm.orders, &changed.orders));
+        assert_eq!(changed.select("", 1)[0].title, "Новая запись");
         assert_eq!(changed.skipped, 1);
         assert_eq!(changed.tracks.len(), 1);
         assert_eq!(changed.tracks[0].title, "Новая запись");
         assert_eq!(changed.tracks[0].id, t.id);
         assert_eq!(changed.bytes, first.metadata().unwrap().len());
+    }
+
+    #[test]
+    fn search_tokens_use_delimited_normalized_metadata_even_with_empty_or_unusual_tags() {
+        let stamp = Stamp { bytes: 42, modified: None };
+        let mut t = Track::on_device(
+            "test.flac".into(),
+            "Звёзды — ΜΟΥΣΙΚΟΣ".into(),
+            "Ёлка\0Иван İ".into(),
+        );
+        t.version = "Live '26".into();
+        let detail = Details::new(&t, Path::new("Записи/СЕТ№2.flac"), stamp);
+        assert_eq!(detail.fields(), (
+            normalized(&t.artists).as_str(),
+            normalized(&t.title).as_str(),
+            "",
+        ));
+        let lib = Catalog {
+            tracks: Arc::from([t]),
+            details: Arc::from([detail]),
+            ..Default::default()
+        };
+        for order in [0, 1, 2] {
+            assert_eq!(lib.select("звеЗды Ёлка ИВАН live сет 26 2", order).len(), 1);
+            assert!(lib.select("звездыберег", order).is_empty());
+        }
+    }
+
+    #[test]
+    fn search_and_both_sort_orders_share_the_same_records() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, title) in ["Море", "Берег", "Шум моря", "Север"].iter().enumerate()
+        {
+            std::fs::write(
+                dir.path().join(format!("{i}.mp3")),
+                tagged(title, (i + 1) as u32),
+            )
+            .unwrap();
+        }
+        let lib = scan(dir.path());
+        let by_name = lib.select("группа", 1);
+        let at_sea = lib.select("Мор", 2);
+        assert_eq!(
+            by_name.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(),
+            ["Берег", "Море", "Север", "Шум моря"]
+        );
+        assert_eq!(
+            at_sea.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(),
+            ["Море", "Шум моря"]
+        );
+        assert!(std::ptr::eq(&by_name[1], &at_sea[0]));
+        assert!(std::ptr::eq(&by_name[3], &at_sea[1]));
+        assert!(at_sea.get(at_sea.len()).is_none());
+        assert_eq!(lib.select("Мор", 0).len(), 2);
+        assert!(lib.select("ничего", 1).is_empty());
     }
 
     #[test]
