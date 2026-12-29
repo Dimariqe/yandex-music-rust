@@ -43,13 +43,7 @@ impl Ticket {
     }
 
     pub(super) fn cover(&self, url: &str) -> Option<Vec<u8>> {
-        const MAX: u64 = 8 << 20;
-        let resp = self.open(url).ok()?;
-        if resp.content_length().is_some_and(|n| n > MAX) {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        resp.take(MAX + 1).read_to_end(&mut bytes).ok()?;
-        (bytes.len() as u64 <= MAX && crate::images::valid_cover(&bytes)).then_some(bytes)
+        let bytes = self.load.image(url, 8 << 20).ok()?;
+        crate::images::valid_cover(&bytes).then_some(bytes)
     }
 }

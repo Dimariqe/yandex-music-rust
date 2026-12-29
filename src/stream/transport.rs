@@ -158,6 +158,26 @@ impl Load {
             })
     }
 
+    pub(crate) fn image(&self, url: &str, cap: usize) -> Result<Vec<u8>, String> {
+        let request = Self::client()?.get(url).timeout(STALL);
+        self.wait(async {
+            let mut response = request.send().await.map_err(network_error)?
+                .error_for_status().map_err(network_error)?;
+            let length = response.content_length().unwrap_or_default();
+            if length > cap as u64 {
+                return Err("Слишком большая обложка".into());
+            }
+            let mut bytes = Vec::with_capacity((length as usize).min(256 << 10));
+            while let Some(data) = response.chunk().await.map_err(network_error)? {
+                if data.len() > cap - bytes.len() {
+                    return Err("Слишком большая обложка".into());
+                }
+                bytes.extend_from_slice(&data);
+            }
+            Ok(bytes)
+        })
+    }
+
     pub(crate) fn response(&self, url: &str) -> Result<reqwest::Response, String> {
         let response = self.send(Self::client()?.get(url))?;
         if !response.status().is_success() {

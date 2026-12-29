@@ -3,13 +3,12 @@
 
 use crate::config::log;
 use crate::downloads::{Artwork, FolderCovers};
-use reqwest::blocking::Client;
+use crate::stream::Load;
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
 
 /// Бюджет кэша и размер, до которого он ужимается после ухода со страницы.
 /// В лёгком режиме вдвое меньше: обложки чаще качаются заново, зато памяти меньше.
@@ -23,10 +22,17 @@ struct Request {
     px: u32,
     cancel: bool,
     file: Option<Artwork>,
+    load: Arc<Load>,
 }
 
 type Queue = Arc<(Mutex<Vec<Request>>, Condvar)>;
 type Waiter = (bool, Box<dyn FnOnce(&Image)>);
+
+#[derive(Default)]
+struct Group {
+    load: Arc<Load>,
+    callbacks: Vec<Waiter>,
+}
 
 struct Entry {
     image: Image,
@@ -39,7 +45,7 @@ struct Inner {
     cache: HashMap<String, Entry>,
     bytes: usize,
     tick: u64,
-    waiting: HashMap<String, Vec<Waiter>>,
+    waiting: HashMap<String, Group>,
     files: u64,
     missing: HashSet<String>,
     covers: Arc<FolderCovers>,
@@ -141,10 +147,34 @@ fn decode(bytes: &[u8], px: u32) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
     Some(SharedPixelBuffer::clone_from_slice(img.as_raw(), img.width(), img.height()))
 }
 
-fn worker(http: Client, queue: Queue) {
+impl Request {
+    fn read(&self) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
+        if self.load.cancelled() { return None; }
+        if let Some(file) = &self.file {
+            return file.read(|bytes| decode(bytes, self.px));
+        }
+        let url = self.key.rsplit_once('#')?.0;
+        match self.load.image(url, 12 << 20) {
+            Ok(bytes) if !self.load.cancelled() => decode(&bytes, self.px),
+            Err(error) if !self.load.cancelled() => {
+                log(format!("обложка: {error}"));
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn finish(self, images: &Images, pixels: Option<SharedPixelBuffer<Rgba8Pixel>>) {
+        if !self.load.cancelled() {
+            images.done(self.key, pixels);
+        }
+    }
+}
+
+fn worker(queue: Queue) {
     let mut turns=0u8;
     loop {
-        let Request { key: url, px, file, .. } = {
+        let request = {
             let (lock, cv) = &*queue;
             let mut q = lock.lock().unwrap();
             while q.is_empty() {
@@ -153,46 +183,24 @@ fn worker(http: Client, queue: Queue) {
             turns=turns.wrapping_add(1);
             if turns.is_multiple_of(8) { q.remove(0) } else { q.pop().unwrap() }
         };
-        let buf = match file {
-            Some(file) => file.read(|bytes| decode(bytes, px)),
-            None => fetch_cover(&http, &url, px),
-        };
+        let buf = request.read();
+        if request.load.cancelled() { continue; }
         let _ = slint::invoke_from_event_loop(move || {
             CURRENT.with(|c| {
                 if let Some(images) = c.borrow().as_ref() {
-                    images.done(url, buf);
+                    request.finish(images, buf);
                 }
             })
         });
     }
 }
 
-fn fetch_cover(http: &Client, url: &str, px: u32) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
-    let src = url.rsplit_once('#').map_or(url, |(u, _)| u);
-    http
-            .get(src)
-            .send()
-            .and_then(|r| r.error_for_status())
-            .map_err(|e| log(format!("обложка {url}: {}", crate::config::chain(&e))))
-            .ok()
-            .and_then(|r|{
-                use std::io::Read;
-                const CAP:u64=12<<20;
-                if r.content_length().is_some_and(|n|n>CAP){return None;}
-                let mut bytes=Vec::new();
-                r.take(CAP+1).read_to_end(&mut bytes).ok()?;
-                if bytes.len() as u64>CAP{return None;}
-                decode(&bytes,px)
-            })
-}
-
 impl Images {
     pub fn new(lite: bool) -> Images {
-        let http = Client::builder().timeout(Duration::from_secs(30)).build().expect("http client");
         let queue: Queue = Default::default();
         for i in 0..WORKERS {
-            let (http, queue) = (http.clone(), queue.clone());
-            std::thread::Builder::new().name(format!("img{i}")).spawn(move || worker(http, queue)).expect("img thread");
+            let queue = queue.clone();
+            std::thread::Builder::new().name(format!("img{i}")).spawn(move || worker(queue)).expect("img thread");
         }
         let images = Images { inner: Default::default(), queue, lite: Rc::new(Cell::new(lite)) };
         CURRENT.with(|c| *c.borrow_mut() = Some(images.clone()));
@@ -247,8 +255,10 @@ impl Images {
             f(&image);
             return;
         }
-        let first = !inner.waiting.contains_key(url);
-        inner.waiting.entry(url.to_string()).or_default().push((cancellable,Box::new(f)));
+        let group = inner.waiting.entry(key.clone()).or_default();
+        let first = group.callbacks.is_empty();
+        group.callbacks.push((cancellable, Box::new(f)));
+        let load = group.load.clone();
         drop(inner);
         let (lock,cv)=&*self.queue;
         if first {
@@ -262,25 +272,23 @@ impl Images {
                     return;
                 }
             }
-            queue.push(Request { key: url.to_string(), px, cancel: cancellable, file });
+            queue.push(Request { key, px, cancel: cancellable, file, load });
             cv.notify_one();
         } else if !cancellable {
             if let Some(entry)=lock.lock().unwrap().iter_mut().find(|e|e.key==url){entry.cancel=false;}
         }
     }
 
-    /// Убрать из очереди отменяемые запросы, которые ещё не начали качать (ушли со страницы).
     pub fn cancel_pending(&self) {
-        let (lock, _) = &*self.queue;
-        let mut q = lock.lock().unwrap();
-        let dropped: Vec<String> = q.iter().filter(|e| e.cancel).map(|e| e.key.clone()).collect();
-        q.retain(|e| !e.cancel);
-        drop(q);
-        let mut inner = self.inner.borrow_mut();
-        for group in inner.waiting.values_mut(){group.retain(|(cancel,_)| !cancel);}
-        for u in dropped {
-            inner.waiting.remove(&u);
-        }
+        self.inner.borrow_mut().waiting.retain(|_, group| {
+            group.callbacks.retain(|(cancel, _)| !cancel);
+            if group.callbacks.is_empty() {
+                group.load.cancel();
+                return false;
+            }
+            true
+        });
+        self.queue.0.lock().unwrap().retain(|r| !r.load.cancelled());
     }
 
     pub fn set_library(&self, catalog: &crate::downloads::Catalog) {
@@ -328,7 +336,7 @@ impl Images {
 
     fn done(&self, url: String, buf: Option<SharedPixelBuffer<Rgba8Pixel>>) {
         let mut inner = self.inner.borrow_mut();
-        let Some(waiters) = inner.waiting.remove(&url) else { return };
+        let Some(Group { callbacks: waiters, .. }) = inner.waiting.remove(&url) else { return };
         if waiters.is_empty() {
             return;
         }
@@ -365,6 +373,54 @@ impl Images {
             w(&image);
         }
     }
+}
+
+#[test]
+fn leaving_a_page_releases_inflight_artwork_and_allows_the_same_url_again() {
+    use std::io::{BufRead, Read, Write};
+    use std::time::Duration;
+    use std::{net::TcpListener, sync::mpsc};
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/cover", server.local_addr().unwrap());
+    let images = Images { inner: Default::default(), queue: Default::default(), lite: Default::default() };
+    let (ready, seen) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let (mut client, _) = server.accept().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        for header in std::io::BufReader::new(&mut client).lines() {
+            let header = header.unwrap();
+            assert!(!header.to_ascii_lowercase().starts_with("authorization:"));
+            if header.is_empty() { break; }
+        }
+        client.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8192\r\nConnection: close\r\n\r\n1234").unwrap();
+        ready.send(()).unwrap();
+        client.read(&mut [0u8])
+    });
+    let pop = || images.queue.0.lock().unwrap().pop().unwrap();
+    images.get_cancellable(&url, 96, |_| panic!("old cover"));
+    let first = pop();
+    let reader = std::thread::spawn(move || {
+        assert!(first.read().is_none());
+        first
+    });
+    seen.recv_timeout(Duration::from_secs(4)).unwrap();
+    images.cancel_pending();
+    let got = Rc::new(Cell::new(false));
+    let done = got.clone();
+    images.get(&url, 96, move |_| done.set(true));
+    let closed = worker.join().unwrap();
+    let obsolete = reader.join().unwrap();
+    match closed {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("cover socket is still active: {other:?}"),
+    }
+    let next = pop();
+    assert_eq!(obsolete.key, next.key);
+    obsolete.finish(&images, Some(SharedPixelBuffer::new(48, 48)));
+    assert!(!got.get());
+    next.finish(&images, Some(SharedPixelBuffer::new(96, 96)));
+    assert!(got.get());
 }
 
 #[test]
@@ -438,7 +494,7 @@ fn refreshing_disk_artwork_preserves_online_covers_and_rejects_stale_bytes() {
     assert_ne!(old, new);
     images.done(old, Some(SharedPixelBuffer::new(40, 40)));
     assert!(images.inner.borrow().cache.is_empty());
-    assert_eq!(images.inner.borrow().waiting[&new].len(), 1);
+    assert_eq!(images.inner.borrow().waiting[&new].callbacks.len(), 1);
     images.done(new, Some(SharedPixelBuffer::new(40, 40)));
     images.get("cover", 30, |_| {});
     images.done("cover#30".into(), Some(SharedPixelBuffer::new(30, 30)));
@@ -485,7 +541,7 @@ fn shared_cover_keeps_persistent_subscribers_in_either_order(){
         a.get_cancellable("old",80,|_|{});
         a.cancel_pending();
         assert_eq!(a.queue.0.lock().unwrap().len(),1);
-        assert_eq!(a.inner.borrow().waiting["cover#80"].len(),1);
+        assert_eq!(a.inner.borrow().waiting["cover#80"].callbacks.len(),1);
         assert!(!a.inner.borrow().waiting.contains_key("old#80"));
     }
 }
