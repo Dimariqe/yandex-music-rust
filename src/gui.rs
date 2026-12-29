@@ -4844,6 +4844,14 @@ impl Ctx {
     // ---------- настройки звука ----------
 
     fn apply_eq(&self) {
+        self.sync_eq();
+        self.eq_save
+            .start(TimerMode::SingleShot, Duration::from_millis(300), || {
+                with_ctx(|ctx| ctx.st.borrow().cfg.save())
+            });
+    }
+
+    fn sync_eq(&self) {
         let ui = self.ui();
         let app = ui.global::<App>();
         let st = self.st.borrow();
@@ -4867,7 +4875,6 @@ impl Ctx {
         app.set_eq_q(update(app.get_eq_q(), &c.eq_q));
         app.set_quality(c.quality as i32);
         crate::api::QUALITY.store(c.quality, std::sync::atomic::Ordering::Relaxed);
-        self.eq_save.start(TimerMode::SingleShot, Duration::from_millis(300), || with_ctx(|ctx| ctx.st.borrow().cfg.save()));
     }
 }
 
@@ -5368,7 +5375,11 @@ fn register_extra(app: &App) {
 
     app.on_set_quality(|q| {
         with_ctx(|c| {
-            c.st.borrow_mut().cfg.quality = q.clamp(0, 2) as u8;
+            let next = q.clamp(0, 2) as u8;
+            if c.st.borrow().cfg.quality == next {
+                return;
+            }
+            c.st.borrow_mut().cfg.quality = next;
             c.apply_eq();
         })
     });
@@ -5383,9 +5394,18 @@ fn register_extra(app: &App) {
         with_ctx(|c| {
             {
                 let mut st = c.st.borrow_mut();
-                if let Some(g) = st.cfg.eq_gains.get_mut(i.max(0) as usize) {
-                    *g = (v * 2.0).round() / 2.0;
+                let Ok(i) = usize::try_from(i) else { return };
+                let Some(g) = st.cfg.eq_gains.get_mut(i) else {
+                    return;
+                };
+                if !v.is_finite() {
+                    return;
                 }
+                let next = (v.clamp(-12.0, 12.0) * 2.0).round() / 2.0;
+                if *g == next {
+                    return;
+                }
+                *g = next;
                 st.cfg.eq_preset = 0;
             }
             c.apply_eq();
@@ -5397,8 +5417,16 @@ fn register_extra(app: &App) {
             if i >= 10 { return; }
             {
                 let mut st = c.st.borrow_mut();
-                st.cfg.eq_frequencies[i] = freq.round().clamp(20.0, 20_000.0);
-                st.cfg.eq_q[i] = (q.clamp(0.3, 8.0) * 100.0).round() / 100.0;
+                if !freq.is_finite() || !q.is_finite() {
+                    return;
+                }
+                let freq = freq.round().clamp(20.0, 20_000.0);
+                let q = (q.clamp(0.3, 8.0) * 100.0).round() / 100.0;
+                if st.cfg.eq_frequencies[i] == freq && st.cfg.eq_q[i] == q {
+                    return;
+                }
+                st.cfg.eq_frequencies[i] = freq;
+                st.cfg.eq_q[i] = q;
                 st.cfg.eq_preset = 0;
             }
             c.apply_eq();
@@ -5410,6 +5438,12 @@ fn register_extra(app: &App) {
             if i >= 10 { return; }
             {
                 let mut st = c.st.borrow_mut();
+                if st.cfg.eq_frequencies[i] == crate::eq::FREQS[i]
+                    && st.cfg.eq_q[i] == crate::eq::DEFAULT_Q
+                    && st.cfg.eq_gains[i] == 0.0
+                {
+                    return;
+                }
                 st.cfg.eq_frequencies[i] = crate::eq::FREQS[i];
                 st.cfg.eq_q[i] = crate::eq::DEFAULT_Q;
                 st.cfg.eq_gains[i] = 0.0;
@@ -5420,13 +5454,23 @@ fn register_extra(app: &App) {
     });
     app.on_eq_set_preamp(|v| {
         with_ctx(|c| {
-            c.st.borrow_mut().cfg.eq_preamp = (v * 20.0).round() / 20.0;
+            if !v.is_finite() {
+                return;
+            }
+            let next = (v.clamp(0.5, 1.5) * 20.0).round() / 20.0;
+            if c.st.borrow().cfg.eq_preamp == next {
+                return;
+            }
+            c.st.borrow_mut().cfg.eq_preamp = next;
             c.apply_eq();
         })
     });
     app.on_eq_select_preset(|i| {
         with_ctx(|c| {
-            let i = (i.max(0) as usize).min(crate::eq::PRESETS.len() - 1);
+            let Ok(i) = usize::try_from(i) else { return };
+            if i >= crate::eq::PRESETS.len() {
+                return;
+            }
             {
                 let mut st = c.st.borrow_mut();
                 st.cfg.eq_preset = i;
@@ -5495,5 +5539,5 @@ fn register_extra(app: &App) {
     app.set_eq_presets(ModelRc::from(Rc::new(VecModel::from(
         crate::eq::PRESETS.iter().map(|p| SharedString::from(p.0)).collect::<Vec<_>>(),
     ))));
-    with_ctx(|c| c.apply_eq());
+    with_ctx(|c| c.sync_eq());
 }

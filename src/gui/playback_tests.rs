@@ -783,6 +783,45 @@ fn view_track(id: usize) -> Track {
 }
 
 #[test]
+fn unchanged_equalizer_controls_keep_the_preset_and_skip_writes() {
+    let (ctx, ui, _, _) = test_view(Api::new(""));
+    let app = ui.global::<App>();
+    assert!(!ctx.eq_save.running());
+    app.invoke_eq_toggle();
+    app.invoke_eq_select_preset(3);
+    assert!(ctx.eq_save.running());
+    ctx.eq_save.stop();
+    let first = app.get_eq_gains().row_data(0).unwrap();
+    let freq = app.get_eq_frequencies().row_data(0).unwrap();
+    let q = app.get_eq_q().row_data(0).unwrap();
+    for _ in 0..20 {
+        app.invoke_eq_set_band(0, first + 0.12);
+        app.invoke_eq_shape(0, freq + 0.1, q);
+        app.invoke_eq_set_preamp(1.01);
+    }
+    app.invoke_eq_set_band(-1, 9.0);
+    app.invoke_eq_set_band(10, -5.0);
+    app.invoke_eq_set_band(0, f32::NAN);
+    app.invoke_eq_shape(0, f32::INFINITY, 0.6);
+    app.invoke_eq_select_preset(-1);
+    app.invoke_eq_set_preamp(f32::NAN);
+    assert_eq!(app.get_eq_gains().row_data(0), Some(first));
+    assert_eq!(app.get_eq_preset(), 3);
+    assert_eq!(app.get_eq_preamp(), 1.0);
+    assert!(!ctx.eq_save.running());
+    app.invoke_eq_set_band(0, 40.0);
+    app.invoke_eq_shape(0, 12.0, 80.0);
+    app.invoke_eq_set_preamp(3.0);
+    assert_eq!(app.get_eq_gains().row_data(0), Some(12.0));
+    assert_eq!(app.get_eq_frequencies().row_data(0), Some(20.0));
+    assert_eq!(app.get_eq_q().row_data(0), Some(8.0));
+    assert_eq!(app.get_eq_preset(), 0);
+    assert_eq!(app.get_eq_preamp(), 1.5);
+    assert!(ctx.eq_save.running());
+    ctx.eq_save.stop();
+}
+
+#[test]
 fn closing_the_window_releases_the_network_owner_before_thread_teardown() {
     let (ctx, ui, net, _) = test_view(Api::new(""));
     let owner = Rc::downgrade(&ctx);

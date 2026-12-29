@@ -257,8 +257,30 @@ impl Config {
     pub fn load_settings() -> Self {
         std::fs::read_to_string(dir().join("config.json"))
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| Self::parse_settings(&s).ok())
             .unwrap_or_default()
+    }
+
+    fn parse_settings(data: &str) -> serde_json::Result<Self> {
+        let mut cfg: Self = serde_json::from_str(data)?;
+        cfg.volume = if cfg.volume.is_finite() {
+            cfg.volume.clamp(0.0, 1.0)
+        } else {
+            Self::default().volume
+        };
+        if cfg.quality > 2 {
+            cfg.quality = Self::default().quality;
+        }
+        if cfg.eq_preset >= crate::eq::PRESETS.len() {
+            cfg.eq_preset = 0;
+        }
+        crate::eq::normalize(
+            &mut cfg.eq_preamp,
+            &mut cfg.eq_gains,
+            &mut cfg.eq_frequencies,
+            &mut cfg.eq_q,
+        );
+        Ok(cfg)
     }
 
     #[cfg(target_os = "macos")]
@@ -512,6 +534,37 @@ mod tests {
         assert!(!cfg.start_star_prompt(700000));
         assert!(!cfg.star_prompt_due(3000000));
         assert!(!cfg.crossfade);
+    }
+
+    #[test]
+    fn extreme_equalizer_values_do_not_erase_other_settings_on_the_next_save() {
+        let cfg = Config::parse_settings(
+            r#"{
+            "close_to_tray":true,"discord_enabled":false,"volume":0.73,
+            "eq_on":true,"eq_preset":500,"eq_preamp":1e100,"quality":244,
+            "eq_gains":[-40,15,0,-0.5,2,1.3,1e100,2,-2,4.5],
+            "eq_frequencies":[0,1e100,310,600,1000,3000,6000,12000,14000,24000],
+            "eq_q":[0,8.5,1.7,1.4,-1e100,2.4,1.3,1.1,2.1,3.8]
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.eq_preamp, 1.0);
+        assert_eq!(
+            cfg.eq_gains,
+            [-12.0, 12.0, 0.0, -0.5, 2.0, 1.3, 0.0, 2.0, -2.0, 4.5]
+        );
+        assert_eq!(cfg.eq_frequencies[0], 20.0);
+        assert_eq!(cfg.eq_frequencies[1], crate::eq::FREQS[1]);
+        assert_eq!(cfg.eq_frequencies[9], 20000.0);
+        assert_eq!(cfg.eq_q[0], 0.3);
+        assert_eq!(cfg.eq_q[1], 8.0);
+        assert_eq!(cfg.eq_q[4], crate::eq::DEFAULT_Q);
+        assert_eq!(cfg.eq_preset, 0);
+        assert_eq!(cfg.quality, Config::default().quality);
+        let restored = Config::parse_settings(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(restored.close_to_tray && !restored.discord_enabled && restored.eq_on);
+        assert_eq!(restored.volume, 0.73);
+        assert_eq!(restored.eq_gains, cfg.eq_gains);
     }
 
     #[test]
