@@ -232,7 +232,7 @@ pub enum Cmd {
 enum Msg {
     Shutdown,
     Cmd(Cmd),
-    Likes(u64, Res<Vec<String>>),
+    Likes(u64, Res<HashSet<String>>),
     LikeSaved { session: u64, track: Track, liked: bool, result: Res<()> },
     Batch { res: Res<Batch>, feedbacks: Vec<serde_json::Value>, replace: bool, gen: u64 },
     WaveFilters { source: Source, res: Res<Batch>, gen: u64, finish: WaveFilterResult },
@@ -959,6 +959,7 @@ struct Engine {
     batch_gen: u64,
     retry_at: Option<WaveRetry>,
     refresh_pending: bool,
+    likes_request: Pending,
     batch_request: Pending,
     filter_request: Pending,
     last_wave_choice: Option<Instant>,
@@ -1056,6 +1057,7 @@ impl Engine {
             batch_gen: 0,
             retry_at: None,
             refresh_pending: false,
+            likes_request: Pending::default(),
             batch_request: Pending::default(),
             filter_request: Pending::default(),
             last_wave_choice: None,
@@ -1620,6 +1622,7 @@ impl Engine {
     fn reset_account(&mut self) {
         self.reset();
         self.account_generation += 1;
+        self.likes_request.cancel();
         self.removed_likes = Default::default();
         self.pending_likes = Default::default();
         self.sh().like_notice = None;
@@ -1938,7 +1941,7 @@ impl Engine {
             Msg::Likes(session, res) => {
                 if session != self.account_generation { return; }
                 match res {
-                    Ok(ids) => self.merge_likes(ids),
+                    Ok(ids) => self.install_likes(ids),
                     Err(e) => log(format!("likes: {e}")),
                 }
             }
@@ -2090,11 +2093,7 @@ impl Engine {
                     self.feedback("radioStarted", None, None);
                     self.fetch_batch();
                 }
-                let tx = self.tx.clone();
-                let session = self.account_generation;
-                thread::spawn(move || {
-                    let _ = tx.send(Msg::Likes(session, api.liked_ids(&account.uid)));
-                });
+                self.load_likes(api);
             }
             Cmd::Logout => {
                 self.reset_account();
@@ -2380,6 +2379,34 @@ impl Engine {
                 }
             }
         }
+    }
+
+    fn load_likes(&mut self, api: Api) {
+        let tx = self.tx.clone();
+        let session = self.account_generation;
+        let load = self.likes_request.begin();
+        let uid = self.uid.clone();
+        thread::spawn(move || {
+            let result = api
+                .liked_ids(&uid, &load)
+                .map(|ids| ids.into_iter().collect());
+            if !load.cancelled() {
+                let _ = tx.send(Msg::Likes(session, result));
+            }
+        });
+    }
+
+    fn install_likes(&self, mut ids: HashSet<String>) {
+        for id in self.removed_likes.iter().chain(self.pending_likes.keys()) {
+            ids.remove(id);
+        }
+        let current = self.likes.lock().unwrap().clone();
+        if ids.is_subset(&current) {
+            return;
+        }
+        ids.extend(current.iter().cloned());
+        *self.likes.lock().unwrap() = Arc::new(ids);
+        self.sh().likes_revision += 1;
     }
 
     fn merge_likes(&self, ids: Vec<String>) {
@@ -3786,6 +3813,43 @@ mod tests {
         }
         assert_eq!(e.current.as_ref().unwrap().id, "21");
         assert!(e.sh().error.is_none());
+    }
+
+    #[test]
+    fn logout_cancels_the_initial_track_index_without_touching_a_new_account() {
+        let server = crate::test_server::Server::new();
+        let (tx, rx) = mpsc::channel();
+        let mut engine = test_engine();
+        engine.tx = tx;
+        engine.uid = "12".into();
+        engine.load_likes(server.api());
+        let stale = server.request();
+        assert_eq!(stale.path, "/users/12/likes/tracks");
+        engine.cmd(Cmd::Logout);
+        stale.expect_closed();
+        engine.uid = "13".into();
+        engine.load_likes(server.api());
+        let fresh = server.request();
+        assert_eq!(fresh.path, "/users/13/likes/tracks");
+        engine.set_liked("7", true);
+        engine.removed_likes.insert("2".into());
+        engine.pending_likes.insert(
+            "3".into(),
+            PendingLike {
+                initial: true,
+                feedback: None,
+            },
+        );
+        fresh.respond(200,r#"{"result":{"library":{"tracks":[{"id":2},{"id":"3"},{"id":4},{"id":"4"},null,{"id":null}]}}}"#);
+        engine.handle(rx.recv_timeout(Duration::from_secs(8)).unwrap());
+        assert_eq!(
+            **engine.likes.lock().unwrap(),
+            HashSet::from(["4".into(), "7".into()])
+        );
+        let revision = engine.sh().likes_revision;
+        engine.install_likes(["4".into()].into());
+        assert_eq!(engine.sh().likes_revision, revision);
+        server.assert_idle();
     }
 
     #[test]
@@ -5238,10 +5302,10 @@ mod tests {
         assert!(e.sh().like_notice.is_none());
         e.pending_likes.insert("2".into(), PendingLike { initial: true, feedback: None });
         e.handle(Msg::LikeSaved { session, track:test_song(2), liked:false, result:Ok(()) });
-        e.handle(Msg::Likes(session, Ok(vec!["2".into(), "3".into()])));
+        e.handle(Msg::Likes(session, Ok(["2".into(), "3".into()].into())));
         assert_eq!(**e.likes.lock().unwrap(), HashSet::from(["3".into()]));
         e.cmd(Cmd::Logout);
-        e.handle(Msg::Likes(session, Ok(vec!["1".into()])));
+        e.handle(Msg::Likes(session, Ok(["1".into()].into())));
         e.handle(Msg::LikeSaved { session, track:test_song(4), liked:false, result:Err("offline".into()) });
         assert!(e.likes.lock().unwrap().is_empty());
         assert!(e.sh().like_notice.is_none());

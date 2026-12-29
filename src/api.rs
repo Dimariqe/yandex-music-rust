@@ -439,6 +439,11 @@ fn playlist_entry_track(item: &Value, mut track: Track, revision: Option<u64>, i
     track
 }
 
+#[derive(serde::Deserialize)]
+struct FavoriteId {
+    id: Option<Value>,
+}
+
 const TRACK_BATCH: usize = 250;
 
 fn fill_tracks(
@@ -2328,30 +2333,61 @@ impl Api {
         })
     }
 
+    async fn favorites<T: serde::de::DeserializeOwned>(&self, uid: &str, kind: &str) -> Res<T> {
+        #[derive(serde::Deserialize)]
+        struct Answer<T> {
+            result: T,
+        }
+        let request = self.req(Method::GET, &format!("/users/{uid}/likes/{kind}"));
+        let (status, text) = Load::get_text(request, 64 << 20).await?;
+        if !status.is_success() {
+            Self::parse_result(status, &text)?;
+        }
+        serde_json::from_str::<Answer<T>>(&text)
+            .map(|v| v.result)
+            .map_err(|error| error.to_string())
+    }
+
     /// Понравившиеся плейлисты как цели: playlist:UID:KIND.
     async fn liked_playlist_keys(&self, uid: &str) -> Res<Vec<String>> {
-        let v = self
-            .get_result(&format!("/users/{uid}/likes/playlists"), 32 << 20)
-            .await?;
-        Ok(v.as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| {
-                        let p = x.get("playlist")?;
-                        Some(format!("playlist:{}:{}", s(p.get("uid")).or_else(|| s(p.pointer("/owner/uid")))?, s(p.get("kind"))?))
-                    })
-                    .collect()
+        #[derive(serde::Deserialize)]
+        struct Row {
+            playlist: Option<List>,
+        }
+        #[derive(serde::Deserialize)]
+        struct List {
+            uid: Option<Value>,
+            kind: Option<Value>,
+            owner: Option<Owner>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Owner {
+            uid: Option<Value>,
+        }
+        let rows: Vec<Option<Row>> = self.favorites(uid, "playlists").await?;
+        Ok(rows
+            .into_iter()
+            .flatten()
+            .filter_map(|row| {
+                let item = row.playlist?;
+                let uid = s(item.uid.as_ref()).or_else(|| s(item.owner.as_ref()?.uid.as_ref()))?;
+                Some(format!("playlist:{uid}:{}", s(item.kind.as_ref())?))
             })
-            .unwrap_or_default())
+            .collect())
     }
 
     async fn liked_album_ids(&self, uid: &str) -> Res<Vec<String>> {
-        let v = self
-            .get_result(&format!("/users/{uid}/likes/albums"), 32 << 20)
-            .await?;
-        Ok(v.as_array()
-            .map(|a| a.iter().filter_map(|x| s(x.get("id"))).collect())
-            .unwrap_or_default())
+        #[derive(serde::Deserialize)]
+        struct Row {
+            id: Option<Value>,
+            album: Option<FavoriteId>,
+        }
+        let rows: Vec<Option<Row>> = self.favorites(uid, "albums").await?;
+        Ok(rows
+            .into_iter()
+            .flatten()
+            .filter_map(|item| s(item.id.as_ref()).or_else(|| s(item.album.as_ref()?.id.as_ref())))
+            .collect())
     }
 
     pub fn wheel(&self, load: &Load) -> Res<Vec<WheelItem>> {
@@ -2616,16 +2652,27 @@ impl Api {
 
     // ---------- лайки ----------
 
-    pub fn liked_ids(&self, uid: &str) -> Res<Vec<String>> {
-        let v = self.get(&format!("/users/{uid}/likes/tracks"), &[])?;
-        Ok(v.pointer("/library/tracks")
-            .and_then(|t| t.as_array())
-            .map(|a| a.iter().filter_map(|x| s(x.get("id"))).collect())
-            .unwrap_or_default())
+    pub fn liked_ids(&self, uid: &str, load: &Load) -> Res<Vec<String>> {
+        #[derive(serde::Deserialize)]
+        struct Likes {
+            library: Library,
+        }
+        #[derive(serde::Deserialize)]
+        struct Library {
+            tracks: Vec<Option<FavoriteId>>,
+        }
+        let data: Likes = load.wait(self.favorites(uid, "tracks"))?;
+        Ok(data
+            .library
+            .tracks
+            .into_iter()
+            .flatten()
+            .filter_map(|item| s(item.id.as_ref()))
+            .collect())
     }
 
-    pub fn liked_tracks(&self, uid: &str) -> Res<Vec<Track>> {
-        let ids = self.liked_ids(uid)?;
+    pub fn liked_tracks(&self, uid: &str, load: &Load) -> Res<Vec<Track>> {
+        let ids = self.liked_ids(uid, load)?;
         let enabled = crate::anticensor::enabled();
         ordered_likes(&ids, enabled, |chunk| self.track_page(chunk, enabled))
     }
@@ -3023,6 +3070,35 @@ let mp3 = || arr.iter().filter(|x| x.get("codec").and_then(|c| c.as_str()) == So
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_like_rows_decode_only_their_ids_in_server_order() {
+        let server = crate::test_server::Server::new();
+        let api = server.api();
+        let reader = std::thread::spawn(move || {
+            let load = Load::default();
+            let tracks = api.liked_ids("42", &load).unwrap();
+            let albums = load.wait(api.liked_album_ids("42")).unwrap();
+            let playlists = load.wait(api.liked_playlist_keys("42")).unwrap();
+            let error = api.liked_ids("42", &load).unwrap_err();
+            (tracks, albums, playlists, error)
+        });
+        server.request().respond(200,r#"{"result":{"library":{"tracks":[{"id":"1000"},{"id":7,"nested":[[1,2],null]},{"id":1000},null,{"id":false},{}]}}}"#);
+        server.request().respond(
+            200,
+            r#"{"result":[{"id":7},{"album":{"id":"9"}},null,{"id":"10","album":{"id":11}}]}"#,
+        );
+        server.request().respond(200,r#"{"result":[{"playlist":{"uid":"88","kind":7,"owner":{"uid":17}}},null,{"playlist":{"owner":{"uid":32},"kind":"5"}},{"playlist":{"uid":8}},{}]}"#);
+        server
+            .request()
+            .respond(403, r#"{"error":{"name":"denied"}}"#);
+        let (tracks, albums, playlists, error) = reader.join().unwrap();
+        assert_eq!(tracks, ["1000", "7", "1000"]);
+        assert_eq!(albums, ["7", "9", "10"]);
+        assert_eq!(playlists, ["playlist:88:7", "playlist:32:5"]);
+        assert!(error.contains("403"));
+        server.assert_idle();
+    }
 
     #[test]
     fn favorite_artist_pages_count_raw_rows_and_stop_on_a_repeated_page() {

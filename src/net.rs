@@ -195,18 +195,20 @@ fn fetch(
                 })
             })
         }
-        "likes" => api.liked_tracks(uid).map(|tracks| {
-            Data::List(ListData {
-                kind: ListKind::Likes,
-                title: "Мне нравится".into(),
-                covers: api.likes_cover(uid).into_iter().collect(),
-                tracks: tracks.into(),
-                familiar_albums: Vec::new(),
-                playlist: None,
-                album: None,
-                artist: None,
-            })
-        }),
+        "likes" => api
+            .liked_tracks(uid, load.ok_or("Нет запроса избранного")?)
+            .map(|tracks| {
+                Data::List(ListData {
+                    kind: ListKind::Likes,
+                    title: "Мне нравится".into(),
+                    covers: api.likes_cover(uid).into_iter().collect(),
+                    tracks: tracks.into(),
+                    familiar_albums: Vec::new(),
+                    playlist: None,
+                    album: None,
+                    artist: None,
+                })
+            }),
         "artist-tracks" | "familiar" => {
             let info = api.get_raw(&format!("/artists/{arg}/info"))?;
             let a = info.get("artist").and_then(crate::api::parse_artist).ok_or("нет данных об исполнителе")?;
@@ -426,7 +428,7 @@ impl Net {
     }
 
     fn request(key: &str) -> Option<Arc<Load>> {
-        (key == "collection"
+        (matches!(key, "collection" | "likes")
             || matches!(
                 key.split_once(':'),
                 Some(("search" | "lyrics" | "playlist" | "lblock" | "skeleton", _))
