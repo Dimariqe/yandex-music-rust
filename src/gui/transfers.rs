@@ -33,17 +33,92 @@ enum Origin {
     Lossless,
 }
 
+#[derive(Default)]
+struct Ticket {
+    stopped: AtomicBool,
+    files: std::sync::Mutex<Vec<TempPath>>,
+}
+
+impl Ticket {
+    fn cancelled(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn cancel(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.files.lock().unwrap().clear();
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.cancelled() {
+            return Err("Скачивание остановлено".into());
+        }
+        Ok(())
+    }
+
+    fn stage(&self, dir: &Path) -> Result<(std::fs::File, Part<'_>), String> {
+        let mut files = self.files.lock().unwrap();
+        self.check()?;
+        let (file, temp) = NamedTempFile::new_in(dir)
+            .map_err(|e| format!("Нет доступа к папке: {e}"))?
+            .into_parts();
+        let path = temp.to_path_buf();
+        files.push(temp);
+        Ok((file, Part { owner: self, path }))
+    }
+}
+
+struct Part<'a> {
+    owner: &'a Ticket,
+    path: PathBuf,
+}
+
+impl Part<'_> {
+    fn take(&self, files: &mut Vec<TempPath>) -> Option<TempPath> {
+        let i = files
+            .iter()
+            .position(|f| f.as_os_str() == self.path.as_os_str())?;
+        Some(files.swap_remove(i))
+    }
+
+    fn publish(self, path: PathBuf) -> Result<PathBuf, String> {
+        self.owner.check()?;
+        if !valid_file(&self.path) {
+            return Err("Не удалось прочитать аудиофайл".into());
+        }
+        let result = {
+            let mut files = self.owner.files.lock().unwrap();
+            self.owner.check()?;
+            let temp = self.take(&mut files).ok_or("Скачивание остановлено")?;
+            temp.persist_noclobber(&path)
+        };
+        match result {
+            Ok(()) => Ok(path),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists && valid_file(&path) => {
+                Ok(path)
+            }
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+                Err("По этому пути уже есть другой файл. Проверьте папку".into())
+            }
+            Err(e) => Err(format!("Не удалось сохранить файл: {}", e.error)),
+        }
+    }
+}
+
+impl Drop for Part<'_> {
+    fn drop(&mut self) {
+        self.take(&mut self.owner.files.lock().unwrap());
+    }
+}
+
 struct Progress<'a> {
-    stop: &'a AtomicBool,
+    stop: &'a Ticket,
     report: &'a mut dyn FnMut(f32),
 }
 
 impl Progress<'_> {
     fn check(&self) -> Result<(), String> {
-        if self.stop.load(Ordering::Acquire) {
-            return Err("Скачивание остановлено".into());
-        }
-        Ok(())
+        self.stop.check()
     }
 
     fn delay(&self, seconds: u64) -> Result<(), String> {
@@ -138,22 +213,6 @@ fn reusable_audio(buf: &Arc<Buf>, flac: bool, catalog_only: bool) -> bool {
             || (buf.reader().read_exact(&mut header).is_ok() && &header == b"fLaC"))
 }
 
-fn publish(staged: TempPath, path: PathBuf, progress: &Progress<'_>) -> Result<PathBuf, String> {
-    progress.check()?;
-    if !valid_file(&staged) {
-        return Err("Не удалось прочитать аудиофайл".into());
-    }
-    progress.check()?;
-    match staged.persist_noclobber(&path) {
-        Ok(()) => Ok(path),
-        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists && valid_file(&path) => Ok(path),
-        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
-            Err("По этому пути уже есть другой файл. Проверьте папку".into())
-        }
-        Err(e) => Err(format!("Не удалось сохранить файл: {}", e.error)),
-    }
-}
-
 struct Destination<'a> {
     api: &'a Api,
     dir: &'a Path,
@@ -211,8 +270,7 @@ impl Destination<'_> {
             track: t.position,
             cover: cover.as_deref(),
         };
-        let mut stage =
-            NamedTempFile::new_in(self.dir).map_err(|e| format!("Нет доступа к папке: {e}"))?;
+        let (mut stage, part) = progress.stop.stage(self.dir)?;
         let mut bytes = head.as_slice().chain(input);
         let mut left = expected;
         if add_tag {
@@ -233,25 +291,26 @@ impl Destination<'_> {
                 .map_err(|e| format!("Не удалось записать теги: {e}"))?;
         }
         progress.copy(bytes, &mut stage, left)?;
-        stage
-            .as_file()
-            .sync_all()
-            .map_err(|e| format!("Не удалось записать файл: {e}"))?;
-        let part = stage.into_temp_path();
         progress.check()?;
         if remux {
-            let tmp = NamedTempFile::new_in(self.dir)
-                .map_err(|e| e.to_string())?
-                .into_temp_path();
-            match crate::flac::from_mp4(&part, &tmp, crate::tags::flac_blocks(&tags)) {
-                Ok(()) => {
-                    return publish(tmp, self.dir.join(format!("{stem}.flac")), progress)
-                        .map_err(Into::into)
-                }
-                Err(e) => log(format!("flac {}: {e}", t.id)),
-            }
+            let (mut output, flac) = progress.stop.stage(self.dir)?;
+            crate::flac::from_mp4(
+                &mut stage,
+                &mut output,
+                crate::tags::flac_blocks(&tags),
+                || progress.stop.cancelled(),
+            )
+            .map_err(|e| format!("Не удалось сохранить FLAC: {e}"))?;
+            drop(output);
+            return flac
+                .publish(self.dir.join(format!("{stem}.flac")))
+                .map_err(Into::into);
         }
-        publish(part, path, progress).map_err(Into::into)
+        stage
+            .sync_all()
+            .map_err(|e| format!("Не удалось записать файл: {e}"))?;
+        drop(stage);
+        part.publish(path).map_err(Into::into)
     }
 
     fn save_buffer(&self, buf: &Arc<Buf>, progress: &mut Progress<'_>) -> Result<PathBuf, String> {
@@ -325,9 +384,9 @@ fn save_track(
             progress.delay(2 * attempt)?;
         }
         progress.check()?;
-        let url = if flac {
+        let (url, origin) = if flac {
             match api.flac_url(&t.id) {
-                Ok(Some(url)) => Ok(url),
+                Ok(Some(url)) => (Ok(url), Origin::Lossless),
                 Ok(None) => {
                     if let Some(buf) = audio.as_ref().filter(|b| !b.failed()) {
                         return dest.save_buffer(buf, progress);
@@ -335,12 +394,12 @@ fn save_track(
                     if let Some(path) = existing_audio(dir, &dest.stem, false) {
                         return Ok(path);
                     }
-                    api.stream_url(&t.id)
+                    (api.stream_url(&t.id), Origin::Stream)
                 }
-                Err(e) => Err(e),
+                Err(e) => (Err(e), Origin::Lossless),
             }
         } else {
-            api.stream_url(&t.id)
+            (api.stream_url(&t.id), Origin::Stream)
         };
         progress.check()?;
         let mut response = match url.and_then(|url| api.open(&url)) {
@@ -351,11 +410,6 @@ fn save_track(
             }
         };
         let len = response.content_length();
-        let origin = if flac {
-            Origin::Lossless
-        } else {
-            Origin::Stream
-        };
         match dest.write(&mut response, len, origin, progress) {
             Err(Failure::Interrupted(e)) => last = e,
             res => return res.map_err(Failure::message),
@@ -380,7 +434,7 @@ impl Batch {
 
     fn run(
         &self,
-        stop: &AtomicBool,
+        stop: &Ticket,
         mut save: impl FnMut(&Track, &mut Progress<'_>) -> Result<PathBuf, String>,
         mut notify: impl FnMut(usize, f32, &str),
     ) -> Outcome {
@@ -404,7 +458,7 @@ impl Batch {
             };
             match progress.check().and_then(|_| save(t, &mut progress)) {
                 Ok(_) => result.saved += 1,
-                Err(_) if stop.load(Ordering::Acquire) => {
+                Err(_) if stop.cancelled() => {
                     result.remaining = Some(Self {
                         offset: i,
                         ..self.clone()
@@ -458,7 +512,7 @@ struct Outcome {
 
 #[derive(Default)]
 pub(super) struct State {
-    active: Option<Arc<AtomicBool>>,
+    active: Option<Arc<Ticket>>,
     queue: VecDeque<Batch>,
     retry: VecDeque<Batch>,
     total: usize,
@@ -474,7 +528,7 @@ impl State {
 
     pub(super) fn stop(&self) {
         if let Some(flag) = &self.active {
-            flag.store(true, Ordering::Release);
+            flag.cancel();
         }
     }
 
@@ -483,7 +537,7 @@ impl State {
         *self = Self::default();
     }
 
-    fn owns(&self, flag: &Arc<AtomicBool>) -> bool {
+    fn owns(&self, flag: &Arc<Ticket>) -> bool {
         self.active
             .as_ref()
             .is_some_and(|active| Arc::ptr_eq(active, flag))
@@ -508,21 +562,18 @@ impl State {
         true
     }
 
-    fn next(&mut self) -> Option<(Batch, Arc<AtomicBool>)> {
+    fn next(&mut self) -> Option<(Batch, Arc<Ticket>)> {
         if self.running() {
             return None;
         }
         let job = self.queue.pop_front()?;
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = Arc::new(Ticket::default());
         self.active = Some(flag.clone());
         Some((job, flag))
     }
 
     fn complete(&mut self, outcome: Outcome) -> bool {
-        let stopped = self
-            .active
-            .take()
-            .is_some_and(|v| v.load(Ordering::Acquire));
+        let stopped = self.active.take().is_some_and(|v| v.cancelled());
         self.saved += outcome.saved;
         if let Some(job) = outcome.failed {
             self.failed += job.len();
@@ -575,11 +626,7 @@ impl Ctx {
             dir.push(file_name(name));
         }
         let tx = &st.transfers;
-        if tx
-            .active
-            .as_ref()
-            .is_some_and(|s| s.load(Ordering::Acquire))
-        {
+        if tx.active.as_ref().is_some_and(|s| s.cancelled()) {
             drop(st);
             self.toast("Дождитесь остановки скачивания");
             return;
@@ -654,7 +701,7 @@ impl Ctx {
                     let title = title.to_owned();
                     let _ = slint::invoke_from_event_loop(move || {
                         with_ctx(|c| {
-                            if ticket.load(Ordering::Acquire) {
+                            if ticket.cancelled() {
                                 return;
                             }
                             let st = c.st.borrow();
@@ -725,7 +772,7 @@ impl Ctx {
 #[cfg(test)]
 mod tests {
     use super::*;
-    static CONTINUE: AtomicBool = AtomicBool::new(false);
+    static CONTINUE: std::sync::LazyLock<Ticket> = std::sync::LazyLock::new(Ticket::default);
 
     fn sample_mp3() -> Vec<u8> {
         let mut frame = vec![0; 417];
@@ -744,6 +791,132 @@ mod tests {
             offset: 0,
             flac: false,
             enabled: false,
+        }
+    }
+
+    fn http_audio(
+        data: Vec<u8>,
+        size: u64,
+    ) -> (
+        String,
+        std::sync::mpsc::Sender<()>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::{io::BufRead, net::TcpListener};
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = server.local_addr().unwrap();
+        let (close, hold) = std::sync::mpsc::channel();
+        let task = std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            for header in io::BufReader::new(&mut socket).lines() {
+                let header = header.unwrap();
+                assert!(!header.to_ascii_lowercase().starts_with("authorization:"));
+                if header.is_empty() {
+                    break;
+                }
+            }
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {size}\r\n\r\n"
+            )
+            .unwrap();
+            socket.write_all(&data).unwrap();
+            let _ = hold.recv_timeout(Duration::from_secs(5));
+        });
+        (format!("http://{addr}/synthetic"), close, task)
+    }
+
+    #[test]
+    fn closing_during_a_stalled_response_removes_the_pending_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = sample_mp3();
+        let (url, close, server) = http_audio(bytes.clone(), bytes.len() as u64 * 2);
+        let ticket = Ticket::default();
+        let api = Api::new("");
+        let track = task(1);
+        let dest = Destination {
+            api: &api,
+            dir: dir.path(),
+            track: &track,
+            stem: track_file_stem(&track),
+        };
+        let (started, ready) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let resp = api.open(&url).unwrap();
+                let len = resp.content_length();
+                dest.write(
+                    resp,
+                    len,
+                    Origin::Stream,
+                    &mut Progress {
+                        stop: &ticket,
+                        report: &mut |value| {
+                            let _ = started.send(value);
+                        },
+                    },
+                )
+            });
+            assert!(ready.recv_timeout(Duration::from_secs(4)).unwrap() > 0.0);
+            let part = dir
+                .path()
+                .read_dir()
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert!(part.is_file());
+            ticket.cancel();
+            assert!(std::fs::File::open(&part).is_err());
+            assert!(ticket.stage(dir.path()).is_err());
+            let _ = close.send(());
+            assert!(handle.join().unwrap().is_err());
+        });
+        server.join().unwrap();
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn truncated_response_is_retryable_and_second_attempt_saves_one_complete_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = sample_mp3();
+        let ticket = Ticket::default();
+        let api = Api::new("");
+        let track = task(1);
+        let dest = Destination {
+            api: &api,
+            dir: dir.path(),
+            track: &track,
+            stem: track_file_stem(&track),
+        };
+        for size in [bytes.len() / 2, bytes.len()] {
+            let (url, close, server) = http_audio(bytes[..size].to_vec(), bytes.len() as u64);
+            drop(close);
+            let resp = api.open(&url).unwrap();
+            let len = resp.content_length();
+            let result = dest.write(
+                resp,
+                len,
+                Origin::Stream,
+                &mut Progress {
+                    stop: &ticket,
+                    report: &mut |_| {},
+                },
+            );
+            server.join().unwrap();
+            if size < bytes.len() {
+                assert!(matches!(result, Err(Failure::Interrupted(_))));
+                assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+            } else {
+                let data = std::fs::read(result.unwrap()).unwrap();
+                assert_eq!(&data[crate::tags::existing_id3_len(&data)..], bytes);
+                assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+            }
+            assert!(ticket.files.lock().unwrap().is_empty());
         }
     }
 
@@ -797,7 +970,7 @@ mod tests {
         let (_, flag) = state.next().unwrap();
         state.add(batch(11, 15));
         state.reset();
-        assert!(flag.load(Ordering::Acquire));
+        assert!(flag.cancelled());
         assert!(!state.owns(&flag));
         assert!(!state.resume());
         assert!(state.next().is_none());
@@ -847,15 +1020,15 @@ mod tests {
             ),
             Err(Failure::Interrupted(_))
         ));
-        let stop = AtomicBool::new(false);
+        let stop = Ticket::default();
         let mut progress = Progress {
             stop: &stop,
-            report: &mut |_| stop.store(true, Ordering::Release),
+            report: &mut |_| stop.cancel(),
         };
         assert!(dest
             .write(bytes.as_slice(), Some(size), Origin::Stream, &mut progress)
             .is_err());
-        assert!(stop.load(Ordering::Acquire));
+        assert!(stop.cancelled());
         let incomplete = Buf::interrupted(bytes);
         assert!(dest
             .save_buffer(
@@ -897,7 +1070,7 @@ mod tests {
             .is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"private");
         std::fs::remove_file(&path).unwrap();
-        let status = AtomicBool::new(false);
+        let status = Ticket::default();
         let mut ticks = Vec::new();
         let result = dest
             .write(
@@ -920,7 +1093,7 @@ mod tests {
         let catalog = crate::downloads::Catalog::scan(
             dir.path().into(),
             &Default::default(),
-            &status,
+            &status.stopped,
             |_, _| {},
         )
         .unwrap();
