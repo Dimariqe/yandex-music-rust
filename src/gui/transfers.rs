@@ -44,7 +44,7 @@ struct Ticket {
     changed: AtomicBool,
     wake: tokio::sync::Notify,
     reader: std::sync::Mutex<Option<crate::stream::ReadCancel>>,
-    files: std::sync::Mutex<Vec<TempPath>>,
+    files: std::sync::Mutex<Vec<Staged>>,
 }
 
 impl Ticket {
@@ -68,40 +68,71 @@ impl Ticket {
         Ok(())
     }
 
-    fn stage(&self, dir: &Path) -> Result<(std::fs::File, Part<'_>), String> {
+    fn stage(&self, dir: &Path) -> Result<Part<'_>, String> {
         self.check()?;
-        let (file, temp) = NamedTempFile::new_in(dir)
+        let (file, path) = NamedTempFile::new_in(dir)
             .map_err(|e| format!("Нет доступа к папке: {e}"))?
             .into_parts();
-        let path = temp.to_path_buf();
+        let file = Arc::new(file);
+        let part = Part {
+            owner: self,
+            path: path.to_path_buf(),
+            handle: Arc::downgrade(&file),
+        };
         let mut files = self.files.lock().unwrap();
         self.check()?;
-        files.push(temp);
-        Ok((file, Part { owner: self, path }))
+        files.push(Staged { file, path });
+        Ok(part)
     }
+}
+
+struct Staged {
+    file: Arc<std::fs::File>,
+    path: TempPath,
 }
 
 struct Part<'a> {
     owner: &'a Ticket,
     path: PathBuf,
+    handle: std::sync::Weak<std::fs::File>,
+}
+
+impl Write for Part<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self.active()?).write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.active()?).flush()
+    }
 }
 
 impl Part<'_> {
-    fn take(&self, files: &mut Vec<TempPath>) -> Option<TempPath> {
+    fn active(&self) -> io::Result<Arc<std::fs::File>> {
+        self.handle
+            .upgrade()
+            .filter(|_| !self.owner.cancelled())
+            .ok_or_else(|| io::Error::other("Скачивание остановлено"))
+    }
+
+    fn take(&self, files: &mut Vec<Staged>) -> Option<Staged> {
         let i = files
             .iter()
-            .position(|f| f.as_os_str() == self.path.as_os_str())?;
+            .position(|f| Arc::as_ptr(&f.file) == self.handle.as_ptr())?;
         Some(files.swap_remove(i))
     }
 
     fn publish(self, mut path: PathBuf) -> Result<PathBuf, String> {
         self.owner.check()?;
-        let ext = validation::verified(&self.path).ok_or("Не удалось прочитать аудиофайл целиком")?;
+        let ext =
+            validation::verified(&self.path).ok_or("Не удалось прочитать аудиофайл целиком")?;
         path.set_extension(ext);
         let result = {
             let mut files = self.owner.files.lock().unwrap();
             self.owner.check()?;
-            let temp = self.take(&mut files).ok_or("Скачивание остановлено")?;
+            let Staged { file, path: temp } =
+                self.take(&mut files).ok_or("Скачивание остановлено")?;
+            drop(file);
             temp.persist_noclobber(&path)
         };
         match result {
@@ -280,7 +311,7 @@ impl Destination<'_> {
             track: t.position,
             cover: cover.as_deref(),
         };
-        let (mut stage, part) = progress.stop.stage(self.dir)?;
+        let mut stage = progress.stop.stage(self.dir)?;
         let mut bytes = head.as_slice().chain(input);
         let mut left = expected;
         if add_tag {
@@ -303,24 +334,24 @@ impl Destination<'_> {
         progress.copy(bytes, &mut stage, left)?;
         progress.check()?;
         if remux {
-            let (mut output, flac) = progress.stop.stage(self.dir)?;
-            crate::flac::from_mp4(
-                &mut stage,
-                &mut output,
-                crate::tags::flac_blocks(&tags),
-                || progress.stop.cancelled(),
-            )
-            .map_err(|e| format!("Не удалось сохранить FLAC: {e}"))?;
-            drop(output);
-            return flac
+            let output = progress.stop.stage(self.dir)?;
+            {
+                let src = stage.active().map_err(|e| e.to_string())?;
+                let dst = output.active().map_err(|e| e.to_string())?;
+                crate::flac::from_mp4(&src, &dst, crate::tags::flac_blocks(&tags), || {
+                    progress.stop.cancelled()
+                })
+                .map_err(|e| format!("Не удалось сохранить FLAC: {e}"))?;
+            }
+            return output
                 .publish(self.dir.join(format!("{stem}.flac")))
                 .map_err(Into::into);
         }
         stage
-            .sync_all()
+            .active()
+            .and_then(|file| file.sync_all())
             .map_err(|e| format!("Не удалось записать файл: {e}"))?;
-        drop(stage);
-        part.publish(path).map_err(Into::into)
+        stage.publish(path).map_err(Into::into)
     }
 
     fn save_buffer(&self, buf: &Arc<Buf>, progress: &mut Progress<'_>) -> Result<PathBuf, String> {
@@ -911,6 +942,47 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_closes_both_remux_files_while_the_producer_is_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let ticket = Ticket::default();
+        let mut original = ticket.stage(dir.path()).unwrap();
+        let mut converted = ticket.stage(dir.path()).unwrap();
+        original.write_all(b"container").unwrap();
+        converted.write_all(b"recording").unwrap();
+        let names = dir
+            .path()
+            .read_dir()
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .collect::<Vec<_>>();
+        assert_eq!(names.len(), 2);
+        ticket.cancel();
+        for path in names {
+            assert_eq!(
+                std::fs::File::open(path).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+        assert!(original.write_all(b"stale").is_err());
+        assert!(converted.write_all(b"stale").is_err());
+        assert!(converted.publish(dir.path().join("final.flac")).is_err());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_unlinks_the_path_during_an_active_disk_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let ticket = Ticket::default();
+        let mut part = ticket.stage(dir.path()).unwrap();
+        let file = part.active().unwrap();
+        ticket.cancel();
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        assert!(part.write_all(b"stale").is_err());
+        assert_eq!(file.metadata().unwrap().len(), 0);
+    }
+
+    #[test]
     fn closing_during_a_stalled_response_removes_the_pending_file() {
         let dir = tempfile::tempdir().unwrap();
         let bytes = sample_mp3();
@@ -1352,8 +1424,13 @@ mod tests {
         ] {
             data.pop().unwrap();
             assert!(Decoder::new(std::io::Cursor::new(data.clone())).is_ok());
-            let mut progress = Progress { stop: &status, report: &mut |_| {} };
-            assert!(dest.write(data.as_slice(), None, Origin::Playback, &mut progress).is_err());
+            let mut progress = Progress {
+                stop: &status,
+                report: &mut |_| {},
+            };
+            assert!(dest
+                .write(data.as_slice(), None, Origin::Playback, &mut progress)
+                .is_err());
             assert_eq!(dir.path().read_dir().unwrap().count(), 0);
             let path = dir.path().join(format!("{}.{ext}", dest.stem));
             std::fs::write(&path, &data).unwrap();
@@ -1382,12 +1459,17 @@ mod tests {
         });
         data.extend(crate::audio_decoder::test_aac());
         let status = Ticket::default();
-        let path = dest.write(
-            data.as_slice(),
-            Some(data.len() as u64),
-            Origin::Playback,
-            &mut Progress { stop: &status, report: &mut |_| {} },
-        ).unwrap();
+        let path = dest
+            .write(
+                data.as_slice(),
+                Some(data.len() as u64),
+                Origin::Playback,
+                &mut Progress {
+                    stop: &status,
+                    report: &mut |_| {},
+                },
+            )
+            .unwrap();
         assert_eq!(path.extension().unwrap(), "aac");
         assert_eq!(std::fs::read(&path).unwrap(), data);
         assert_eq!(existing_audio(dir.path(), &dest.stem, false), Some(path));

@@ -40,7 +40,7 @@ struct Container {
     media: Vec<std::ops::Range<u64>>,
 }
 
-fn read_container(f: &mut File) -> Res<Container> {
+fn read_container(mut f: &File) -> Res<Container> {
     let len = f.metadata().map_err(|e| e.to_string())?.len();
     let mut at = 0u64;
     let mut media = Vec::new();
@@ -180,8 +180,8 @@ fn has_flac(stbl: &[u8]) -> bool {
 
 /// Переложить FLAC из MP4 `src` в файл `dst`; `extra` — свои блоки метаданных (теги, обложка).
 pub fn from_mp4(
-    src: &mut File,
-    dst: &mut File,
+    mut src: &File,
+    dst: &File,
     extra: Vec<Block>,
     cancelled: impl Fn() -> bool,
 ) -> Res<()> {
@@ -263,7 +263,7 @@ mod tests {
         let mut input = tempfile::tempfile().unwrap();
         let mut output = tempfile::tempfile().unwrap();
         input.write_all(src).unwrap();
-        from_mp4(&mut input, &mut output, vec![(4, b"tags".to_vec())], || false)?;
+        from_mp4(&input, &output, vec![(4, b"tags".to_vec())], || false)?;
         output.rewind().unwrap();
         let mut data = Vec::new();
         output.read_to_end(&mut data).unwrap();
@@ -311,9 +311,9 @@ mod tests {
     #[test]
     fn cancellation_stops_copying_a_large_recording() {
         let mut input = tempfile::tempfile().unwrap();
-        let mut output = tempfile::tempfile().unwrap();
+        let output = tempfile::tempfile().unwrap();
         input.write_all(&sample_mp4()).unwrap();
-        assert!(from_mp4(&mut input, &mut output, Vec::new(), || true).is_err());
+        assert!(from_mp4(&input, &output, Vec::new(), || true).is_err());
     }
 
     #[test]
