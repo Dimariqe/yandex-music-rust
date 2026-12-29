@@ -1,5 +1,6 @@
 pub(crate) mod adts;
 pub(crate) mod timeline;
+mod vorbis;
 pub(crate) mod flac32;
 use flac32::WideFlac;
 use rodio::source::SeekError;
@@ -33,7 +34,6 @@ impl Intro {
 
 use symphonia::core::{
     audio::SampleBuffer,
-    codecs::Decoder as Codec,
     errors::{Error, Result},
     formats::{FormatReader, SeekMode, SeekTo},
     io::{MediaSource, MediaSourceStream},
@@ -44,7 +44,7 @@ use symphonia::core::{
 enum Frames {
     Packets {
         format: Box<dyn FormatReader>,
-        codec: Box<dyn Codec>,
+        codec: vorbis::PacketDecoder,
         track_id: u32,
         time_base: Option<TimeBase>,
         window: timeline::Window,
@@ -85,7 +85,7 @@ impl Decoder {
             let meta = timeline::read(&mut stream)?;
             let format = adts::probe().format(&Hint::new(), stream, &Default::default(), &Default::default())?.format;
             let (track, codec) = format.tracks().iter().find_map(|track| {
-                let codec = symphonia::default::get_codecs().make(&track.codec_params, &Default::default()).ok()?;
+                let codec = vorbis::PacketDecoder::new(&track.codec_params).ok()?;
                 Some((track, codec))
             }).ok_or(Error::Unsupported("no supported audio track"))?;
             let track_id = track.id;
