@@ -783,6 +783,30 @@ fn view_track(id: usize) -> Track {
 }
 
 #[test]
+fn profile_icons_keep_cached_items_when_another_is_missing_or_invalid() {
+    let server = crate::test_server::Server::new();
+    let (_ctx, ui, _net, _cmd) = test_view(server.api());
+    let icons = ui.global::<Icons>();
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 22 22"><path d="M1 1L11 9L18 17Z"/></svg>"#;
+    let mut files = crate::yandex_id::names()
+        .map(|name| (name.to_string(), svg.to_owned()))
+        .collect::<crate::yandex_id::Svgs>();
+    files.remove("check");
+    assert_eq!(apply_id_icons(&ui, &files), ["check"]);
+    assert_eq!(icons.get_id_logo().size().width, 22);
+    assert_eq!(icons.get_id_check().size().width, 0);
+    files.insert("check".into(), "broken".into());
+    assert_eq!(apply_id_icons(&ui, &files), ["check"]);
+    let repaired = crate::yandex_id::Svgs::from([("check".into(), svg.to_owned())]);
+    apply_id_icons(&ui, &repaired);
+    assert_eq!(icons.get_id_check().size().width, 22);
+    assert_eq!(icons.get_id_logo().size().width, 22);
+    files.extend(repaired);
+    assert!(apply_id_icons(&ui, &files).is_empty());
+    server.assert_idle();
+}
+
+#[test]
 fn replacing_a_pending_clip_query_cancels_the_old_search_and_ignores_repeated_enter() {
     let server = crate::test_server::Server::new();
     let (_ctx, ui, _, _) = test_view(server.api());

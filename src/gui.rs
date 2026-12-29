@@ -2232,39 +2232,52 @@ fn start_updates(ui: &AppWindow) {
 
 /// Иконки меню профиля: из кэша сразу, иначе скачиваются в фоне и подставляются, когда готовы.
 fn load_id_icons(ui: &AppWindow) {
-    fn apply(ui: &AppWindow, svgs: &crate::yandex_id::Svgs) {
-        let icons = ui.global::<Icons>();
-        let img = |name: &str| {
-            svgs.get(name).and_then(|s| Image::load_from_svg_data(s.as_bytes()).ok()).unwrap_or_default()
-        };
-        icons.set_id_logo(img("logo"));
-        icons.set_id_logo_dark(img("logo-dark"));
-        icons.set_id_check(img("check"));
-        icons.set_id_close(img("close"));
-        icons.set_id_account(img("id"));
-        icons.set_id_settings(img("settings"));
-        icons.set_id_support(img("support"));
-        icons.set_id_language(img("language"));
-        icons.set_id_appearance(img("appearance"));
-        icons.set_id_dark(img("dark"));
-        icons.set_id_system(img("system"));
-    }
-    if let Some(svgs) = crate::yandex_id::cached() {
-        apply(ui, &svgs);
+    let missing = apply_id_icons(ui, &crate::yandex_id::cached());
+    if missing.is_empty() {
         return;
     }
     let weak = ui.as_weak();
-    std::thread::spawn(move || match crate::yandex_id::download() {
-        Ok(svgs) => {
+    std::thread::spawn(move || match crate::yandex_id::download(&missing) {
+        Ok(svgs) if !svgs.is_empty() => {
             crate::yandex_id::save(&svgs);
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = weak.upgrade() {
-                    apply(&ui, &svgs);
+                    apply_id_icons(&ui, &svgs);
                 }
             });
         }
+        Ok(_) => {}
         Err(e) => log(format!("Яндекс ID: {e}")),
     });
+}
+
+fn apply_id_icons(ui: &AppWindow, svgs: &crate::yandex_id::Svgs) -> Vec<&'static str> {
+    let icons = ui.global::<Icons>();
+    let mut missing = Vec::new();
+    for name in crate::yandex_id::names() {
+        let Some(image) = svgs
+            .get(name)
+            .and_then(|s| Image::load_from_svg_data(s.as_bytes()).ok())
+        else {
+            missing.push(name);
+            continue;
+        };
+        match name {
+            "logo" => icons.set_id_logo(image),
+            "logo-dark" => icons.set_id_logo_dark(image),
+            "check" => icons.set_id_check(image),
+            "close" => icons.set_id_close(image),
+            "id" => icons.set_id_account(image),
+            "settings" => icons.set_id_settings(image),
+            "support" => icons.set_id_support(image),
+            "language" => icons.set_id_language(image),
+            "appearance" => icons.set_id_appearance(image),
+            "dark" => icons.set_id_dark(image),
+            "system" => icons.set_id_system(image),
+            _ => {}
+        }
+    }
+    missing
 }
 
 fn set_icons(ui: &AppWindow, sprite: &Sprite) {

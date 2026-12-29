@@ -5,8 +5,9 @@
 //! что иконки не найдутся, меню просто покажется без них.
 
 use crate::config::log;
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const PAGE: &str = "https://yandex.ru/user-id";
@@ -33,94 +34,195 @@ fn dir() -> PathBuf {
     crate::config::cache_dir().join("assets").join("id")
 }
 
-fn names() -> impl Iterator<Item = String> {
-    ICONS.iter().filter(|(n, _)| *n != "logo").map(|(n, _)| n.to_string()).chain(["logo".into(), "logo-dark".into()])
+pub fn names() -> impl Iterator<Item = &'static str> {
+    ICONS.iter().map(|(name, _)| *name).chain(["logo-dark"])
 }
 
-/// Иконки из кэша. `None`, если хотя бы одной нет — тогда нужен `download`.
-pub fn cached() -> Option<Svgs> {
-    names().map(|n| std::fs::read_to_string(dir().join(format!("{n}.svg"))).ok().map(|s| (n, s))).collect()
+const MAX_ICON: usize = 128 << 10;
+const MAX_RESOURCE: usize = 16 << 20;
+const MAX_TOTAL: usize = 32 << 20;
+
+fn limited_text(reader: impl Read, max: usize) -> std::io::Result<String> {
+    let mut text = String::new();
+    reader.take(max as u64 + 1).read_to_string(&mut text)?;
+    if text.len() > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Ресурс слишком большой",
+        ));
+    }
+    Ok(text)
+}
+
+fn cached_in(folder: &Path) -> Svgs {
+    names()
+        .filter_map(|name| {
+            let path = folder.join(format!("{name}.svg"));
+            let info = std::fs::symlink_metadata(&path).ok()?;
+            if !info.is_file() || info.len() == 0 || info.len() > MAX_ICON as u64 {
+                return None;
+            }
+            let text = limited_text(std::fs::File::open(path).ok()?, MAX_ICON).ok()?;
+            Some((name.into(), text))
+        })
+        .collect()
+}
+
+pub fn cached() -> Svgs {
+    cached_in(&dir())
 }
 
 /// Скачать код Яндекс ID и собрать иконки. Долго: звать из фонового потока.
-pub fn download() -> Result<Svgs, String> {
+pub fn download(missing: &[&str]) -> Result<Svgs, String> {
+    let budget = Duration::from_secs(25);
+    let deadline = std::time::Instant::now() + budget;
     let http = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(5))
         .build()
         .map_err(|e| e.to_string())?;
-    let get = |url: &str| -> Result<String, String> {
-        let r = http.get(url).send().map_err(|e| format!("{url}: {}", crate::config::chain(&e)))?;
-        if !r.status().is_success() {
-            return Err(format!("{url}: HTTP {}", r.status()));
+    let mut remaining = MAX_TOTAL;
+    gather(missing, |url| {
+        let time = deadline.saturating_duration_since(std::time::Instant::now());
+        if time.is_zero() || remaining == 0 || !url.starts_with("https://") {
+            return Err("Ресурс недоступен".into());
         }
-        r.text().map_err(|e| format!("{url}: {}", crate::config::chain(&e)))
-    };
+        let response = http
+            .get(url)
+            .timeout(time.min(Duration::from_secs(20)))
+            .send()
+            .map_err(|e| crate::config::chain(&e.without_url()))?;
+        if !response.status().is_success() {
+            return Err(format!("HTTP {}", response.status()));
+        }
+        let limit = MAX_RESOURCE.min(remaining);
+        if response
+            .content_length()
+            .is_some_and(|len| len > limit as u64)
+        {
+            return Err("Ресурс слишком большой".into());
+        }
+        remaining -= limit;
+        let text = limited_text(response, limit).map_err(|e| e.to_string())?;
+        remaining += limit - text.len();
+        Ok(text)
+    })
+}
 
+fn chunks(app: &str) -> impl Iterator<Item = &str> {
+    let mut seen = HashSet::new();
+    app.match_indices("chunks/chunk-")
+        .filter_map(move |(at, _)| {
+            let tail = &app[at + "chunks/".len()..];
+            let length = tail
+                .bytes()
+                .take(256)
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+                .count();
+            let name = &tail[..length];
+            let name = &name[..name.find(".js")? + 3];
+            seen.insert(name).then_some(name)
+        })
+}
+
+fn gather(
+    missing: &[&str],
+    mut get: impl FnMut(&str) -> Result<String, String>,
+) -> Result<Svgs, String> {
     let page = get(PAGE)?;
-    let assets = between(&page, "__ASSETS_URL__ = \"", "\"").ok_or("на странице нет адреса ресурсов")?;
     let app_url = attr_ending(&page, "src=\"", "/app.js").ok_or("на странице нет app.js")?;
-    let css_url = attr_ending(&page, "href=\"", ".css").ok_or("на странице нет стилей")?;
     let app = get(&app_url)?;
-    let css = get(&css_url)?;
-
-    // Иконки лежат и в самом app.js, и в мелких чанках по одной. Чанки качаем, пока не найдём все.
-    let mut found: HashMap<&str, String> = HashMap::new();
-    let scan = |src: &str, found: &mut HashMap<&str, String>| {
-        for (name, mark) in ICONS {
-            if !found.contains_key(name) {
-                if let Some(el) = svg_around(src, mark) {
-                    found.insert(name, el);
-                }
-            }
-        }
-    };
-    scan(&app, &mut found);
-    let mut chunks: Vec<&str> = Vec::new();
-    for (i, _) in app.match_indices("chunks/chunk-") {
-        let name = &app[i + "chunks/".len()..];
-        let Some(end) = name.find(".js") else { continue };
-        let name = &name[..end + 3];
-        if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.') && !chunks.contains(&name) {
-            chunks.push(name);
-        }
-    }
-    for chunk in chunks {
-        if found.len() == ICONS.len() {
-            break;
-        }
-        match get(&format!("{assets}static/chunks/{chunk}")) {
-            Ok(src) => scan(&src, &mut found),
-            Err(e) => log(format!("Яндекс ID: {e}")),
-        }
-    }
-
-    let vars = css_vars(&css);
     let mut out = Svgs::new();
-    for (name, _) in ICONS {
-        let Some(el) = found.get(name) else {
-            log(format!("Яндекс ID: иконка {name} не найдена"));
-            continue;
-        };
-        if name == "logo" {
-            for (file, scheme) in [("logo", "light"), ("logo-dark", "dark")] {
-                if let Some(svg) = to_svg(el, &logo_vars(&css, &vars, scheme)) {
-                    out.insert(file.into(), svg);
+    let mut pending = ICONS
+        .iter()
+        .copied()
+        .filter(|(name, _)| {
+            missing.contains(name) || (*name == "logo" && missing.contains(&"logo-dark"))
+        })
+        .collect::<Vec<_>>();
+    let mut logo = if pending.iter().any(|(name, _)| *name == "logo") {
+        attr_ending(&page, "href=\"", ".css")
+            .and_then(|url| get(&url).ok())
+            .map(|css| logo_vars(&css))
+    } else {
+        None
+    };
+    if logo.is_none() {
+        pending.retain(|(name, _)| *name != "logo");
+    }
+    let mut scan = |src: &str| {
+        pending.retain(|&(name, mark)| {
+            let Some(el) = svg_around(src, mark) else {
+                return true;
+            };
+            if name == "logo" {
+                if let Some(vars) = &mut logo {
+                    for (file, scheme) in [("logo", "light"), ("logo-dark", "dark")] {
+                        if missing.contains(&file) && !out.contains_key(file) {
+                            vars.insert(
+                                "--id-color-text-primary".into(),
+                                format!("var(--id-default-color-{scheme}-text-primary)"),
+                            );
+                            if let Some(svg) = to_svg(el, vars) {
+                                out.insert(file.into(), svg);
+                            }
+                        }
+                    }
+                }
+                ["logo", "logo-dark"]
+                    .iter()
+                    .any(|key| missing.contains(key) && !out.contains_key(*key))
+            } else if let Some(svg) = to_svg(el, &HashMap::new()) {
+                out.insert(name.into(), svg);
+                false
+            } else {
+                true
+            }
+        });
+        pending.is_empty()
+    };
+    if !scan(&app) {
+        if let Some(base) = between(&page, "__ASSETS_URL__ = \"", "\"") {
+            for name in chunks(&app).take(256) {
+                if let Ok(chunk) = get(&format!("{base}static/chunks/{name}")) {
+                    if scan(&chunk) {
+                        break;
+                    }
                 }
             }
-        } else if let Some(svg) = to_svg(el, &HashMap::new()) {
-            out.insert(name.into(), svg);
         }
+    }
+    for (name, _) in pending {
+        log(format!("Яндекс ID: иконка {name} не найдена"));
     }
     Ok(out)
 }
 
-pub fn save(svgs: &Svgs) {
-    let dir = dir();
-    let _ = std::fs::create_dir_all(&dir);
-    for (name, svg) in svgs {
-        let _ = std::fs::write(dir.join(format!("{name}.svg")), svg);
+fn save_in(folder: &Path, svgs: &Svgs) {
+    if svgs.is_empty() || std::fs::create_dir_all(folder).is_err() {
+        return;
     }
+    for name in names() {
+        let Some(svg) = svgs
+            .get(name)
+            .filter(|s| !s.is_empty() && s.len() <= MAX_ICON)
+        else {
+            continue;
+        };
+        let path = folder.join(format!("{name}.svg"));
+        if std::fs::symlink_metadata(&path).is_ok_and(|info| !info.is_file()) {
+            continue;
+        }
+        if let Ok(mut part) = tempfile::NamedTempFile::new_in(folder) {
+            if part.write_all(svg.as_bytes()).is_ok() {
+                let _ = part.persist(path);
+            }
+        }
+    }
+}
+
+pub fn save(svgs: &Svgs) {
+    save_in(&dir(), svgs);
 }
 
 fn between<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
@@ -138,12 +240,35 @@ fn attr_ending(s: &str, prefix: &str, suffix: &str) -> Option<String> {
 }
 
 /// Вызов `jsx("svg", …)` (React после сборки), внутри которого есть контур `mark`.
-/// Кусок кончается там, где начинается следующая иконка.
-fn svg_around(src: &str, mark: &str) -> Option<String> {
+fn svg_around<'a>(src: &'a str, mark: &str) -> Option<&'a str> {
     let at = src.find(&format!("d:\"{mark}"))?;
     let start = src[..at].rfind("(\"svg\",")?;
-    let end = src[at..].find("(\"svg\",").map_or(src.len(), |e| at + e);
-    Some(src[start..end].to_string())
+    let mut depth = 0usize;
+    let mut string = None;
+    let mut escaped = false;
+    for (i, b) in src[start..].bytes().take(MAX_ICON).enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(quote) = string {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == quote {
+                string = None;
+            }
+        } else if matches!(b, b'\'' | b'"' | b'`') {
+            string = Some(b);
+        } else if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return (start + i > at).then_some(&src[start..start + i + 1]);
+            }
+        }
+    }
+    None
 }
 
 /// Собрать SVG из вызовов `jsx("path", {…})`. Ветку `else` у `язык === "ru" ? … : …` пропускаем:
@@ -175,7 +300,7 @@ fn to_svg(el: &str, vars: &HashMap<String, String>) -> Option<String> {
         }
         body.push_str("/>");
     }
-    if body.is_empty() {
+    if body.is_empty() || body.len() > MAX_ICON {
         return None;
     }
     let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{view_box}\"{root_fill}>{body}</svg>");
@@ -216,30 +341,33 @@ fn kebab(key: &str) -> String {
 /// Все объявления `--имя: значение` из CSS (первое встреченное).
 fn css_vars(css: &str) -> HashMap<String, String> {
     let mut vars = HashMap::new();
-    for (i, _) in css.match_indices("--") {
-        let decl = &css[i..];
-        let Some(colon) = decl.find(':') else { continue };
-        let name = &decl[..colon];
-        if !name[2..].chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || name.len() < 3 {
+    for decl in css.split([';', '{', '}']) {
+        let Some((name, value)) = decl.split_once(':') else {
             continue;
+        };
+        let name = name.trim();
+        if name.starts_with("--")
+            && name.len() > 2
+            && name[2..]
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        {
+            vars.entry(name.to_string())
+                .or_insert_with(|| value.trim().to_string());
         }
-        let value = &decl[colon + 1..];
-        let Some(end) = value.find([';', '}']) else { continue };
-        vars.entry(name.to_string()).or_insert_with(|| value[..end].trim().to_string());
     }
     vars
 }
 
 /// Цвета логотипа: правило с `--id-logo-short-width` (знак «Я ID» без надписи «Яндекс»)
 /// и основной цвет текста нужной темы.
-fn logo_vars(css: &str, all: &HashMap<String, String>, scheme: &str) -> HashMap<String, String> {
-    let mut vars = all.clone();
+fn logo_vars(css: &str) -> HashMap<String, String> {
+    let mut vars = css_vars(css);
     if let Some(at) = css.find("var(--id-logo-short-width)") {
         let start = css[..at].rfind('{').map_or(0, |s| s + 1);
         let end = at + css[at..].find('}').unwrap_or(0);
-        vars.extend(css_vars(&format!("{}}}", &css[start..end])));
+        vars.extend(css_vars(&css[start..end]));
     }
-    vars.insert("--id-color-text-primary".into(), format!("var(--id-default-color-{scheme}-text-primary)"));
     vars
 }
 
@@ -260,6 +388,95 @@ fn resolve(value: &str, vars: &HashMap<String, String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_missing_icons_are_fetched_and_chunk_discovery_stops_when_complete() {
+        let mut urls = Vec::new();
+        let data=gather(&["check"],|url|{
+            urls.push(url.to_string());
+            match url {
+                PAGE=>Ok(r#"__ASSETS_URL__ = "https://assets.test/" <script src="https://assets.test/app.js"></script><link href="https://assets.test/app.css">"#.to_string()),
+                "https://assets.test/app.js"=>Ok("chunks/chunk-a.js chunks/chunk-a.js chunks/chunk-../unsafe.js chunks/chunk-b.js chunks/chunk-c.js".into()),
+                "https://assets.test/static/chunks/chunk-a.js"=>Err("gone".into()),
+                "https://assets.test/static/chunks/chunk-b.js"=>Ok(r#"a.jsx("svg",{viewBox:"0 0 24 24",children:a.jsx("path",{stroke:"rgb(1,2,3)",d:"M19.716 4.386L14 18Z"})});b.jsx("path",{d:"M0 0L1 1Z"})"#.to_string()),
+                _=>panic!("unexpected request {url}"),
+            }
+        }).unwrap();
+        assert_eq!(urls.len(), 4);
+        assert_eq!(data.len(), 1);
+        assert!(data["check"].contains("M19.716"));
+        assert!(!data["check"].contains("M0 0"));
+    }
+
+    #[test]
+    fn logo_variants_keep_their_own_theme_and_missing_styles_do_not_hide_other_icons() {
+        for styles in [true, false] {
+            let icons=gather(&["check","logo","logo-dark"],|url|match url{
+                PAGE=>Ok(r#"<script src="https://assets.test/app.js"></script><link href="https://assets.test/app.css">"#.into()),
+                "https://assets.test/app.js"=>Ok(r#"("svg",{viewBox:"0 0 24 24",children:a.jsx("path",{d:"M19.716 4.386L14 18Z"})})("svg",{viewBox:"0 0 24 24",children:a.jsx("path",{d:"M17.2116 8.40037L14 18Z",fill:"var(--id-color-text-primary)"})})"#.into()),
+                "https://assets.test/app.css" if styles=>Ok(":root{--id-default-color-light-text-primary:#101010;--id-default-color-dark-text-primary:#fafafa}".into()),
+                "https://assets.test/app.css"=>Err("timeout".into()),
+                _=>panic!("unexpected request {url}"),
+            }).unwrap();
+            assert!(icons.contains_key("check"));
+            if styles {
+                assert!(icons["logo"].contains("#101010"));
+                assert!(icons["logo-dark"].contains("#fafafa"));
+            } else {
+                assert_eq!(icons.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn cache_limits_each_file_and_keeps_other_icons_during_repair() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        let icon = |color| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><circle cx="4" cy="4" r="3" fill="{color}"/></svg>"#
+            )
+        };
+        let one = icon("blue");
+        let two = icon("red");
+        let initial = Svgs::from([
+            ("check".into(), one.clone()),
+            ("system".into(), two.clone()),
+        ]);
+        save_in(dir, &initial);
+        assert_eq!(cached_in(dir), initial);
+        std::fs::File::create(dir.join("check.svg"))
+            .unwrap()
+            .set_len(MAX_ICON as u64 + 1)
+            .unwrap();
+        std::fs::write(dir.join("logo.svg"), [0xff]).unwrap();
+        assert_eq!(cached_in(dir), Svgs::from([("system".into(), two.clone())]));
+        save_in(
+            dir,
+            &Svgs::from([("unexpected".into(), one.clone()), ("check".into(), one)]),
+        );
+        assert_eq!(cached_in(dir), initial);
+        assert_eq!(dir.read_dir().unwrap().count(), 3);
+        assert_eq!(limited_text(&b"test"[..], 4).unwrap(), "test");
+        assert!(limited_text(&b"tests"[..], 4).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_profile_icons_do_not_follow_links() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("file");
+        let icon = folder.path().join("check.svg");
+        std::fs::write(&file, b"unchanged").unwrap();
+        std::os::unix::fs::symlink(&file, &icon).unwrap();
+        assert!(cached_in(folder.path()).is_empty());
+        save_in(
+            folder.path(),
+            &Svgs::from([("check".into(), "data".into())]),
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"unchanged");
+        assert!(icon.is_symlink());
+    }
 
     #[test]
     fn jsx_to_svg() {
@@ -283,7 +500,7 @@ mod tests {
     #[test]
     #[ignore]
     fn live() {
-        let svgs = download().unwrap();
+        let svgs = download(&names().collect::<Vec<_>>()).unwrap();
         assert_eq!(svgs.len(), 11, "{:?}", svgs.keys());
     }
 }
