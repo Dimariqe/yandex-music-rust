@@ -11,6 +11,102 @@ pub(crate) struct Tempo {
     pub release: f32,
 }
 
+fn waveform_match<const C: usize>(
+    pcm: &[f32],
+    reference: &[f32],
+    center: usize,
+    limit: usize,
+    search: usize,
+    stride: usize,
+    scratch: &mut Vec<f32>,
+) -> usize {
+    const LANES: usize = 8;
+    let pcm = pcm.as_chunks::<C>().0;
+    let reference = reference.as_chunks::<C>().0;
+    let min = center.saturating_sub(search);
+    let max = (center + search).min(limit);
+    let power = reference
+        .iter()
+        .step_by(stride)
+        .flatten()
+        .map(|x| x * x)
+        .sum::<f32>()
+        .max(1e-9);
+    let evaluate = |dot: f32, energy: f32, at: usize| {
+        let distance = at.abs_diff(center) as f32 / search.max(1) as f32;
+        let similarity = dot / (power * energy).sqrt();
+        let mismatch = (power - energy).abs() / (power + energy);
+        similarity - 0.075 * mismatch - 0.025 * distance.powi(2)
+    };
+    let score = |at: usize| {
+        let mut dot = 0.;
+        let mut energy = 1e-9;
+        for (x, y) in pcm[at..].iter().zip(reference).step_by(stride) {
+            for ch in 0..C {
+                dot += x[ch] * y[ch];
+                energy += x[ch] * x[ch];
+            }
+        }
+        evaluate(dot, energy, at)
+    };
+    let mut best = score(center);
+    let mut sweep =
+        |data: &[[f32; C]], lo: usize, hi: usize, step: usize, hop: usize, mut picked: usize| {
+            let mut cursor = lo;
+            let mut start = 0;
+            while cursor + (LANES - 1) * step <= hi {
+                let mut dots = [0.0f32; LANES];
+                let mut energy = [1e-9f32; LANES];
+                for (i, p) in reference.iter().step_by(stride).enumerate() {
+                    let at = start + i * hop;
+                    let values = &data[at..at + LANES];
+                    for ch in 0..C {
+                        for j in 0..LANES {
+                            let x = values[j][ch];
+                            dots[j] += x * p[ch];
+                            energy[j] += x * x;
+                        }
+                    }
+                }
+                for j in 0..LANES {
+                    let cost = evaluate(dots[j], energy[j], cursor);
+                    if cost > best {
+                        picked = cursor;
+                        best = cost;
+                    }
+                    cursor += step;
+                }
+                start += LANES;
+            }
+            for at in (cursor..=hi).step_by(step) {
+                let cost = score(at);
+                if cost > best {
+                    picked = at;
+                    best = cost;
+                }
+            }
+            picked
+        };
+    scratch.clear();
+    scratch.extend(
+        pcm[min..max + reference.len()]
+            .iter()
+            .step_by(stride)
+            .flatten()
+            .copied(),
+    );
+    let coarse = sweep(scratch.as_chunks::<C>().0, min, max, stride, 1, center);
+    let first = coarse.saturating_sub(stride).max(min);
+    sweep(
+        &pcm[first..],
+        first,
+        (coarse + stride).min(max),
+        1,
+        stride,
+        coarse,
+    )
+}
+
 fn attack_window(old: &[f32], new: &[f32], channels: usize) -> (usize,usize) {
     let n=old.len()/channels;
     let width=n/10;
@@ -95,17 +191,22 @@ impl Tempo {
         if self.ramp_offset.is_some() {
             if let Some(output) = stretch::render(self,pcm,rate,channels) {return Some(output);}
         }
+        let tail = pcm.len() - input * channels;
         let pcm = &pcm[..input * channels];
         let hop = (rate as usize * 20 / 1000).max(1);
         let search = rate as usize * 9 / 1000;
-        if input.min(output) < hop * 5 { return None; }
-        let mut audio = vec![0.0; output * channels];
+        if input.min(output) < hop * 5 {
+            return None;
+        }
+        let mut audio = Vec::with_capacity(output * channels + tail);
+        audio.resize(output * channels, 0.0);
         audio[..2 * hop * channels].copy_from_slice(&pcm[..2 * hop * channels]);
         let window: Vec<_> = (0..=hop).map(|i| {
             let x = i as f32 / hop as f32;
             x * x * (3.0 - 2.0 * x)
         }).collect();
         let stride = (rate as usize / 6000).max(1);
+        let mut sampled = Vec::new();
         let mut next = hop;
         while next < output {
             let count = (output - next).min(2 * hop);
@@ -115,34 +216,21 @@ impl Tempo {
             }.min(input - count);
             let mut source = center;
             if !tail {
-                let min = center.saturating_sub(search);
-                let max = (center + search).min(input - count);
-                let reference=&audio[next*channels..(next+count.min(hop))*channels];
-                let power=reference.chunks_exact(channels).step_by(stride)
-                    .flatten().map(|x|x*x).sum::<f32>().max(1e-9);
-                let score = |at: usize| {
-                    let (mut dot, mut energy) = (0.0, 0.000000001);
-                    for i in (0..count.min(hop)).step_by(stride) {
-                        for ch in 0..channels {
-                            let a = pcm[(at + i) * channels + ch];
-                            dot += a * audio[(next + i) * channels + ch];
-                            energy += a * a;
-                        }
-                    }
-                    let distance=at.abs_diff(center) as f32/search.max(1) as f32;
-                    let similarity=dot/(power*energy).sqrt();
-                    let mismatch=(power-energy).abs()/(power+energy);
-                    similarity-0.075*mismatch-0.025*distance.powi(2)
+                let reference = &audio[next * channels..(next + count.min(hop)) * channels];
+                let find = if channels == 1 {
+                    waveform_match::<1>
+                } else {
+                    waveform_match::<2>
                 };
-                let mut best = score(center);
-                for at in (min..=max).step_by(stride) {
-                    let s = score(at);
-                    if s > best { source = at; best = s; }
-                }
-                for at in source.saturating_sub(stride).max(min)..=(source + stride).min(max) {
-                    let s = score(at);
-                    if s > best { source = at; best = s; }
-                }
+                source = find(
+                    pcm,
+                    reference,
+                    center,
+                    input - count,
+                    search,
+                    stride,
+                    &mut sampled,
+                );
             }
             let overlap=count.min(hop);
             let (lo,hi) = attack_window(&audio[next*channels..(next+overlap)*channels],
@@ -199,6 +287,113 @@ pub(super) fn shift_music(pcm: &[f32], rate: u32, channels: usize, semitone: i8)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tempo_prefix_keeps_room_for_unmodified_lookahead() {
+        let rate = 16000;
+        for channels in [1, 2] {
+            for ramp_offset in [None, Some(0.0)] {
+                let tempo = Tempo {
+                    ramp_offset,
+                    drift: Default::default(),
+                    ratio: 1.04,
+                    end_ratio: 1.0,
+                    hold: 0.0,
+                    release: 0.58,
+                };
+                let (input, output) = tempo.frames(rate);
+                for extra in [0, 7, rate as usize / 6] {
+                    let n = (input + extra) * channels;
+                    let pcm: Vec<_> = (0..n).map(|i| (i as f32 * 0.26).sin() * 0.42).collect();
+                    let mut intro = tempo.render_prefix(&pcm, rate, channels).unwrap();
+                    assert_eq!(intro.len(), output * channels);
+                    assert!(intro.iter().all(|v| v.is_finite()));
+                    let before = intro.capacity();
+                    intro.extend_from_slice(&pcm[input * channels..]);
+                    assert_eq!(intro.capacity(), before);
+                    assert_eq!(&intro[output * channels..], &pcm[input * channels..]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn waveform_search_keeps_center_ties_and_matches_the_scalar_search() {
+        let mut scratch = Vec::new();
+        for channels in [1, 2] {
+            let find = if channels == 1 {
+                waveform_match::<1>
+            } else {
+                waveform_match::<2>
+            };
+            let mut rng = 41723u32;
+            let mut noise = || {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                (rng >> 8) as f32 / 8_388_608.0 - 1.0
+            };
+            let signal: Vec<_> = (0..541 * channels).map(|_| noise()).collect();
+            for stride in [1, 2, 7, 8, 16] {
+                for center in [0, 2, 126, 185, 305, 307] {
+                    let radius = 73;
+                    let limit = 307;
+                    let silence = vec![0.0; signal.len()];
+                    assert_eq!(
+                        find(
+                            &silence,
+                            &silence[..115 * channels],
+                            center,
+                            limit,
+                            radius,
+                            stride,
+                            &mut scratch
+                        ),
+                        center
+                    );
+                    let reference: Vec<_> = (0..115 * channels).map(|_| noise()).collect();
+                    let sampled = |offset: usize| {
+                        (0..115).step_by(stride).flat_map(move |i| {
+                            ((i + offset) * channels)..((i + offset + 1) * channels)
+                        })
+                    };
+                    let power = sampled(0)
+                        .map(|i| reference[i] * reference[i])
+                        .sum::<f32>()
+                        .max(1e-9);
+                    let score = |offset: usize| {
+                        let mut dot = 0.;
+                        let mut energy = 1e-9;
+                        for (i, j) in sampled(offset).zip(sampled(0)) {
+                            dot += signal[i] * reference[j];
+                            energy += signal[i] * signal[i];
+                        }
+                        let distance = offset.abs_diff(center) as f32 / radius as f32;
+                        dot / (power * energy).sqrt()
+                            - 0.075 * ((power - energy).abs() / (power + energy))
+                            - 0.025 * distance.powi(2)
+                    };
+                    let min = center.saturating_sub(radius);
+                    let max = (center + radius).min(limit);
+                    let choose = |a, b| if score(b) > score(a) { b } else { a };
+                    let rough = (min..=max).step_by(stride).fold(center, choose);
+                    let expected = (rough.saturating_sub(stride).max(min)
+                        ..=(rough + stride).min(max))
+                        .fold(rough, choose);
+                    assert_eq!(
+                        find(
+                            &signal,
+                            &reference,
+                            center,
+                            limit,
+                            radius,
+                            stride,
+                            &mut scratch
+                        ),
+                        expected
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn pitch_shift_changes_the_tone_and_preserves_duration_and_stereo() {

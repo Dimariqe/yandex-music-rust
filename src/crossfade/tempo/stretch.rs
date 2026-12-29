@@ -157,7 +157,9 @@ fn join_position(
     };
     (width..count.saturating_sub(2 * width))
         .step_by((rate / 1000).max(1))
-        .min_by(|&i, &j| loss(i).total_cmp(&loss(j)))
+        .map(|i| (i, loss(i)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
 }
 
 fn handoff(wet: &mut [f32], dry: &[f32], rate: usize, channels: usize, start: bool) {
@@ -229,19 +231,23 @@ fn process(curve: Tempo, pcm: &[f32], rate: u32, channels: usize) -> Option<Vec<
     let start_rate = curve.media_time(0.01) / 0.01;
     stretch.seek(&pcm[..pre * channels], f64::from(start_rate));
     let extra = (latency as f32 * curve.end_ratio).round() as usize;
-    let needed = (input + pre + extra) * channels;
-    let padded;
-    let source = if pcm.len() >= needed {
-        &pcm[..needed]
-    } else {
-        padded = {
-            let mut frames = pcm.to_vec();
-            frames.resize(needed, 0.0);
-            frames
+    let mut pad = Vec::new();
+    let mut process_chunk = |begin: usize, end: usize, dst: &mut [f32]| {
+        let first = (pre + begin) * channels;
+        let last = (pre + end) * channels;
+        let chunk = if let Some(data) = pcm.get(first..last) {
+            data
+        } else {
+            pad.clear();
+            pad.extend_from_slice(pcm.get(first..).unwrap_or_default());
+            pad.resize(last - first, 0.0);
+            &pad
         };
-        &padded
+        stretch.process(chunk, dst);
     };
-    let mut out = vec![0.0; output * channels];
+    let tail = pcm.len() - input * channels;
+    let mut out = Vec::with_capacity(output * channels + tail);
+    out.resize(output * channels, 0.0);
     let step = rate as usize / 100;
     let mut consumed = 0;
     for (i, dst) in out.chunks_mut(step * channels).enumerate() {
@@ -254,15 +260,13 @@ fn process(curve: Tempo, pcm: &[f32], rate: u32, channels: usize) -> Option<Vec<
         if next < consumed || next > input {
             return None;
         }
-        stretch.process(
-            &source[(pre + consumed) * channels..(pre + next) * channels],
-            dst,
-        );
+        process_chunk(consumed, next, dst);
         consumed = next;
     }
     out.copy_within(latency * channels.., 0);
-    stretch.process(
-        &source[(pre + input) * channels..],
+    process_chunk(
+        input,
+        input + extra,
         &mut out[(output - latency) * channels..],
     );
     Some(out)
