@@ -12,11 +12,18 @@ use std::path::PathBuf;
 
 const MAX_ASSET: usize = 16 << 20;
 
+#[derive(serde::Deserialize)]
+struct ArchiveEntry {
+    files: Option<std::collections::BTreeMap<String, ArchiveEntry>>,
+    offset: Option<String>,
+    size: Option<u64>,
+}
+
 pub struct Asar {
     file: File,
     base: u64,
     length: u64,
-    index: serde_json::Value,
+    index: ArchiveEntry,
 }
 
 /// Официального клиента под Linux нет, там ассеты только с сайта.
@@ -62,31 +69,32 @@ impl Asar {
         }
         let mut json = vec![0u8; json_len];
         file.read_exact(&mut json).ok()?;
-        let index: serde_json::Value = serde_json::from_slice(&json).ok()?;
-        index.get("files")?.as_object()?;
+        let index: ArchiveEntry = serde_json::from_slice(&json).ok()?;
+        index.files.as_ref()?;
         Some(Asar { file, base, length, index })
     }
 
-    pub fn list(&self, dir: &str) -> Vec<String> {
+    fn entry(&self, path: &str) -> Option<&ArchiveEntry> {
         let mut node = &self.index;
-        for part in dir.split('/') {
-            match node.get("files").and_then(|f| f.get(part)) {
-                Some(n) => node = n,
-                None => return Vec::new(),
-            }
+        for part in path.split('/') {
+            node = node.files.as_ref()?.get(part)?;
         }
-        node.get("files").and_then(|f| f.as_object()).map(|m| m.keys().cloned().collect()).unwrap_or_default()
+        Some(node)
+    }
+
+    pub fn list(&self, dir: &str) -> Vec<String> {
+        self.entry(dir)
+            .and_then(|n| n.files.as_ref())
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Первые `n` байт файла — чтобы не читать целиком всё подряд.
     pub fn read_prefix(&mut self, path: &str, n: usize) -> Option<Vec<u8>> {
-        let mut node = &self.index;
-        for part in path.split('/') {
-            node = node.get("files")?.get(part)?;
-        }
-        let offset: u64 = node.get("offset")?.as_str()?.parse().ok()?;
+        let entry = self.entry(path)?;
+        let offset: u64 = entry.offset.as_ref()?.parse().ok()?;
         let start = self.base.checked_add(offset)?;
-        let size = node.get("size")?.as_u64()?;
+        let size = entry.size?;
         if size > self.length.checked_sub(start)? {
             return None;
         }
@@ -412,7 +420,14 @@ mod tests {
         use std::io::Write;
         fn archive(size: u64, offset: u64) -> File {
             let mut file = tempfile::tempfile().unwrap();
-            let index = serde_json::json!({"files":{"entry":{"size":size,"offset":offset.to_string()}}}).to_string();
+            let index = serde_json::json!({"files":{
+                "entry":{"size":size,"offset":offset.to_string()},
+                "root":{"files":{
+                    "z.js":{"offset":"2","size":2,"integrity":{"algorithm":"test","blocks":["a","b"]}},
+                    "a.js":{"offset":"0","size":2},
+                    "outside":{"size":256,"unpacked":true}
+                }}
+            }}).to_string();
             let n = index.len() as u32;
             let block = n.next_multiple_of(4) + 8;
             for x in [4, block, block - 4, n] {
@@ -427,6 +442,13 @@ mod tests {
         let mut valid = Asar::from_file(archive(4, 0)).unwrap();
         assert_eq!(valid.read_prefix("entry", 2).unwrap(), b"da");
         assert_eq!(valid.read("entry").unwrap(), b"data");
+        assert_eq!(valid.list("root"), ["a.js", "outside", "z.js"]);
+        assert_eq!(valid.read("root/z.js").unwrap(), b"ta");
+        assert_eq!(valid.read("root/a.js").unwrap(), b"da");
+        assert!(valid.read("root/outside").is_none());
+        assert!(valid.read("root").is_none());
+        assert!(valid.read("root/../entry").is_none());
+        assert!(valid.list("entry").is_empty());
         for (size, offset) in [(5, 0), (3, 2), (u64::MAX, 0), (1, u64::MAX)] {
             let mut bad = Asar::from_file(archive(size, offset)).unwrap();
             assert!(bad.read("entry").is_none());

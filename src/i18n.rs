@@ -3,9 +3,8 @@
 //! совпадают с русским словарём оригинала, так что ключи не нужны.
 
 use crate::assets::Asar;
-use serde_json::Value;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 const CHUNKS: &str = "app/_next/static/chunks";
 
@@ -38,99 +37,205 @@ fn load(lang: &str) -> Option<HashMap<String, String>> {
             continue;
         }
         let path = format!("{CHUNKS}/{name}");
-        let head = asar.read_prefix(&path, 200)?;
+        let Some(head) = asar.read_prefix(&path, 200) else {
+            continue;
+        };
         if !String::from_utf8_lossy(&head).contains("JSON.parse('{\"a11y") {
             continue;
         }
         let Some(dict) = asar.read(&path).and_then(|b| parse(&String::from_utf8_lossy(&b))) else { continue };
         match detect(&dict) {
-            "ru" => ru = Some(dict),
-            l if l == lang => target = Some(dict),
+            Some("ru") => ru = Some(dict),
+            Some(l) if l == lang => target = Some(dict),
             _ => {}
         }
-    }
-    let (ru, target) = (ru?, target?);
-    let mut out = HashMap::new();
-    for (key, text) in ru {
-        if let Some(t) = target.get(&key) {
-            out.entry(text).or_insert_with(|| t.clone());
+        if ru.is_some() && target.is_some() {
+            break;
         }
     }
-    Some(out)
+    Some(translations(ru?, target?))
 }
 
-/// Язык словаря по буквам: казахские — kk, латиница с oʻ/gʻ — uz, латиница — en, иначе ru.
-fn detect(d: &HashMap<String, String>) -> &'static str {
-    let sample: String = ["a11y-regions.player", "entity-names.track", "entity-names.top-artists", "entity-names.text"]
+fn translations(
+    ru: BTreeMap<String, String>,
+    mut target: BTreeMap<String, String>,
+) -> HashMap<String, String> {
+    let mut out = HashMap::with_capacity(ru.len().min(target.len()));
+    for (key, text) in ru {
+        if let Some(t) = target.remove(&key) {
+            out.entry(text).or_insert(t);
+        }
+    }
+    out
+}
+
+fn detect(d: &BTreeMap<String, String>) -> Option<&'static str> {
+    let labels = [
+        "a11y-regions.player",
+        "entity-names.track",
+        "entity-names.top-artists",
+        "entity-names.text",
+    ];
+    let mut latin = 0;
+    let mut cyrillic = 0;
+    let mut kazakh = false;
+    for c in labels
         .iter()
         .filter_map(|k| d.get(*k))
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let all: String = d.values().take(300).cloned().collect();
-    if all.chars().any(|c| "қңүұәөғһі".contains(c)) {
-        "kk"
-    } else if sample.chars().any(|c| c.is_ascii_alphabetic()) {
-        if all.contains('ʻ') || all.contains('‘') { "uz" } else { "en" }
-    } else {
-        "ru"
+        .flat_map(|s| s.chars())
+    {
+        latin += usize::from(c.is_ascii_alphabetic());
+        cyrillic += usize::from(('\u{400}'..='\u{4ff}').contains(&c));
+        kazakh |= "қңүұәөғһіҚҢҮҰӘӨҒҺІ".contains(c);
     }
-}
-
-/// `JSON.parse('…')` webpack-чанка → ключ → текст. Сообщения с выбором (числа, пол) пропускаем,
-/// аргументы оставляем как `{name}`.
-fn parse(js: &str) -> Option<HashMap<String, String>> {
-    let a = js.find("JSON.parse('")? + "JSON.parse('".len();
-    let b = js.rfind("')")?;
-    let v: Value = serde_json::from_str(&unescape_js(js.get(a..b)?)).ok()?;
-    let mut out = HashMap::new();
-    for (k, parts) in v.as_object()? {
-        let Some(parts) = parts.as_array() else { continue };
-        let mut s = String::new();
-        let mut ok = true;
-        for p in parts {
-            let value = p.get("value").and_then(|x| x.as_str()).unwrap_or("");
-            match p.get("type").and_then(|x| x.as_u64()) {
-                Some(0) => s.push_str(value),
-                Some(1) => {
-                    s.push('{');
-                    s.push_str(value);
-                    s.push('}');
+    if latin > cyrillic {
+        let uz = d.values().any(|text| {
+            let mut last = ' ';
+            for c in text.chars() {
+                if matches!(last, 'o' | 'O' | 'g' | 'G') && matches!(c, 'ʻ' | '‘' | 'ʼ') {
+                    return true;
                 }
-                _ => ok = false,
+                last = c;
             }
-        }
-        if ok {
-            // Неразрывные пробелы — обычными: так они и рисуются у нас (см. group_digits).
-            out.insert(k.clone(), s.replace('\u{a0}', " "));
-        }
+            false
+        });
+        Some(if uz { "uz" } else { "en" })
+    } else if cyrillic > 0 {
+        Some(if kazakh { "kk" } else { "ru" })
+    } else {
+        None
     }
-    Some(out)
 }
 
-fn unescape_js(s: &str) -> String {
+#[derive(serde::Deserialize)]
+struct MessagePart {
+    #[serde(rename = "type")]
+    kind: Option<u64>,
+    value: Option<String>,
+}
+
+fn parse(js: &str) -> Option<BTreeMap<String, String>> {
+    let (_, value) = js.split_once("JSON.parse('")?;
+    let decoded = unescape_js(value)?;
+    let data: BTreeMap<String, Vec<MessagePart>> = match serde_json::from_str(&decoded) {
+        Ok(messages) => messages,
+        Err(_) => {
+            let entries: BTreeMap<String, serde_json::Value> =
+                serde_json::from_str(&decoded).ok()?;
+            entries
+                .into_iter()
+                .filter_map(|(key, value)| Some((key, serde_json::from_value(value).ok()?)))
+                .collect()
+        }
+    };
+    Some(
+        data.into_iter()
+            .filter_map(|(key, parts)| {
+                let mut s = String::new();
+                for p in parts {
+                    let text = p.value?;
+                    match p.kind? {
+                        0 if s.is_empty() => s = text,
+                        0 => s.push_str(&text),
+                        1 => {
+                            s.push('{');
+                            s.push_str(&text);
+                            s.push('}');
+                        }
+                        _ => return None,
+                    }
+                }
+                if s.contains('\u{a0}') {
+                    s = s.replace('\u{a0}', " ");
+                }
+                Some((key, s))
+            })
+            .collect(),
+    )
+}
+
+fn unescape_js(s: &str) -> Option<String> {
     let mut out = String::with_capacity(s.len());
-    let mut it = s.chars().peekable();
+    let mut it = s.chars();
     while let Some(c) = it.next() {
+        if c == '\'' {
+            return it.as_str().trim_start().starts_with(')').then_some(out);
+        }
         if c != '\\' {
             out.push(c);
             continue;
         }
-        match it.next() {
-            Some('x') => {
-                let h: String = it.by_ref().take(2).collect();
-                out.extend(u32::from_str_radix(&h, 16).ok().and_then(char::from_u32));
+        match it.next()? {
+            code @ ('x' | 'u') => {
+                let read = |it: &mut std::str::Chars<'_>, n: usize| {
+                    (0..n).try_fold(0u32, |v, _| Some(16 * v + it.next()?.to_digit(16)?))
+                };
+                let mut cp = read(&mut it, if code == 'x' { 2 } else { 4 })?;
+                if (0xd800..=0xdbff).contains(&cp) {
+                    if it.next()? != '\\' || it.next()? != 'u' {
+                        return None;
+                    }
+                    let low = read(&mut it, 4)?;
+                    if !(0xdc00..=0xdfff).contains(&low) {
+                        return None;
+                    }
+                    cp = 0x10000 + ((cp - 0xd800) << 10) + low - 0xdc00;
+                }
+                out.push(char::from_u32(cp)?);
             }
-            Some('u') => {
-                let h: String = it.by_ref().take(4).collect();
-                out.extend(u32::from_str_radix(&h, 16).ok().and_then(char::from_u32));
-            }
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('r') => out.push('\r'),
-            Some(o) => out.push(o),
-            None => {}
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            other => out.push(other),
         }
     }
-    out
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dictionaries_use_the_language_of_the_labels_and_resolve_duplicate_strings_consistently() {
+        let mut labels = BTreeMap::from([
+            ("entity-names.text".into(), "Matn".into()),
+            ("entity-names.track".into(), "Trek".into()),
+            ("example".into(), "Қазақша".into()),
+            ("last".into(), "ko‘rish".into()),
+        ]);
+        assert_eq!(detect(&labels), Some("uz"));
+        labels.remove("last");
+        assert_eq!(detect(&labels), Some("en"));
+        labels.insert("entity-names.text".into(), "Мәтін".into());
+        labels.insert("entity-names.track".into(), "Трек".into());
+        assert_eq!(detect(&labels), Some("kk"));
+        labels.insert("entity-names.text".into(), "Текст".into());
+        assert_eq!(detect(&labels), Some("ru"));
+        let ru = BTreeMap::from([
+            ("promo".into(), "Войти".into()),
+            ("authorization".into(), "Войти".into()),
+        ]);
+        let kk = BTreeMap::from([
+            ("authorization".into(), "Кіру".into()),
+            ("promo".into(), "Қосу".into()),
+        ]);
+        assert_eq!(translations(ru, kk)["Войти"], "Кіру");
+    }
+
+    #[test]
+    fn dictionary_messages_preserve_escaped_text_and_skip_only_invalid_labels() {
+        let js = r#"JSON.parse('{"ok":[{"type":0,"value":"O\u02bbz\x20\ud83d\ude00\u00a0"},{"type":1,"value":"name"}],"skip":[{"type":6,"value":"plural"}],"bad":123,"apostrophe":[{"type":0,"value":"Don\'t"}]}');f('other')"#;
+        let dict = parse(js).unwrap();
+        assert_eq!(dict.len(), 2);
+        assert_eq!(dict["ok"], "Oʻz 😀 {name}");
+        assert_eq!(dict["apostrophe"], "Don't");
+        for bad in [
+            r#"JSON.parse('{"bad":"\ud800"}')"#,
+            "JSON.parse('{}",
+            "JSON.parse('{')",
+        ] {
+            assert!(parse(bad).is_none());
+        }
+    }
 }
