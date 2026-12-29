@@ -157,17 +157,126 @@ pub fn install(r: &Release) -> Result<PathBuf, String> {
     let mut new = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
     verify_stream(&mut response, new.as_file_mut(), *size, sha)?;
     new.as_file_mut().sync_all().map_err(|e| e.to_string())?;
-    let old = old_path(&exe);
-    if old.exists() {
-        return Err("Предыдущее обновление ещё не завершено".into());
+    replace(&exe, new, sha)?;
+    Ok(exe)
+}
+
+struct Pending {
+    dir: PathBuf,
+    previous: PathBuf,
+    receipt: PathBuf,
+}
+
+fn digest(path: &Path) -> Result<String, String> {
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+impl Pending {
+    fn for_exe(exe: &Path) -> Result<Self, String> {
+        let name = exe.file_name().ok_or("Нет имени приложения")?;
+        let mut path = exe.as_os_str().to_owned();
+        path.push(".update");
+        let dir = PathBuf::from(path);
+        Ok(Self {
+            previous: old_path(&dir.join(name)),
+            receipt: dir.join("checksums"),
+            dir,
+        })
     }
-    std::fs::rename(&exe, &old).map_err(|e| format!("Не удалось заменить приложение: {e}"))?;
-    if let Err(e) = new.persist_noclobber(&exe) {
-        std::fs::rename(&old, &exe)
-            .map_err(|err| format!("Не удалось восстановить {}: {err}", old.display()))?;
+
+    fn prepare(exe: &Path, next: &str) -> Result<Self, String> {
+        let previous = digest(exe)?;
+        let saved = Self::for_exe(exe)?;
+        std::fs::create_dir(&saved.dir).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                "Предыдущее обновление ещё не завершено".to_owned()
+            } else {
+                e.to_string()
+            }
+        })?;
+        let mut file = std::fs::File::create_new(&saved.receipt).map_err(|e| {
+            let _ = std::fs::remove_dir(&saved.dir);
+            e.to_string()
+        })?;
+        let hashes = format!("{previous}{next}");
+        if let Err(e) =
+            std::io::Write::write_all(&mut file, hashes.as_bytes()).and_then(|_| file.sync_all())
+        {
+            drop(file);
+            saved.finish();
+            return Err(e.to_string());
+        }
+        Ok(saved)
+    }
+
+    fn verify(&self, exe: &Path) -> Result<(), String> {
+        fn matches(path: &Path, accept: impl FnOnce(&std::fs::Metadata) -> bool) -> bool {
+            path.symlink_metadata().is_ok_and(|meta| {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if meta.file_attributes() & 0x400 != 0 {
+                        return false;
+                    }
+                }
+                accept(&meta)
+            })
+        }
+        if !matches(&self.dir, std::fs::Metadata::is_dir)
+            || !matches(&self.previous, std::fs::Metadata::is_file)
+            || !matches(exe, std::fs::Metadata::is_file)
+            || !matches(&self.receipt, |m| m.is_file() && m.len() == 128)
+        {
+            return Err("Не найдена резервная копия обновления".into());
+        }
+        let receipt = std::fs::read(&self.receipt).map_err(|e| e.to_string())?;
+        if receipt != format!("{}{}", digest(&self.previous)?, digest(exe)?).as_bytes() {
+            return Err("Файлы обновления изменились".into());
+        }
+        Ok(())
+    }
+
+    fn finish(&self) {
+        let _ = std::fs::remove_file(&self.receipt);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+
+    fn discard(&self, exe: &Path) -> Result<bool, String> {
+        self.verify(exe)?;
+        if std::fs::remove_file(&self.previous).is_err() {
+            return Ok(false);
+        }
+        self.finish();
+        Ok(true)
+    }
+}
+
+fn replace(exe: &Path, new: tempfile::NamedTempFile, sha: &str) -> Result<(), String> {
+    let saved = Pending::prepare(exe, sha)?;
+    if let Err(e) = std::fs::rename(exe, &saved.previous) {
+        saved.finish();
+        return Err(format!("Не удалось заменить приложение: {e}"));
+    }
+    if let Err(e) = new.persist_noclobber(exe) {
+        if !matches!(exe.symlink_metadata(),Err(err) if err.kind()==std::io::ErrorKind::NotFound) {
+            return Err(format!(
+                "Путь приложения уже занят. Предыдущая версия сохранена в {}",
+                saved.previous.display()
+            ));
+        }
+        std::fs::rename(&saved.previous, exe).map_err(|err| {
+            format!(
+                "Не удалось восстановить {}: {err}",
+                saved.previous.display()
+            )
+        })?;
+        saved.finish();
         return Err(format!("Не удалось заменить приложение: {}", e.error));
     }
-    Ok(exe)
+    Ok(())
 }
 
 fn verify_stream(
@@ -198,19 +307,18 @@ fn verify_stream(
 }
 
 pub fn rollback(exe: &Path) -> Result<(), String> {
-    let old = old_path(exe);
-    if !old.is_file() {
-        return Err("Предыдущая версия отсутствует".into());
-    }
+    let saved = Pending::for_exe(exe)?;
+    saved.verify(exe)?;
     let candidate = tempfile::tempdir_in(exe.parent().ok_or("Нет папки приложения")?)
         .map_err(|e| e.to_string())?;
     let failed = candidate.path().join("failed.exe");
     std::fs::rename(exe, &failed).map_err(|e| e.to_string())?;
-    if let Err(e) = std::fs::rename(&old, exe) {
+    if let Err(e) = std::fs::rename(&saved.previous, exe) {
         std::fs::rename(&failed, exe)
             .map_err(|err| format!("Восстановление не удалось: {e}, {err}"))?;
         return Err(e.to_string());
     }
+    saved.finish();
     Ok(())
 }
 
@@ -231,13 +339,15 @@ pub fn cleanup() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let old = old_path(&exe);
-    if !old.exists() {
+    let Ok(saved) = Pending::for_exe(&exe) else {
+        return;
+    };
+    if !saved.dir.exists() {
         return;
     }
     std::thread::spawn(move || {
         for _ in 0..10 {
-            if std::fs::remove_file(&old).is_ok() || !old.exists() {
+            if !matches!(saved.discard(&exe), Ok(false)) {
                 return;
             }
             std::thread::sleep(Duration::from_secs(2));
@@ -261,10 +371,105 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("test.exe");
-        std::fs::write(&exe, b"broken").unwrap();
-        std::fs::write(old_path(&exe), b"working").unwrap();
+        std::fs::write(&exe, b"working").unwrap();
+        stage(&exe, b"broken").unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"broken");
         rollback(&exe).unwrap();
-        assert_eq!(std::fs::read(exe).unwrap(), b"working");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"working");
+        assert!(!Pending::for_exe(&exe).unwrap().dir.exists());
+    }
+
+    fn stage(exe: &Path, data: &[u8]) -> Result<(), String> {
+        let mut next = tempfile::NamedTempFile::new_in(exe.parent().unwrap()).unwrap();
+        std::io::Write::write_all(&mut next, data).unwrap();
+        replace(exe, next, &format!("{:x}", Sha256::digest(data)))
+    }
+
+    #[test]
+    fn only_a_verified_update_can_remove_its_own_previous_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("Мой плеер.exe");
+        let other = old_path(&exe);
+        let pending = Pending::for_exe(&exe).unwrap();
+        std::fs::write(&exe, b"original").unwrap();
+        std::fs::write(&other, b"unrelated").unwrap();
+        assert!(pending.discard(&exe).is_err());
+        assert!(rollback(&exe).is_err());
+        stage(&exe, b"updated").unwrap();
+        assert!(stage(&exe, b"not-now").is_err());
+        assert_eq!(std::fs::read(&pending.previous).unwrap(), b"original");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"updated");
+        assert!(pending.discard(&exe).unwrap());
+        assert!(!pending.dir.exists());
+        assert_eq!(std::fs::read(&other).unwrap(), b"unrelated");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"updated");
+    }
+
+    #[test]
+    fn a_failed_launch_restores_the_original_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("player.exe");
+        std::fs::write(&exe, b"original").unwrap();
+        stage(&exe, b"invalid program").unwrap();
+        assert!(relaunch(&exe).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"original");
+        assert!(!Pending::for_exe(&exe).unwrap().dir.exists());
+    }
+
+    #[test]
+    fn changed_files_cannot_be_removed_or_restored_as_an_update() {
+        for n in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = dir.path().join("player.exe");
+            std::fs::write(&exe, b"old").unwrap();
+            stage(&exe, b"new").unwrap();
+            let saved = Pending::for_exe(&exe).unwrap();
+            let changed = [&exe, &saved.previous, &saved.receipt][n];
+            std::fs::write(changed, b"unrelated").unwrap();
+            assert!(saved.discard(&exe).is_err());
+            assert!(rollback(&exe).is_err());
+            assert_eq!(std::fs::read(changed).unwrap(), b"unrelated");
+            assert!(saved.previous.is_file() && saved.receipt.is_file() && exe.is_file());
+        }
+    }
+
+    #[test]
+    fn update_directory_is_never_reused_or_removed_recursively() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("app.exe");
+        std::fs::write(&exe, b"original").unwrap();
+        let saved = Pending::for_exe(&exe).unwrap();
+        std::fs::create_dir(&saved.dir).unwrap();
+        std::fs::write(&saved.previous, b"unrelated").unwrap();
+        assert!(stage(&exe, b"next").is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"original");
+        assert_eq!(std::fs::read(&saved.previous).unwrap(), b"unrelated");
+        let second = dir.path().join("second.exe");
+        std::fs::write(&second, b"old").unwrap();
+        stage(&second, b"updated").unwrap();
+        let saved = Pending::for_exe(&second).unwrap();
+        let other = saved.dir.join("keep.txt");
+        std::fs::write(&other, b"keep").unwrap();
+        assert!(saved.discard(&second).unwrap());
+        assert_eq!(std::fs::read(&other).unwrap(), b"keep");
+        assert!(!saved.previous.exists() && !saved.receipt.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_cannot_substitute_for_the_previous_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("app.exe");
+        std::fs::write(&exe, b"old").unwrap();
+        stage(&exe, b"updated").unwrap();
+        let saved = Pending::for_exe(&exe).unwrap();
+        let target = dir.path().join("elsewhere");
+        std::fs::rename(&saved.previous, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &saved.previous).unwrap();
+        assert!(saved.discard(&exe).is_err());
+        assert!(rollback(&exe).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"updated");
     }
 
     #[test]

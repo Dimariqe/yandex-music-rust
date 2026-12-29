@@ -2941,7 +2941,9 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
     if !start_hidden {
         reveal(&ui);
     }
-    Timer::single_shot(Duration::from_secs(3),crate::update::cleanup);
+    if cfg!(windows) {
+        Timer::single_shot(Duration::from_secs(3), crate::update::cleanup);
+    }
     if let Some(cfg) = saved_login {
         Timer::single_shot(Duration::ZERO, move || restore_login(cfg));
     } else {
