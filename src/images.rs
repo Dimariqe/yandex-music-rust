@@ -26,7 +26,18 @@ struct Request {
 }
 
 type Queue = Arc<(Mutex<Vec<Request>>, Condvar)>;
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub(crate) enum ImageTarget {
+    Player,
+    Fullscreen,
+    WaveCover,
+    WaveArtist,
+    Preview,
+    Notice,
+}
+
 enum Recipient {
+    Target(ImageTarget),
     Model(std::rc::Weak<dyn std::any::Any>),
     Persistent,
     Page,
@@ -69,6 +80,7 @@ struct Inner {
     bytes: usize,
     tick: u64,
     waiting: HashMap<String, Group>,
+    targets: HashMap<ImageTarget, String>,
     files: u64,
     missing: HashSet<String>,
     covers: Arc<FolderCovers>,
@@ -245,6 +257,54 @@ impl Images {
         self.request(url, px, true, f)
     }
 
+    pub fn replace(
+        &self,
+        target: ImageTarget,
+        url: &str,
+        px: u32,
+        f: impl FnOnce(&Image) + 'static,
+    ) {
+        self.enqueue(url, px, Recipient::Target(target), None, f);
+    }
+
+    pub fn player_cover(
+        &self,
+        track: &crate::api::Track,
+        px: u32,
+        large: bool,
+        f: impl FnOnce(&Image) + 'static,
+    ) {
+        let target = if large {
+            ImageTarget::Fullscreen
+        } else {
+            ImageTarget::Player
+        };
+        if track.local.is_some() || track.cover.is_none() {
+            self.dismiss(target);
+        }
+        self.track_for(track, px, Recipient::Target(target), f);
+    }
+
+    pub fn dismiss(&self, target: ImageTarget) {
+        let mut inner = self.inner.borrow_mut();
+        let Some(key) = inner.targets.remove(&target) else {
+            return;
+        };
+        let Some(group) = inner.waiting.get_mut(&key) else {
+            return;
+        };
+        group
+            .callbacks
+            .retain(|(r, _)| r.alive() && !matches!(r, Recipient::Target(t) if *t == target));
+        if group.callbacks.is_empty() {
+            group.load.cancel();
+            inner.waiting.remove(&key);
+            drop(inner);
+            self.queue.0.lock().unwrap().retain(|r| !r.load.cancelled());
+        }
+    }
+
+    #[cfg(test)]
     pub fn track(&self, track: &crate::api::Track, px: u32, cancellable: bool, f: impl FnOnce(&Image) + 'static) {
         self.track_for(track, px, Recipient::for_page(cancellable), f);
     }
@@ -288,11 +348,25 @@ impl Images {
 
     fn enqueue(&self, url: &str, px: u32, recipient: Recipient, file: Option<Artwork>, f: impl FnOnce(&Image) + 'static) {
         if url.trim_start_matches("https://").is_empty() {
+            if let Recipient::Target(target) = recipient {
+                self.dismiss(target);
+            }
             return;
         }
         // Один адрес в разных размерах — разные записи: картинка декодируется точно под место.
         let key = format!("{url}#{px}");
         let url = key.as_str();
+        if let Recipient::Target(target) = &recipient {
+            let changed = self
+                .inner
+                .borrow()
+                .targets
+                .get(target)
+                .is_some_and(|old| old != url);
+            if changed {
+                self.dismiss(*target);
+            }
+        }
         let mut inner = self.inner.borrow_mut();
         inner.tick += 1;
         let tick = inner.tick;
@@ -303,14 +377,27 @@ impl Images {
             f(&image);
             return;
         }
+        if let Recipient::Target(target) = &recipient {
+            inner.targets.insert(*target, key.clone());
+        }
         let group = inner.waiting.entry(key.clone()).or_default();
+        if let Recipient::Target(target) = &recipient {
+            if let Some((_, callback)) = group
+                .callbacks
+                .iter_mut()
+                .find(|(r, _)| matches!(r, Recipient::Target(t) if t == target))
+            {
+                *callback = Box::new(f);
+                return;
+            }
+        }
         if let Recipient::Row(i) = &recipient {
             if group.callbacks.iter().any(|(r, _)| matches!(r, Recipient::Row(j) if i == j)) {
                 return;
             }
         }
         let first = group.callbacks.is_empty();
-        let cancellable = !matches!(recipient, Recipient::Persistent);
+        let cancellable = !matches!(recipient, Recipient::Persistent | Recipient::Target(_));
         group.callbacks.push((recipient, Box::new(f)));
         let load = group.load.clone();
         drop(inner);
@@ -334,7 +421,12 @@ impl Images {
     }
 
     pub fn cancel_pending(&self) {
-        self.retain(|recipient| matches!(recipient, Recipient::Persistent | Recipient::Model(_)));
+        self.retain(|recipient| {
+            matches!(
+                recipient,
+                Recipient::Persistent | Recipient::Model(_) | Recipient::Target(_)
+            )
+        });
     }
 
     pub fn keep_rows(&self, visible: std::ops::Range<usize>) {
@@ -392,6 +484,7 @@ impl Images {
 
     pub fn end_session(&self) {
         self.retain(|_| false);
+        self.inner.borrow_mut().targets.clear();
         self.clear();
     }
 
@@ -427,6 +520,11 @@ impl Images {
     fn done(&self, url: String, buf: Option<SharedPixelBuffer<Rgba8Pixel>>) {
         let mut inner = self.inner.borrow_mut();
         let Some(Group { callbacks: waiters, .. }) = inner.waiting.remove(&url) else { return };
+        for (recipient, _) in &waiters {
+            if let Recipient::Target(target) = recipient {
+                inner.targets.remove(target);
+            }
+        }
         if waiters.is_empty() {
             return;
         }
@@ -733,4 +831,43 @@ impl Images {
             task.finish(self, Some(SharedPixelBuffer::new(1,1)));
         }
     }
+}
+
+#[test]
+fn replacing_artwork_preserves_shared_requests_and_only_updates_the_visible_targets() {
+    let images = Images::isolated();
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let ask = |place, url: &str, value: u32| {
+        let events = events.clone();
+        images.replace(place, url, 40, move |_| events.borrow_mut().push(value));
+    };
+    ask(ImageTarget::Preview, "shared", 1);
+    ask(ImageTarget::Player, "shared", 2);
+    let first = images.queue.0.lock().unwrap().pop().unwrap();
+    ask(ImageTarget::Preview, "new", 3);
+    let second = images.queue.0.lock().unwrap().pop().unwrap();
+    for i in 4..204 {
+        ask(ImageTarget::Preview, "new", i);
+        ask(ImageTarget::Notice, &format!("notice-{i}"), i);
+        ask(ImageTarget::Fullscreen, &format!("large-{i}"), i);
+        assert_eq!(images.queue.0.lock().unwrap().len(), 2);
+        let inner = images.inner.borrow();
+        assert_eq!(inner.waiting.len(), 4);
+        assert_eq!(inner.waiting["new#40"].callbacks.len(), 1);
+        assert_eq!(inner.targets.len(), 4);
+    }
+    images.dismiss(ImageTarget::Fullscreen);
+    images.dismiss(ImageTarget::Notice);
+    images.cancel_pending();
+    assert!(images.queue.0.lock().unwrap().is_empty());
+    second.finish(&images, Some(SharedPixelBuffer::new(40, 40)));
+    first.finish(&images, Some(SharedPixelBuffer::new(40, 40)));
+    assert_eq!(*events.borrow(), vec![203, 2]);
+    assert!(images.inner.borrow().targets.is_empty());
+    ask(ImageTarget::Preview, "never", 204);
+    let stale = images.queue.0.lock().unwrap().pop().unwrap();
+    ask(ImageTarget::Preview, "shared", 205);
+    stale.finish(&images, Some(SharedPixelBuffer::new(40, 40)));
+    assert_eq!(*events.borrow(), vec![203, 2, 205]);
+    assert!(images.inner.borrow().waiting.is_empty());
 }

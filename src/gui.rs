@@ -21,7 +21,7 @@ mod wave_visual;
 use crate::api::{album_kind_word, personal_wave_seeds, Account, AccountError, Album, Api, Card, Collection, Pin, Playlist, Track, WaveFilters, WheelAction};
 use crate::assets::Sprite;
 use crate::config::{log, Config, LoginStorage};
-use crate::images::Images;
+use crate::images::{ImageTarget, Images};
 use crate::net::{tracks_word, Data, ListData, Net};
 use crate::player::{After, Cmd, ListKind, Player, Repeat, Source, Status};
 use crate::sys;
@@ -101,7 +101,7 @@ struct State {
     list_shown: Option<Arc<Data>>,
     history: Vec<(Page, Option<String>)>,
     forward: Vec<(Page, Option<String>)>,
-    track_id: Option<String>,
+    displayed_track: Option<Track>,
     wave_art_track: Option<String>,
     wave_words_for: Option<(String, Vec<String>)>,
     wave_filters: WaveFilters,
@@ -264,13 +264,20 @@ impl Ctx {
 
     fn toast(self: &Rc<Self>, msg: impl Into<String>) {
         let ui = self.ui();
+        self.images.dismiss(ImageTarget::Notice);
+        ui.global::<App>().set_toast_cover(Image::default());
         ui.global::<App>().set_toast_has_cover(false);
         ui.global::<App>().set_toast(crate::i18n::tr(&msg.into()).into());
         let t = Timer::default();
-        let weak = self.ui.clone();
+        let weak = Rc::downgrade(self);
         t.start(TimerMode::SingleShot, Duration::from_secs(4), move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.global::<App>().set_toast(SharedString::new());
+            if let Some(ctx) = weak.upgrade() {
+                ctx.images.dismiss(ImageTarget::Notice);
+                let ui = ctx.ui();
+                let app = ui.global::<App>();
+                app.set_toast(SharedString::new());
+                app.set_toast_has_cover(false);
+                app.set_toast_cover(Image::default());
             }
         });
         self.st.borrow_mut().toast_timer = Some(t);
@@ -391,9 +398,16 @@ impl Ctx {
         if visible && app.get_fullscreen() && app.get_fs_mode() == 1 {
             self.sync_queue(&s);
         } else if self.st.borrow_mut().queue_snapshot.take().is_some() {
+            let previous = app.get_queue();
             app.set_queue(ModelRc::default());
+            self.images.release_models(&[previous.as_any()]);
         }
         self.sync_lyrics(&s, false);
+        if !app.get_fullscreen() { self.images.dismiss(ImageTarget::Fullscreen); }
+        if !app.get_cover_open() {
+            self.images.dismiss(ImageTarget::Preview);
+            if app.get_cover_view().size().width > 0 { app.set_cover_view(Image::default()); }
+        }
         if !app.get_fullscreen() && app.get_cover_big().size().width > 0 {
             app.set_cover_big(Image::default());
             self.images.trim();
@@ -401,7 +415,7 @@ impl Ctx {
         self.sync_lyric_timer(visible && s.playing && app.get_fullscreen()
             && app.get_fs_mode() == 2 && !self.st.borrow().lyrics.is_empty());
         let Some(t) = s.track.filter(|_| started) else {
-            if !app.get_track_id().is_empty() || self.st.borrow().track_id.is_some() {
+            if !app.get_track_id().is_empty() || self.st.borrow().displayed_track.is_some() {
                 self.clear_current_track(&app);
             }
             return;
@@ -419,12 +433,11 @@ impl Ctx {
             }
         }
         app.set_liked(self.player.is_liked(&t.id));
-        let changed = self.st.borrow().track_id.as_deref() != Some(t.id.as_str());
+        let changed = self.st.borrow().displayed_track.as_ref() != Some(&t);
         if app.get_track_id().as_str() != t.id {
             app.set_track_id(t.id.clone().into());
         }
         if changed {
-            self.st.borrow_mut().track_id = Some(t.id.clone());
             app.set_title(t.title.clone().into());
             app.set_artists(t.artists.clone().into());
             let names: Vec<SharedString> = t.artist_list.iter().map(|a| SharedString::from(a.name.as_str())).collect();
@@ -448,14 +461,18 @@ impl Ctx {
             Page::Artist => self.show_artist_current(&s.source, Some(&t)),
             _ => {}
         }
+        if changed { self.st.borrow_mut().displayed_track = Some(t); }
     }
 
     fn clear_current_track(&self, app: &App) {
         {
             let mut st = self.st.borrow_mut();
-            st.track_id = None;
+            st.displayed_track = None;
             st.wave_art_track = None;
             st.wave_words_for = None;
+        }
+        for target in [ImageTarget::Player, ImageTarget::Fullscreen, ImageTarget::WaveCover, ImageTarget::WaveArtist] {
+            self.images.dismiss(target);
         }
         app.set_list_current(-1);
         app.set_ar_current(-1);
@@ -517,6 +534,8 @@ impl Ctx {
         let app = ui.global::<App>();
         app.set_wave_artwork(Image::default());
         app.set_wave_artwork_is_artist(false);
+        self.images.dismiss(ImageTarget::WaveArtist);
+        self.images.dismiss(ImageTarget::WaveCover);
         let album_px = self.size_for(300.0);
         if let Some(url) = track.cover_url(album_px) {
             self.set_wave_image(key.clone(), &url, album_px, false);
@@ -539,7 +558,8 @@ impl Ctx {
 
     fn set_wave_image(self: &Rc<Self>, key: String, url: &str, px: u32, is_artist: bool) {
         let weak = Rc::downgrade(self);
-        self.images.get(url, px, move |image| {
+        let target = if is_artist { ImageTarget::WaveArtist } else { ImageTarget::WaveCover };
+        self.images.replace(target, url, px, move |image| {
             let Some(ctx) = weak.upgrade() else { return };
             if ctx.st.borrow().wave_art_track.as_ref() != Some(&key) {
                 return;
@@ -701,12 +721,16 @@ impl Ctx {
             .map(|p| PinItem { title: p.title.clone().into(), subtitle: p.subtitle.clone().into(), cover: Image::default(), round: p.round })
             .collect();
         let model = Rc::new(VecModel::from(items));
-        self.ui().global::<App>().set_pins(ModelRc::from(model.clone()));
+        let ui = self.ui();
+        let app = ui.global::<App>();
+        let previous = app.get_pins();
+        app.set_pins(ModelRc::from(model.clone()));
         let size = self.size_for(40.0);
         for (i, p) in pins.iter().enumerate() {
             if let Some(uri) = &p.cover {
-                let m = model.clone();
-                self.images.get(&crate::api::pic(uri, size), size, move |img| {
+                let weak = Rc::downgrade(&model);
+                self.images.for_model(&model, &crate::api::pic(uri, size), size, move |img| {
+                    let Some(m) = weak.upgrade() else { return };
                     if let Some(mut row) = m.row_data(i) {
                         row.cover = img.clone();
                         m.set_row_data(i, row);
@@ -714,6 +738,7 @@ impl Ctx {
                 });
             }
         }
+        self.images.release_models(&[previous.as_any()]);
         self.st.borrow_mut().pins = pins;
     }
 
@@ -1424,7 +1449,7 @@ impl Ctx {
     fn start(self: &Rc<Self>) {
         self.st.borrow_mut().started = true;
         self.player.send(Cmd::Resume);
-        self.st.borrow_mut().track_id = None;
+        self.st.borrow_mut().displayed_track = None;
         self.sync_player();
     }
 
@@ -2157,7 +2182,7 @@ fn context(
             list_shown: None,
             history: Vec::new(),
             forward: Vec::new(),
-            track_id: None,
+            displayed_track: None,
             wave_art_track: None,
             wave_words_for: None,
             wave_filters: WaveFilters::default(),
@@ -4559,7 +4584,7 @@ impl Ctx {
         let size = self.size_for(if large { 400.0 } else { 96.0 });
         let weak = self.ui.clone();
         let id = t.id.clone();
-        self.images.track(t, size, false, move |img| {
+        self.images.player_cover(t, size, large, move |img| {
             let Some(ui) = weak.upgrade() else { return };
             let app = ui.global::<App>();
             if app.get_track_id().as_str() != id {
@@ -4967,7 +4992,7 @@ impl Ctx {
     fn like(self: &Rc<Self>, t: Track) {
         if t.local.is_some() { self.toast("Трек хранится на устройстве"); return; }
         #[cfg(any(windows, target_os = "macos"))]
-        if !self.player.is_liked(&t.id) && self.st.borrow().track_id.as_deref() == Some(t.id.as_str()) {
+        if !self.player.is_liked(&t.id) && self.st.borrow().displayed_track.as_ref().is_some_and(|shown| shown.id == t.id) {
             self.wave_visual.like();
         }
         self.player.send(Cmd::LikeTrack(t));
@@ -4982,12 +5007,11 @@ impl Ctx {
         self.toast(msg);
         let ui = self.ui();
         let app = ui.global::<App>();
-        app.set_toast_cover(Image::default());
-        app.set_toast_has_cover(true);
         let size = self.size_for(40.0);
         if let Some(url) = t.cover_url(size) {
+            app.set_toast_has_cover(true);
             let w = self.ui.clone();
-            self.images.get(&url, size, move |img| {
+            self.images.replace(ImageTarget::Notice, &url, size, move |img| {
                 if let Some(ui) = w.upgrade() {
                     ui.global::<App>().set_toast_cover(img.clone());
                 }
@@ -5196,8 +5220,8 @@ fn register_extra(app: &App) {
             app.set_cover_open(true);
             let size = c.size_for(600.0);
             let w = c.ui.clone();
-            c.images.get(&crate::api::pic(&uri, size), size, move |img| {
-                if let Some(ui) = w.upgrade() {
+            c.images.replace(ImageTarget::Preview, &crate::api::pic(&uri, size), size, move |img| {
+                if let Some(ui) = w.upgrade().filter(|ui| ui.global::<App>().get_cover_open()) {
                     ui.global::<App>().set_cover_view(img.clone());
                 }
             });

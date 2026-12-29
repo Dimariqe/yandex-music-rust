@@ -1496,3 +1496,50 @@ fn end_session_releases_views_and_rejects_late_results_from_the_previous_player(
     clean();
     assert!(commands().is_empty());
 }
+
+#[test]
+fn changing_editions_and_closing_artwork_cannot_leave_the_old_image_or_song_details() {
+    let (ctx, ui, net, _) = test_view(Api::new(""));
+    let app = ui.global::<App>();
+    let mut t = view_track(80);
+    t.album_id = Some("42".into());
+    t.cover = Some("test/album-a/%%".into());
+    t.version = "A".into();
+    ctx.player.set_snapshot(|s| s.track = Some(t.clone()));
+    ctx.sync_player();
+    ctx.images.paint_pending();
+    assert_eq!(app.get_track_version(), "A");
+    assert_eq!(app.get_cover().size().width, 1);
+    t.album_id = Some("43".into());
+    t.version = "B".into();
+    t.cover = None;
+    ctx.player.set_snapshot(|s| s.track = Some(t.clone()));
+    ctx.sync_player();
+    assert_eq!(app.get_track_version(), "B");
+    assert_eq!(app.get_cover().size().width, 0);
+    ctx.like_notice(&t, true);
+    assert!(!app.get_toast_has_cover());
+    t.cover = Some("test/album-b/%%".into());
+    ctx.like_notice(&t, false);
+    ctx.images.paint_pending();
+    assert_eq!(app.get_toast_cover().size().width, 1);
+    view_time(4100);
+    assert!(app.get_toast().is_empty());
+    assert!(!app.get_toast_has_cover());
+    assert_eq!(app.get_toast_cover().size().width, 0);
+    let mut d = tracks_page(ListKind::Album, vec![t]);
+    let Data::List(l) = &mut d else { panic!() };
+    l.covers = vec!["test/view/%%".into()];
+    net.seed("album:42", Some(Ok(d)));
+    ctx.navigate(Page::List, Some("album:42".into()), true);
+    app.invoke_open_cover("list".into());
+    app.set_cover_open(false);
+    ctx.images.paint_pending();
+    assert_eq!(app.get_cover_view().size().width, 0);
+    app.invoke_open_cover("list".into());
+    ctx.images.paint_pending();
+    assert_eq!(app.get_cover_view().size().width, 1);
+    app.set_cover_open(false);
+    ctx.sync_player();
+    assert_eq!(app.get_cover_view().size().width, 0);
+}
