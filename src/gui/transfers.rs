@@ -1,0 +1,1020 @@
+use super::*;
+use crate::{audio_decoder::Decoder, stream::Buf};
+use std::collections::VecDeque;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use tempfile::{NamedTempFile, TempPath};
+
+#[derive(Debug)]
+enum Failure {
+    Interrupted(String),
+    Failed(String),
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl Failure {
+    fn message(self) -> String {
+        match self {
+            Self::Interrupted(s) | Self::Failed(s) => s,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Origin {
+    Playback,
+    Replacement,
+    Stream,
+    Lossless,
+}
+
+struct Progress<'a> {
+    stop: &'a AtomicBool,
+    report: &'a mut dyn FnMut(f32),
+}
+
+impl Progress<'_> {
+    fn check(&self) -> Result<(), String> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err("Скачивание остановлено".into());
+        }
+        Ok(())
+    }
+
+    fn delay(&self, seconds: u64) -> Result<(), String> {
+        for _ in 0..seconds * 10 {
+            self.check()?;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        self.check()
+    }
+
+    fn copy(
+        &mut self,
+        mut input: impl Read,
+        mut out: impl Write,
+        expected: Option<u64>,
+    ) -> Result<u64, Failure> {
+        let mut bytes = vec![0; 64 << 10];
+        let mut total = 0u64;
+        loop {
+            self.check()?;
+            let n = match input.read(&mut bytes) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(Failure::Interrupted(format!("Чтение прервалось: {e}"))),
+            };
+            self.check()?;
+            out.write_all(&bytes[..n])
+                .map_err(|e| format!("Не удалось записать файл: {e}"))?;
+            total += n as u64;
+            if let Some(size) = expected.filter(|&s| s > 0) {
+                (self.report)((total as f32 / size as f32).min(1.0));
+            }
+        }
+        self.check()?;
+        if expected.is_some_and(|size| size != total) {
+            return Err(Failure::Interrupted("Файл загрузился не полностью".into()));
+        }
+        if total == 0 {
+            return Err(Failure::Interrupted("Получен пустой файл".into()));
+        }
+        Ok(total)
+    }
+}
+
+fn audio_ext(b: &[u8]) -> Option<&'static str> {
+    Some(match b {
+        [b'I', b'D', b'3', ..] => "mp3",
+        [_, _, _, _, b'f', b't', b'y', b'p', ..] => "m4a",
+        [b'f', b'L', b'a', b'C', ..] => "flac",
+        [b'O', b'g', b'g', b'S', ..] => "ogg",
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'A', b'V', b'E', ..] => "wav",
+        [0xFF, x, ..] if x & 0xF6 == 0xF0 => "aac",
+        [0xFF, x, ..] if x & 0xE6 == 0xE2 => "mp3",
+        _ => return None,
+    })
+}
+
+fn track_file_stem(t: &Track) -> String {
+    let version = if t.version.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", t.version)
+    };
+    let mut name = file_name_max(&format!("{} — {}{version}", t.artists, t.title), 120);
+    let id = file_name_max(&t.id, 32);
+    let suffix = format!(" [{id}]");
+    while name.len() + suffix.len() + " (без цензуры).flac".len() > 255 {
+        name.pop();
+    }
+    name + &suffix
+}
+
+fn valid_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+        && std::fs::File::open(path).is_ok_and(|file| Decoder::new(file).is_ok())
+}
+
+fn existing_audio(dir: &Path, stem: &str, flac: bool) -> Option<PathBuf> {
+    ["flac", "mp3", "m4a", "aac", "wav", "ogg"]
+        .iter()
+        .take(if flac { 1 } else { 6 })
+        .map(|ext| dir.join(format!("{stem}.{ext}")))
+        .find(|path| valid_file(path))
+}
+
+fn reusable_audio(buf: &Arc<Buf>, flac: bool, catalog_only: bool) -> bool {
+    let mut header = [0; 4];
+    !buf.failed()
+        && (!flac
+            || catalog_only
+            || (buf.reader().read_exact(&mut header).is_ok() && &header == b"fLaC"))
+}
+
+fn publish(staged: TempPath, path: PathBuf, progress: &Progress<'_>) -> Result<PathBuf, String> {
+    progress.check()?;
+    if !valid_file(&staged) {
+        return Err("Не удалось прочитать аудиофайл".into());
+    }
+    progress.check()?;
+    match staged.persist_noclobber(&path) {
+        Ok(()) => Ok(path),
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists && valid_file(&path) => Ok(path),
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+            Err("По этому пути уже есть другой файл. Проверьте папку".into())
+        }
+        Err(e) => Err(format!("Не удалось сохранить файл: {}", e.error)),
+    }
+}
+
+struct Destination<'a> {
+    api: &'a Api,
+    dir: &'a Path,
+    track: &'a Track,
+    stem: String,
+}
+
+impl Destination<'_> {
+    fn write(
+        &self,
+        mut input: impl Read,
+        expected: Option<u64>,
+        origin: Origin,
+        progress: &mut Progress<'_>,
+    ) -> Result<PathBuf, Failure> {
+        progress.check()?;
+        let mut head = [0; 16];
+        input
+            .read_exact(&mut head)
+            .map_err(|_| Failure::Interrupted("Неполный аудиофайл".into()))?;
+        let ext =
+            audio_ext(&head).ok_or_else(|| "Получен файл неизвестного формата".to_string())?;
+        let suffix = if origin == Origin::Replacement {
+            " (без цензуры)"
+        } else {
+            ""
+        };
+        let stem = format!("{}{suffix}", self.stem);
+        let path = self.dir.join(format!("{stem}.{ext}"));
+        let remux = origin == Origin::Lossless && ext == "m4a";
+        if !remux && valid_file(&path) {
+            return Ok(path);
+        }
+        let add_tag = origin != Origin::Replacement
+            && ext == "mp3"
+            && (origin != Origin::Playback || !head.starts_with(b"ID3"));
+        let t = self.track;
+        progress.check()?;
+        let cover = if remux || add_tag {
+            t.cover_url(400).and_then(|u| self.api.cover_bytes(&u))
+        } else {
+            None
+        };
+        progress.check()?;
+        let title = if t.version.is_empty() {
+            t.title.clone()
+        } else {
+            format!("{} ({})", t.title, t.version)
+        };
+        let tags = crate::tags::Tags {
+            title: &title,
+            artist: &t.artists,
+            album: &t.album_title,
+            year: t.year,
+            track: t.position,
+            cover: cover.as_deref(),
+        };
+        let mut stage =
+            NamedTempFile::new_in(self.dir).map_err(|e| format!("Нет доступа к папке: {e}"))?;
+        let mut bytes = head.as_slice().chain(input);
+        let mut left = expected;
+        if add_tag {
+            let skip = crate::tags::existing_id3_len(&head) as u64;
+            if skip > 0 {
+                if skip > 16 << 20 || expected.is_some_and(|n| n <= skip) {
+                    return Err(Failure::Failed("Повреждены теги записи".into()));
+                }
+                let mut strip = Progress {
+                    stop: progress.stop,
+                    report: &mut |_| {},
+                };
+                strip.copy((&mut bytes).take(skip), io::sink(), Some(skip))?;
+                left = expected.map(|n| n - skip);
+            }
+            stage
+                .write_all(&crate::tags::id3(&tags))
+                .map_err(|e| format!("Не удалось записать теги: {e}"))?;
+        }
+        progress.copy(bytes, &mut stage, left)?;
+        stage
+            .as_file()
+            .sync_all()
+            .map_err(|e| format!("Не удалось записать файл: {e}"))?;
+        let part = stage.into_temp_path();
+        progress.check()?;
+        if remux {
+            let tmp = NamedTempFile::new_in(self.dir)
+                .map_err(|e| e.to_string())?
+                .into_temp_path();
+            match crate::flac::from_mp4(&part, &tmp, crate::tags::flac_blocks(&tags)) {
+                Ok(()) => {
+                    return publish(tmp, self.dir.join(format!("{stem}.flac")), progress)
+                        .map_err(Into::into)
+                }
+                Err(e) => log(format!("flac {}: {e}", t.id)),
+            }
+        }
+        publish(part, path, progress).map_err(Into::into)
+    }
+
+    fn save_buffer(&self, buf: &Arc<Buf>, progress: &mut Progress<'_>) -> Result<PathBuf, String> {
+        use symphonia::core::io::MediaSource;
+        let reader = buf.reader();
+        let size = reader.byte_len();
+        let origin = if buf.replacement {
+            Origin::Replacement
+        } else {
+            Origin::Playback
+        };
+        self.write(reader, size, origin, progress)
+            .map_err(Failure::message)
+    }
+}
+
+fn save_track(
+    api: &Api,
+    dir: &Path,
+    t: &Track,
+    flac: bool,
+    audio: Option<Arc<Buf>>,
+    enabled: bool,
+    progress: &mut Progress<'_>,
+) -> Result<PathBuf, String> {
+    progress.check()?;
+    if t.local.is_some() {
+        return Err("Трек хранится на устройстве".into());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("Нет доступа к папке: {e}"))?;
+    let dest = Destination {
+        api,
+        dir,
+        track: t,
+        stem: track_file_stem(t),
+    };
+    let replacement = enabled
+        && (t.catalog_only
+            || audio.as_ref().is_some_and(|b| b.replacement)
+            || crate::anticensor::has_recording(&t.id));
+    if let Some(path) = if replacement {
+        existing_audio(
+            dir,
+            &format!("{} (без цензуры)", dest.stem),
+            flac && !t.catalog_only,
+        )
+    } else {
+        existing_audio(dir, &dest.stem, flac)
+    } {
+        return Ok(path);
+    }
+    progress.check()?;
+    let audio = audio.filter(|b| !b.replacement || enabled).or_else(|| {
+        if !enabled {
+            return None;
+        }
+        crate::anticensor::replacement_audio(&t.id, Duration::from_secs(2)).map(|(buf, _)| buf)
+    });
+    if let Some(buf) = audio
+        .as_ref()
+        .filter(|b| reusable_audio(b, flac, t.catalog_only))
+    {
+        return dest.save_buffer(buf, progress);
+    }
+    if t.catalog_only {
+        return Err("Запись недоступна в каталоге".into());
+    }
+    let mut last = String::new();
+    for attempt in 0..3 {
+        if attempt > 0 {
+            progress.delay(2 * attempt)?;
+        }
+        progress.check()?;
+        let url = if flac {
+            match api.flac_url(&t.id) {
+                Ok(Some(url)) => Ok(url),
+                Ok(None) => {
+                    if let Some(buf) = audio.as_ref().filter(|b| !b.failed()) {
+                        return dest.save_buffer(buf, progress);
+                    }
+                    if let Some(path) = existing_audio(dir, &dest.stem, false) {
+                        return Ok(path);
+                    }
+                    api.stream_url(&t.id)
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            api.stream_url(&t.id)
+        };
+        progress.check()?;
+        let mut response = match url.and_then(|url| api.open(&url)) {
+            Ok(r) => r,
+            Err(e) => {
+                last = e;
+                continue;
+            }
+        };
+        let len = response.content_length();
+        let origin = if flac {
+            Origin::Lossless
+        } else {
+            Origin::Stream
+        };
+        match dest.write(&mut response, len, origin, progress) {
+            Err(Failure::Interrupted(e)) => last = e,
+            res => return res.map_err(Failure::message),
+        }
+    }
+    Err(last)
+}
+
+#[derive(Clone)]
+struct Batch {
+    dir: PathBuf,
+    tracks: Arc<[Track]>,
+    offset: usize,
+    flac: bool,
+    enabled: bool,
+}
+
+impl Batch {
+    fn len(&self) -> usize {
+        self.tracks.len() - self.offset
+    }
+
+    fn run(
+        &self,
+        stop: &AtomicBool,
+        mut save: impl FnMut(&Track, &mut Progress<'_>) -> Result<PathBuf, String>,
+        mut notify: impl FnMut(usize, f32, &str),
+    ) -> Outcome {
+        let mut result = Outcome::default();
+        let mut errors = Vec::new();
+        let mut last_update = None;
+        for (i, t) in self.tracks.iter().enumerate().skip(self.offset) {
+            let mut report = |fraction| {
+                let now = Instant::now();
+                if last_update
+                    .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(150))
+                {
+                    notify(i - self.offset, fraction, &t.title);
+                    last_update = Some(now);
+                }
+            };
+            report(0.0);
+            let mut progress = Progress {
+                stop,
+                report: &mut report,
+            };
+            match progress.check().and_then(|_| save(t, &mut progress)) {
+                Ok(_) => result.saved += 1,
+                Err(_) if stop.load(Ordering::Acquire) => {
+                    result.remaining = Some(Self {
+                        offset: i,
+                        ..self.clone()
+                    });
+                    break;
+                }
+                Err(e) => {
+                    if result.problem.is_none() {
+                        result.problem = Some(problem_label(&e));
+                    }
+                    errors.push(t.clone());
+                }
+            }
+        }
+        if !errors.is_empty() {
+            result.failed = Some(Self {
+                tracks: errors.into(),
+                offset: 0,
+                ..self.clone()
+            });
+        }
+        result
+    }
+}
+
+fn problem_label(error: &str) -> &'static str {
+    if error.starts_with("Нет доступа к папке")
+        || error.starts_with("Не удалось записать")
+        || error.starts_with("Не удалось сохранить")
+    {
+        "Проверьте доступ к папке и место на диске"
+    } else if error.starts_with("По этому пути") {
+        "Проверьте одноимённый файл в папке"
+    } else if error.starts_with("HTTP 401") || error.starts_with("HTTP 403") {
+        "Проверьте доступ к записи"
+    } else if error.starts_with("сеть") || error.starts_with("Чтение прервалось")
+    {
+        "Проверьте подключение к сети"
+    } else {
+        "Не удалось получить аудиофайл"
+    }
+}
+
+#[derive(Default)]
+struct Outcome {
+    saved: usize,
+    failed: Option<Batch>,
+    remaining: Option<Batch>,
+    problem: Option<&'static str>,
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    active: Option<Arc<AtomicBool>>,
+    queue: VecDeque<Batch>,
+    retry: VecDeque<Batch>,
+    total: usize,
+    saved: usize,
+    failed: usize,
+    problem: Option<&'static str>,
+}
+
+impl State {
+    pub(super) fn running(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub(super) fn stop(&self) {
+        if let Some(flag) = &self.active {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.stop();
+        *self = Self::default();
+    }
+
+    fn owns(&self, flag: &Arc<AtomicBool>) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, flag))
+    }
+
+    fn add(&mut self, job: Batch) {
+        if !self.running() && self.queue.is_empty() {
+            self.reset();
+        }
+        self.total += job.len();
+        self.queue.push_back(job);
+    }
+
+    fn resume(&mut self) -> bool {
+        if self.running() || self.retry.is_empty() {
+            return false;
+        }
+        let retry = std::mem::take(&mut self.retry);
+        self.reset();
+        self.total = retry.iter().map(Batch::len).sum();
+        self.queue = retry;
+        true
+    }
+
+    fn next(&mut self) -> Option<(Batch, Arc<AtomicBool>)> {
+        if self.running() {
+            return None;
+        }
+        let job = self.queue.pop_front()?;
+        let flag = Arc::new(AtomicBool::new(false));
+        self.active = Some(flag.clone());
+        Some((job, flag))
+    }
+
+    fn complete(&mut self, outcome: Outcome) -> bool {
+        let stopped = self
+            .active
+            .take()
+            .is_some_and(|v| v.load(Ordering::Acquire));
+        self.saved += outcome.saved;
+        if let Some(job) = outcome.failed {
+            self.failed += job.len();
+            self.retry.push_back(job);
+        }
+        self.problem = self.problem.or(outcome.problem);
+        if let Some(job) = outcome.remaining {
+            self.retry.push_back(job);
+        }
+        if stopped {
+            self.retry.append(&mut self.queue);
+        }
+        stopped && self.total > self.saved + self.failed
+    }
+
+    fn summary(&self, stopped: bool) -> String {
+        if stopped {
+            format!("Остановлено · сохранено {} из {}", self.saved, self.total)
+        } else if self.failed > 0 {
+            let hint = self.problem.unwrap_or("Повторите скачивание");
+            format!(
+                "Сохранено {} из {} · {}. {hint}",
+                self.saved,
+                self.total,
+                failed_count(self.failed)
+            )
+        } else {
+            format!("Сохранено {} из {}", self.saved, self.total)
+        }
+    }
+}
+
+fn failed_count(n: usize) -> String {
+    format!("{} {}", n, plural(n as u64, "ошибка", "ошибки", "ошибок"))
+}
+
+impl Ctx {
+    pub(super) fn download_tracks(self: &Rc<Self>, folder: Option<&str>, tracks: Arc<[Track]>) {
+        if tracks.is_empty() {
+            return;
+        }
+        let mut st = self.st.borrow_mut();
+        if st.net.is_none() {
+            drop(st);
+            self.toast("Для скачивания нужен вход");
+            return;
+        }
+        let mut dir = music_dir(&st.cfg);
+        if let Some(name) = folder {
+            dir.push(file_name(name));
+        }
+        let tx = &st.transfers;
+        if tx
+            .active
+            .as_ref()
+            .is_some_and(|s| s.load(Ordering::Acquire))
+        {
+            drop(st);
+            self.toast("Дождитесь остановки скачивания");
+            return;
+        }
+        let queued = tx.running();
+        let flac = st.cfg.download_flac;
+        let count = tracks_word(tracks.len() as u64);
+        st.transfers.add(Batch {
+            dir,
+            tracks,
+            offset: 0,
+            flac,
+            enabled: crate::anticensor::enabled(),
+        });
+        drop(st);
+        if queued {
+            self.toast(format!("В очереди на скачивание · {count}"));
+        } else {
+            self.toast(format!("Скачиваем · {count}"));
+            self.start_transfer();
+        }
+    }
+
+    pub(super) fn resume_transfer(self: &Rc<Self>) {
+        let ready = self.st.borrow_mut().transfers.resume();
+        if ready {
+            self.start_transfer();
+        }
+    }
+
+    fn start_transfer(self: &Rc<Self>) {
+        let (net, job, flag, before, total) = {
+            let mut st = self.st.borrow_mut();
+            let Some(net) = st.net.clone() else { return };
+            let tx = &mut st.transfers;
+            let Some((job, flag)) = tx.next() else { return };
+            (net, job, flag, tx.saved + tx.failed, tx.total)
+        };
+        let ui = self.ui();
+        let app = ui.global::<App>();
+        app.set_transfer_active(true);
+        app.set_transfer_retry(SharedString::new());
+        app.set_transfer_progress(before as f32 / total as f32);
+        app.set_downloads_status(format!("Скачиваем · {before} из {total}").into());
+        let player = self.player.clone();
+        let playing = player
+            .current_audio()
+            .filter(|(id, _)| id == &job.tracks[job.offset].id);
+        let work = move || {
+            let mut playing = playing.map(|(_, buf)| buf);
+            let result = job.run(
+                &flag,
+                |t, progress| {
+                    let audio = playing.take().or_else(|| {
+                        player
+                            .current_audio()
+                            .filter(|(id, _)| id == &t.id)
+                            .map(|(_, buf)| buf)
+                    });
+                    save_track(
+                        &net.api,
+                        &job.dir,
+                        t,
+                        job.flac,
+                        audio,
+                        job.enabled && crate::anticensor::enabled(),
+                        progress,
+                    )
+                },
+                |i, fraction, title| {
+                    let ticket = flag.clone();
+                    let title = title.to_owned();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_ctx(|c| {
+                            if ticket.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let st = c.st.borrow();
+                            if !st.transfers.owns(&ticket) {
+                                return;
+                            }
+                            let total = st.transfers.total;
+                            drop(st);
+                            let ui = c.ui();
+                            let app = ui.global::<App>();
+                            let at = before + i;
+                            app.set_downloads_status(
+                                format!("{} из {total} · {title}", at + 1).into(),
+                            );
+                            app.set_transfer_progress(
+                                ((at as f32 + fraction) / total as f32).clamp(0.0, 1.0),
+                            );
+                        })
+                    });
+                },
+            );
+            let _ = slint::invoke_from_event_loop(move || {
+                with_ctx(|c| {
+                    if c.current_session(&net) && c.st.borrow().transfers.owns(&flag) {
+                        c.finish_transfer(result);
+                    }
+                })
+            });
+        };
+        crate::net::background(work);
+    }
+
+    fn finish_transfer(self: &Rc<Self>, outcome: Outcome) {
+        let mut st = self.st.borrow_mut();
+        let tx = &mut st.transfers;
+        let stopped = tx.complete(outcome);
+        if !tx.queue.is_empty() {
+            drop(st);
+            self.start_transfer();
+            return;
+        }
+        let message = tx.summary(stopped);
+        let retry = if stopped {
+            "Продолжить"
+        } else if tx.failed > 0 {
+            "Повторить"
+        } else {
+            ""
+        };
+        let saved = tx.saved;
+        drop(st);
+        let ui = self.ui();
+        let app = ui.global::<App>();
+        app.set_transfer_active(false);
+        app.set_transfer_progress(0.0);
+        app.set_transfer_retry(retry.into());
+        app.set_downloads_status(message.as_str().into());
+        if app.get_page() == Page::Downloads {
+            if saved > 0 {
+                self.refresh_downloads();
+            }
+        } else {
+            self.toast(message);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    static CONTINUE: AtomicBool = AtomicBool::new(false);
+
+    fn sample_mp3() -> Vec<u8> {
+        let mut frame = vec![0; 417];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0]);
+        frame.repeat(60)
+    }
+
+    fn task(id: u32) -> Track {
+        crate::api::parse_track(&serde_json::json!({"id":id,"artists":[{"name":"Артист"}],"title":format!("Трек {id}")})).unwrap()
+    }
+
+    fn batch(first: u32, last: u32) -> Batch {
+        Batch {
+            dir: PathBuf::new(),
+            tracks: (first..=last).map(task).collect(),
+            offset: 0,
+            flac: false,
+            enabled: false,
+        }
+    }
+
+    #[test]
+    fn stopped_transfer_retries_only_unsaved_files_in_order() {
+        let mut state = State::default();
+        state.add(batch(1, 5));
+        let (job, flag) = state.next().unwrap();
+        state.add(batch(6, 8));
+        assert!(state.next().is_none());
+        let outcome = job.run(
+            &flag,
+            |track, p| match track.id.as_str() {
+                "2" => Err("Connection reset".into()),
+                "4" => {
+                    state.stop();
+                    p.check()?;
+                    unreachable!()
+                }
+                _ => Ok(PathBuf::new()),
+            },
+            |_, _, _| {},
+        );
+        assert!(state.complete(outcome));
+        assert_eq!((state.saved, state.failed, state.total), (2, 1, 8));
+        assert!(!state.owns(&flag));
+        assert!(state.resume());
+        let mut ids = Vec::new();
+        while let Some((job, flag)) = state.next() {
+            let outcome = job.run(
+                &flag,
+                |t, _| {
+                    ids.push(t.id.clone());
+                    Ok(PathBuf::new())
+                },
+                |_, _, _| {},
+            );
+            assert!(!state.complete(outcome));
+        }
+        assert_eq!(ids, ["2", "4", "5", "6", "7", "8"]);
+        assert_eq!(state.saved, 6);
+        assert!(state.retry.is_empty());
+        assert!(!state.running());
+        assert!(!state.resume());
+    }
+
+    #[test]
+    fn signout_invalidates_inflight_transfers_and_clears_retry() {
+        let mut state = State::default();
+        state.add(batch(1, 10));
+        let (_, flag) = state.next().unwrap();
+        state.add(batch(11, 15));
+        state.reset();
+        assert!(flag.load(Ordering::Acquire));
+        assert!(!state.owns(&flag));
+        assert!(!state.resume());
+        assert!(state.next().is_none());
+        assert_eq!(state.total, 0);
+    }
+
+    #[test]
+    fn failed_cancelled_and_mislabeled_responses_leave_no_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let track = task(1);
+        let api = Api::new("");
+        let dest = Destination {
+            api: &api,
+            dir: dir.path(),
+            track: &track,
+            stem: track_file_stem(&track),
+        };
+        let bytes = sample_mp3();
+        let size = bytes.len() as u64;
+        for data in [
+            b"".as_slice(),
+            b"<html>not an audio stream</html>",
+            b"ID3\0\0\0\0\0\0\0garbage",
+            b"fLaCgarbagegarbagegarbage",
+        ] {
+            assert!(dest
+                .write(
+                    data,
+                    Some(data.len() as u64),
+                    Origin::Stream,
+                    &mut Progress {
+                        stop: &CONTINUE,
+                        report: &mut |_| {}
+                    }
+                )
+                .is_err());
+        }
+        assert!(matches!(
+            dest.write(
+                bytes.as_slice(),
+                Some(size + 1),
+                Origin::Stream,
+                &mut Progress {
+                    stop: &CONTINUE,
+                    report: &mut |_| {}
+                }
+            ),
+            Err(Failure::Interrupted(_))
+        ));
+        let stop = AtomicBool::new(false);
+        let mut progress = Progress {
+            stop: &stop,
+            report: &mut |_| stop.store(true, Ordering::Release),
+        };
+        assert!(dest
+            .write(bytes.as_slice(), Some(size), Origin::Stream, &mut progress)
+            .is_err());
+        assert!(stop.load(Ordering::Acquire));
+        let incomplete = Buf::interrupted(bytes);
+        assert!(dest
+            .save_buffer(
+                &incomplete,
+                &mut Progress {
+                    stop: &CONTINUE,
+                    report: &mut |_| {}
+                }
+            )
+            .is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn completed_audio_is_atomic_tagged_and_never_overwrites_an_unrelated_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut t = task(1);
+        t.version = "Live".into();
+        let raw = sample_mp3();
+        let api = Api::new("");
+        let dest = Destination {
+            api: &api,
+            dir: dir.path(),
+            track: &t,
+            stem: track_file_stem(&t),
+        };
+        let path = dir.path().join(format!("{}.mp3", dest.stem));
+        std::fs::write(&path, b"private").unwrap();
+        assert!(dest
+            .write(
+                raw.as_slice(),
+                None,
+                Origin::Stream,
+                &mut Progress {
+                    stop: &CONTINUE,
+                    report: &mut |_| {}
+                }
+            )
+            .is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"private");
+        std::fs::remove_file(&path).unwrap();
+        let status = AtomicBool::new(false);
+        let mut ticks = Vec::new();
+        let result = dest
+            .write(
+                raw.as_slice(),
+                Some(raw.len() as u64),
+                Origin::Stream,
+                &mut Progress {
+                    stop: &status,
+                    report: &mut |p| ticks.push(p),
+                },
+            )
+            .unwrap();
+        assert_eq!(result, path);
+        assert_eq!(ticks.last(), Some(&1.0));
+        assert!(ticks.windows(2).all(|p| p[0] <= p[1]));
+        let tagged = std::fs::read(&result).unwrap();
+        let skip = crate::tags::existing_id3_len(&tagged);
+        assert!(skip > 0);
+        assert_eq!(&tagged[skip..], &raw);
+        let catalog = crate::downloads::Catalog::scan(
+            dir.path().into(),
+            &Default::default(),
+            &status,
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(catalog.tracks[0].title, "Трек 1 (Live)");
+        assert_eq!(catalog.tracks[0].artists, "Артист");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+    #[test]
+    fn lossy_stream_does_not_override_lossless_download() {
+        let buf = crate::stream::Buf::completed_bytes(b"ID3_sample_bytes_123".to_vec());
+        assert!(!reusable_audio(&buf, true, false));
+        assert!(reusable_audio(&buf, true, true));
+        assert!(reusable_audio(&buf, false, false));
+    }
+
+    #[test]
+    fn downloads_distinguish_versions_ids_and_quality() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut track =
+            crate::api::parse_track(&serde_json::json!({"id":4,"title":"Песня"})).unwrap();
+        let name = track_file_stem(&track);
+        std::fs::write(dir.path().join(format!("{name}.mp3")), sample_mp3()).unwrap();
+        assert!(existing_audio(dir.path(), &name, false).is_some());
+        assert!(existing_audio(dir.path(), &name, true).is_none());
+        track.version = "Live".into();
+        assert_ne!(name, track_file_stem(&track));
+        track.title = "🎵".repeat(150);
+        let first = track_file_stem(&track);
+        assert!(first.len() + " (без цензуры).flac".len() <= 255);
+        track.id = "5".into();
+        assert_ne!(first, track_file_stem(&track));
+    }
+
+    #[test]
+    fn download_uses_the_playing_bytes_without_resolving_the_track_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let track =
+            crate::api::parse_track(&serde_json::json!({"id":142464338,"title":"test"})).unwrap();
+        let bytes = crate::audio_decoder::test_flac();
+        for replacement in [false, true] {
+            let mut buf = crate::stream::Buf::completed_bytes(bytes.to_vec());
+            Arc::get_mut(&mut buf).unwrap().replacement = replacement;
+            let path = save_track(
+                &Api::new(""),
+                dir.path(),
+                &track,
+                true,
+                Some(buf),
+                true,
+                &mut Progress {
+                    stop: &CONTINUE,
+                    report: &mut |_| {},
+                },
+            )
+            .unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert_eq!(
+                path.to_string_lossy().contains("(без цензуры)"),
+                replacement
+            );
+            assert_eq!(path.extension().unwrap(), "flac");
+        }
+    }
+
+    #[test]
+    #[ignore = "downloads one public catalog recording"]
+    fn saved_catalog_audio_matches_the_complete_playback_stream() {
+        use sha2::{Digest, Sha256};
+        let (buf, _decoder) =
+            crate::anticensor::replacement_audio("25168291", Duration::from_secs(8)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let track =
+            crate::api::parse_track(&serde_json::json!({"id":25168291,"title":"audio"})).unwrap();
+        let path = save_track(
+            &Api::new(""),
+            dir.path(),
+            &track,
+            false,
+            Some(buf.clone()),
+            true,
+            &mut Progress {
+                stop: &CONTINUE,
+                report: &mut |_| {},
+            },
+        )
+        .unwrap();
+        let mut played = Sha256::new();
+        let size = std::io::copy(&mut buf.reader(), &mut played).unwrap();
+        let mut saved = Sha256::new();
+        assert_eq!(
+            std::io::copy(&mut std::fs::File::open(path).unwrap(), &mut saved).unwrap(),
+            size
+        );
+        assert!(size > 65536 && buf.complete());
+        assert_eq!(saved.finalize(), played.finalize());
+    }
+}

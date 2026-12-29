@@ -259,15 +259,16 @@ impl Ctx {
         }
     }
 
-    fn open_download_dir(self: &Rc<Self>, path: PathBuf) {
-        if let Some(folder) = path
-            .to_str()
-            .filter(|_| path.is_absolute() && path.is_dir())
-        {
-            sys::open_url(folder);
-        } else {
-            self.toast("Папка недоступна. Выберите другую папку");
-        }
+    fn open_download_dir(&self, path: PathBuf) {
+        crate::net::background(move || {
+            if let Some(folder) = path.to_str().filter(|_| path.is_absolute() && path.is_dir()) {
+                sys::open_url(folder);
+            } else {
+                let _ = slint::invoke_from_event_loop(|| with_ctx(|c| {
+                    c.toast("Папка недоступна. Выберите другую папку");
+                }));
+            }
+        });
     }
 
     fn download_action(self: &Rc<Self>, action: &str) {
@@ -278,12 +279,14 @@ impl Ctx {
         }
         match action {
             "cancel" if app.get_transfer_active() => {
-                self.st
-                    .borrow()
-                    .library
-                    .cancel
-                    .store(true, Ordering::Release);
+                self.st.borrow().transfers.stop();
                 app.set_downloads_status("Останавливаем скачивание…".into());
+            }
+            "retry" => self.resume_transfer(),
+            "dismiss" if !app.get_transfer_active() => {
+                self.st.borrow_mut().transfers.reset();
+                app.set_transfer_retry(SharedString::new());
+                app.set_downloads_status(SharedString::new());
             }
             "close" if app.get_logged_out() => self.navigate(Page::Wave, None, false),
             "close" if app.get_can_back() => self.go_back(),

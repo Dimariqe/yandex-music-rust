@@ -2311,23 +2311,16 @@ let mp3 = || arr.iter().filter(|x| x.get("codec").and_then(|c| c.as_str()) == So
         Ok((str_of(di, "codec"), url.to_string()))
     }
 
-    /// Скачать файл потоком на диск, без чтения целиком в память. Ссылки уже подписаны — без токена.
-    pub fn download_to(&self, url: &str, path: &std::path::Path) -> Res<u64> {
-        let mut resp = self.http.get(url).send().map_err(|e| format!("сеть: {}", crate::config::chain(&e)))?;
-        if !resp.status().is_success() {
-            return Err(format!("HTTP {}", resp.status()));
-        }
-        let expected = resp.content_length();
-        let mut f = std::fs::File::create(path).map_err(|e| format!("файл: {e}"))?;
-        let n = std::io::copy(&mut resp, &mut f).map_err(|e| format!("загрузка прервалась: {e}"))?;
-        f.sync_all().map_err(|e| format!("файл: {e}"))?;
-        if expected.is_some_and(|e| e != n) {
-            return Err(format!("загрузка оборвалась: {n} из {} байт", expected.unwrap_or(0)));
-        }
-        Ok(n)
+    pub fn cover_bytes(&self, url: &str) -> Option<Vec<u8>> {
+        use std::io::Read;
+        const MAX: u64 = 8 << 20;
+        let resp = self.open(url).ok()?;
+        if resp.content_length().is_some_and(|n| n > MAX) { return None; }
+        let mut bytes = Vec::new();
+        resp.take(MAX + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() as u64 <= MAX && image::guess_format(&bytes).is_ok()).then_some(bytes)
     }
 
-    /// Скачать файл целиком (аудио, обложка). Ссылки уже подписаны — без токена.
     /// Ответ без чтения тела: трек дальше качается по кусочкам.
     pub fn open(&self, url: &str) -> Res<reqwest::blocking::Response> {
         let resp = self.http.get(url).send().map_err(|e| format!("сеть: {}", crate::config::chain(&e)))?;
@@ -2337,6 +2330,7 @@ let mp3 = || arr.iter().filter(|x| x.get("codec").and_then(|c| c.as_str()) == So
         Ok(resp)
     }
 
+    #[cfg(test)]
     pub fn fetch_bytes(&self, url: &str) -> Res<Vec<u8>> {
         let resp = self.http.get(url).send().map_err(|e| format!("сеть: {}", crate::config::chain(&e)))?;
         if !resp.status().is_success() {

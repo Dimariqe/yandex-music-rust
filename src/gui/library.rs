@@ -42,7 +42,6 @@ pub(super) struct State {
     token: Arc<AtomicBool>,
     query: String,
     genre: String,
-    pub(super) cancel: Arc<AtomicBool>,
 }
 
 fn id(v: &Value) -> Option<String> {

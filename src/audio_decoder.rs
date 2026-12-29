@@ -177,6 +177,15 @@ impl Source for Decoder {
 }
 
 #[cfg(test)]
+pub(crate) fn test_flac() -> [u8; 55] {
+    [
+        102, 76, 97, 67, 128, 0, 0, 34, 3, 114, 3, 114, 0, 0, 13, 0, 0, 13, 10, 196, 64,
+        240, 0, 0, 3, 114, 181, 35, 186, 47, 68, 62, 176, 139, 132, 132, 186, 34, 35, 73,
+        150, 104, 255, 248, 121, 8, 0, 3, 113, 14, 0, 0, 0, 1, 224,
+    ]
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use symphonia::core::codecs::{
@@ -197,11 +206,7 @@ mod tests {
 
     #[test]
     fn downloaded_flac_reaches_the_last_sample() {
-        let data = [
-            102, 76, 97, 67, 128, 0, 0, 34, 3, 114, 3, 114, 0, 0, 13, 0, 0, 13, 10, 196, 64,
-            240, 0, 0, 3, 114, 181, 35, 186, 47, 68, 62, 176, 139, 132, 132, 186, 34, 35, 73,
-            150, 104, 255, 248, 121, 8, 0, 3, 113, 14, 0, 0, 0, 1, 224,
-        ];
+        let data = test_flac();
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("Проверка.flac");
         std::fs::write(&path, data).unwrap();

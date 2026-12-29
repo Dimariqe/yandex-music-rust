@@ -4,6 +4,7 @@ slint::include_modules!();
 
 mod library;
 mod downloads;
+mod transfers;
 mod history_ui;
 mod landing_ui;
 mod multivibe;
@@ -137,7 +138,7 @@ struct State {
     vibe_key: Option<(bool, Option<[u8; 3]>)>,
     /// Анимация пятна: таймер есть, только пока волна играет на экране.
     trailer: Option<Trailer>,
-    downloading: bool,
+    transfers: transfers::State,
     library: library::State,
     downloads: downloads::State,
 }
@@ -2191,7 +2192,7 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
             blob_requested: false,
             vibe_key: None,
             trailer: None,
-            downloading: false,
+            transfers: Default::default(),
             library: Default::default(),
             downloads: Default::default(),
         }),
@@ -2634,6 +2635,7 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
         ctx.login_start();
     }
     slint::run_event_loop_until_quit()?;
+    ctx.st.borrow().transfers.stop();
     if ctx.volume_save.running() || ctx.eq_save.running() {
         ctx.st.borrow().cfg.save();
     }
@@ -2961,6 +2963,7 @@ fn file_name_max(s: &str, max: usize) -> String {
     if out.chars().count() > max {
         out = out.chars().take(max).collect();
     }
+    while out.len() > 254 { out.pop(); }
     let out = out.trim_end_matches(['.', ' ']).trim_start().to_string();
     if out.is_empty() {
         return "_".into();
@@ -3110,7 +3113,13 @@ impl Ctx {
         }
         if self.ui().global::<App>().get_quick_open() { self.quick_toggle(); }
         self.library_open(-1);
-        self.st.borrow().library.cancel.store(true, Ordering::Release);
+        self.st.borrow_mut().transfers.reset();
+        let ui = self.ui();
+        let app = ui.global::<App>();
+        app.set_transfer_active(false);
+        app.set_transfer_progress(0.0);
+        app.set_transfer_retry(SharedString::new());
+        app.set_downloads_status(SharedString::new());
         self.player.send(Cmd::Logout);
         {
             let mut st = self.st.borrow_mut();
@@ -3726,14 +3735,18 @@ impl Ctx {
                 });
             }
             "download-dir" => {
-                if self.st.borrow().downloading {
+                if self.st.borrow().transfers.running() {
                     self.toast("Сначала остановите скачивание");
                     return;
                 }
                 let cur = music_dir(&self.st.borrow().cfg).display().to_string();
                 let Some(dir) = sys::pick_folder(ui.window(), &crate::i18n::tr("Папка для скачивания"), &cur) else { return };
+                if app.get_download_dir() == dir { return; }
                 app.set_download_dir(dir.clone().into());
+                app.set_downloads_status(SharedString::new());
+                app.set_transfer_retry(SharedString::new());
                 let mut st = self.st.borrow_mut();
+                st.transfers.reset();
                 st.cfg.download_dir = dir;
                 st.cfg.save();
             }
@@ -3832,6 +3845,7 @@ impl Ctx {
             items.push(self.menu_entry("list-vibe", vibe, icons.get_m_vibe(), false));
         }
         if !l.tracks.is_empty() {
+            items.push(self.menu_entry("list-download", "Скачать", icons.get_m_download(), false));
             items.push(self.menu_entry("list-playlist", "Добавить в плейлист", icons.get_m_add_playlist(), true));
         }
         items.push(self.menu_entry("list-share", "Поделиться", icons.get_m_share(), true));
@@ -4143,6 +4157,7 @@ impl Ctx {
         }
         if let Some(rest) = id.strip_prefix("list-") {
             match rest {
+                "download" => self.ui().global::<App>().invoke_list_download(),
                 "pin" => {
                     if let Some(t) = self.list_target() {
                         self.toggle_pin(t);
@@ -4191,7 +4206,6 @@ impl Ctx {
             if let Some(artist) = t.artist_list.iter().find(|a| a.id == aid) { self.toggle_block(aid, &artist.name); }
             return;
         }
-        let net = self.st.borrow().net.clone();
         match id {
             "like" => self.like(t),
             "trailer" => self.play_trailer(format!("tracks/{}", t.id)),
@@ -4199,22 +4213,7 @@ impl Ctx {
                 self.player.send(Cmd::Wave(Source::Seed { station: format!("track:{}", t.id), header: "Моя волна по треку".into(), title: t.title.clone() }));
                 self.start();
             }
-            "download" => {
-                let Some(net) = net else { return };
-                let api = net.api.clone();
-                let dir = music_dir(&self.st.borrow().cfg);
-                let flac = self.st.borrow().cfg.download_flac;
-                let enabled = crate::anticensor::enabled();
-                let audio = self.player.current_audio().filter(|(id, _)| id == &t.id).map(|(_, buf)| buf);
-                self.toast(format!("Скачиваем «{}»", t.title));
-                crate::net::background(move || {
-                    let res = save_track(&api, &dir, &t, flac, audio, enabled);
-                    net.say(match res {
-                        Ok(p) => format!("Сохранено: {}", p.display()),
-                        Err(e) => format!("Не удалось скачать: {e}"),
-                    });
-                });
-            }
+            "download" => self.download_tracks(None, Arc::from([t])),
             "next" => {
                 self.player.send(Cmd::Enqueue { track: t, next: true });
                 self.toast("Трек будет следующим");
@@ -4828,70 +4827,6 @@ impl Ctx {
         }
     }
 
-    /// Скачать список в «Музыка/Яндекс Музыка/<название>», по одному треку, с прогрессом.
-    fn download_tracks(self: &Rc<Self>, folder: String, tracks: Vec<Track>) {
-        if tracks.is_empty() {
-            return;
-        }
-        if self.st.borrow().downloading {
-            self.toast("Скачивание уже идёт");
-            return;
-        }
-        let Some(net) = self.st.borrow().net.clone() else { return };
-        self.st.borrow_mut().downloading = true;
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.st.borrow_mut().library.cancel = cancel.clone();
-        self.ui().global::<App>().set_transfer_active(true);
-        self.ui().global::<App>().set_downloads_status(format!("0 / {}", tracks.len()).into());
-        self.toast(format!("Скачиваем {}", tracks_word(tracks.len() as u64)));
-        let api = net.api.clone();
-        let dir = music_dir(&self.st.borrow().cfg).join(file_name(&folder));
-        let flac = self.st.borrow().cfg.download_flac;
-        let playing = self.player.current_audio();
-        let player = self.player.clone();
-        std::thread::spawn(move || {
-            let total = tracks.len();
-            let (mut ok, mut failed) = (0, 0);
-            for (i, t) in tracks.iter().enumerate() {
-                if cancel.load(Ordering::Acquire) { break; }
-                if i % (total / 100).max(1) == 0 {
-                    let _ = slint::invoke_from_event_loop(move || with_ctx(|c| {
-                        c.ui().global::<App>().set_downloads_status(format!("{i} / {total} · ошибок {failed}").into());
-                    }));
-                }
-                let audio = playing.as_ref().filter(|(id, _)| id == &t.id).map(|(_, buf)| buf.clone())
-                    .or_else(|| player.current_audio().filter(|(id, _)| id == &t.id).map(|(_, buf)| buf));
-                let replacement=crate::anticensor::enabled() && (t.catalog_only || audio.as_ref().is_some_and(|b|b.replacement) || crate::anticensor::has_recording(&t.id));
-                if (!replacement && saved_already(&dir,t,flac)) || (replacement && existing_audio(&dir,&format!("{} (без цензуры)",track_file_stem(t)),flac && !t.catalog_only).is_some()) {
-                    ok += 1;
-                    continue;
-                }
-                match save_track(&api, &dir, t, flac, audio, crate::anticensor::enabled()) {
-                    Ok(_) => ok += 1,
-                    Err(e) => {
-                        failed += 1;
-                        log(format!("скачивание {}: {e}", t.id));
-                    }
-                }
-                if (i + 1) % 10 == 0 && i + 1 < total {
-                    net.say(format!("Скачано {ok} из {total}, ошибок {failed}"));
-                }
-            }
-            net.say(if cancel.load(Ordering::Acquire) { format!("Скачивание остановлено. Сохранено {ok} из {total}") } else if failed == 0 {
-                format!("Скачано {ok} из {total}: {}", dir.display())
-            } else {
-                format!("Скачано {ok} из {total}, не удалось {failed}: {}", dir.display())
-            });
-            let _ = slint::invoke_from_event_loop(move || with_ctx(|c| {
-                c.st.borrow_mut().downloading = false;
-                let ui = c.ui();
-                let app = ui.global::<App>();
-                app.set_transfer_active(false);
-                app.set_downloads_status(format!("Сохранено {ok} из {total} · ошибок {failed}").into());
-                if app.get_page() == Page::Downloads { c.refresh_downloads(); }
-            }));
-        });
-    }
 }
 
 fn music_dir(cfg: &Config) -> std::path::PathBuf {
@@ -4899,230 +4834,6 @@ fn music_dir(cfg: &Config) -> std::path::PathBuf {
         return cfg.download_dir.clone().into();
     }
     sys::music_dir().join("Яндекс Музыка")
-}
-
-/// Расширение по первым байтам: mp3, AAC (ADTS), MP4 или FLAC.
-fn audio_ext(b: &[u8]) -> &'static str {
-    match b {
-        [b'I', b'D', b'3', ..] => "mp3",
-        [_, _, _, _, b'f', b't', b'y', b'p', ..] => "m4a",
-        [b'f', b'L', b'a', b'C', ..] => "flac",
-        [b'O', b'g', b'g', b'S', ..] => "ogg",
-        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'A', b'V', b'E', ..] => "wav",
-        [0xFF, x, ..] if x & 0xF6 == 0xF0 => "aac",
-        _ => "mp3",
-    }
-}
-
-fn track_file_stem(t: &Track) -> String {
-    let version = if t.version.is_empty() { String::new() } else { format!(" ({})", t.version) };
-    let mut name = file_name_max(&format!("{} — {}{version}", t.artists, t.title), 120);
-    let id = file_name_max(&t.id, 32);
-    let suffix = format!(" [{id}]");
-    while name.len() + suffix.len() + " (без цензуры).flac".len() > 255 {
-        name.pop();
-    }
-    name + &suffix
-}
-
-/// Трек уже скачан: готовый файл (не `.part`) с ненулевым размером.
-fn saved_already(dir: &std::path::Path, t: &Track, flac: bool) -> bool {
-    existing_audio(dir,&track_file_stem(t),flac).is_some()
-}
-
-fn existing_audio(dir:&std::path::Path,stem:&str,flac:bool)->Option<std::path::PathBuf>{
-    ["flac","mp3","m4a","aac","wav","ogg"].iter().take(if flac {1}else{6})
-        .map(|ext|dir.join(format!("{stem}.{ext}")))
-        .find(|path|path.metadata().is_ok_and(|m|m.is_file()&&m.len()>0))
-}
-
-fn save_buffer(api:&Api,t:&Track,buf: &Arc<crate::stream::Buf>, dir: &std::path::Path, stem: &str) -> Result<std::path::PathBuf, String> {
-    use std::io::{Read, Write};
-    let mut reader = buf.reader();
-    let mut head = [0; 16];
-    reader.read_exact(&mut head).map_err(|e| e.to_string())?;
-    let suffix = if buf.replacement { " (без цензуры)" } else { "" };
-    let path = dir.join(format!("{stem}{suffix}.{}", audio_ext(&head)));
-    if path.metadata().is_ok_and(|m|m.is_file() && m.len()>0){return Ok(path);}
-    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-    if !buf.replacement && audio_ext(&head)=="mp3" && !head.starts_with(b"ID3"){
-        let title=if t.version.is_empty(){t.title.clone()}else{format!("{} ({})",t.title,t.version)};
-        let cover=t.cover_url(400).and_then(|u|api.fetch_bytes(&u).ok());
-        let tags=crate::tags::Tags{title:&title,artist:&t.artists,album:&t.album_title,year:t.year,track:t.position,cover:cover.as_deref()};
-        file.write_all(&crate::tags::id3(&tags)).map_err(|e|e.to_string())?;
-    }
-    file.write_all(&head).and_then(|_| std::io::copy(&mut reader, &mut file))
-        .and_then(|_| file.as_file().sync_all()).map_err(|e| e.to_string())?;
-    if let Err(e)=file.persist_noclobber(&path) {
-        if e.error.kind()!=std::io::ErrorKind::AlreadyExists || !path.metadata().is_ok_and(|m|m.len()>0){return Err(e.error.to_string());}
-    }
-    Ok(path)
-}
-
-fn reusable_audio(buf: &Arc<crate::stream::Buf>, flac: bool, catalog_only: bool) -> bool {
-    use std::io::Read;
-    let mut header = [0; 4];
-    !flac || catalog_only || (buf.reader().read_exact(&mut header).is_ok() && &header == b"fLaC")
-}
-
-#[test]
-fn lossy_stream_does_not_override_lossless_download() {
-    let buf = crate::stream::Buf::completed_bytes(b"ID3_sample_bytes_123".to_vec());
-    assert!(!reusable_audio(&buf, true, false));
-    assert!(reusable_audio(&buf, true, true));
-    assert!(reusable_audio(&buf, false, false));
-}
-
-/// Скачать трек: сначала в `.part`, теги — в mp3 и FLAC, и только после этого переименовать в
-/// готовое имя. Обрыв оставит лишь `.part`, который следующая попытка перезапишет.
-fn save_track(api: &Api, dir: &std::path::Path, t: &Track, flac: bool, audio: Option<Arc<crate::stream::Buf>>, enabled: bool) -> Result<std::path::PathBuf, String> {
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let stem = track_file_stem(t);
-    let audio = audio.filter(|b| !b.replacement || enabled).or_else(|| {
-        if !enabled { return None; }
-        crate::anticensor::replacement_audio(&t.id, Duration::from_secs(2)).map(|(buf, _)| buf)
-    });
-    if let Some(buf) = audio.as_ref() {
-        if reusable_audio(buf, flac, t.catalog_only) { return save_buffer(api,t,buf, dir, &stem); }
-    }
-    if t.catalog_only { return Err("Запись недоступна в каталоге".into()); }
-    let parts = tempfile::tempdir_in(dir).map_err(|e| e.to_string())?;
-    let part = parts.path().join("audio");
-    let mut last = String::new();
-    for attempt in 0..3 {
-        if attempt > 0 {
-            std::thread::sleep(Duration::from_secs(2 * attempt));
-        }
-        let url = if flac {
-            match api.flac_url(&t.id) {
-                Ok(Some(url)) => Ok(url),
-                Ok(None) => match audio.as_ref() {
-                    Some(buf) => return save_buffer(api,t,buf, dir, &stem),
-                    None => api.stream_url(&t.id),
-                },
-                Err(e) => Err(e),
-            }
-        } else { api.stream_url(&t.id) };
-        match url.and_then(|u| api.download_to(&u, &part)) {
-            Ok(n) if n > 0 => {
-                last.clear();
-                break;
-            }
-            Ok(_) => last = "пустой файл".into(),
-            Err(e) => last = e,
-        }
-    }
-    if !last.is_empty() {
-        let _ = std::fs::remove_file(&part);
-        return Err(last);
-    }
-    let finish = || -> Result<std::path::PathBuf, String> {
-        let mut head = [0u8; 16];
-        {
-            use std::io::Read as _;
-            let mut f = std::fs::File::open(&part).map_err(|e| e.to_string())?;
-            let n = f.read(&mut head).map_err(|e| e.to_string())?;
-            if n < head.len() {
-                return Err("файл слишком короткий".into());
-            }
-        }
-        let ext = audio_ext(&head);
-        let path = dir.join(format!("{stem}.{ext}"));
-        let remux = flac && ext == "m4a";
-        let title = if t.version.is_empty() { t.title.clone() } else { format!("{} ({})", t.title, t.version) };
-        let cover = if ext == "mp3" || remux { t.cover_url(400).and_then(|u| api.fetch_bytes(&u).ok()) } else { None };
-        let tags = crate::tags::Tags { title: &title, artist: &t.artists, album: &t.album_title, year: t.year, track: t.position, cover: cover.as_deref() };
-        if remux {
-            let path = dir.join(format!("{stem}.flac"));
-            let tmp = parts.path().join("audio.flac");
-            match crate::flac::from_mp4(&part, &tmp, crate::tags::flac_blocks(&tags)) {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(&part);
-                    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-                    return Ok(path);
-                }
-                // Не разобрали MP4 — сохраним как .m4a, FLAC в нём тоже играется.
-                Err(e) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    log(format!("flac {}: {e}", t.id));
-                }
-            }
-        }
-        if ext == "mp3" {
-            let tag = crate::tags::id3(&tags);
-            let tagged = parts.path().join("tagged.mp3");
-            {
-                use std::io::{Read as _, Seek as _, Write as _};
-                let mut src = std::fs::File::open(&part).map_err(|e| e.to_string())?;
-                let mut probe = vec![0u8; 10];
-                let _ = src.read(&mut probe);
-                let skip = crate::tags::existing_id3_len(&probe) as u64;
-                src.seek(std::io::SeekFrom::Start(skip)).map_err(|e| e.to_string())?;
-                let mut out = std::fs::File::create(&tagged).map_err(|e| e.to_string())?;
-                out.write_all(&tag).map_err(|e| e.to_string())?;
-                std::io::copy(&mut src, &mut out).map_err(|e| e.to_string())?;
-                out.sync_all().map_err(|e| e.to_string())?;
-            }
-            let _ = std::fs::remove_file(&part);
-            std::fs::rename(&tagged, &path).map_err(|e| e.to_string())?;
-        } else {
-            std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
-        }
-        Ok(path)
-    };
-    finish().inspect_err(|_| {
-        let _ = std::fs::remove_file(&part);
-    })
-}
-
-#[test]
-fn downloads_distinguish_versions_ids_and_quality() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut track = crate::api::parse_track(&serde_json::json!({"id":4,"title":"Песня"})).unwrap();
-    let name = track_file_stem(&track);
-    std::fs::write(dir.path().join(format!("{name}.mp3")), b"mp3").unwrap();
-    assert!(saved_already(dir.path(), &track, false));
-    assert!(!saved_already(dir.path(), &track, true));
-    track.version = "Live".into();
-    assert_ne!(name, track_file_stem(&track));
-    track.title = "🎵".repeat(150);
-    let first = track_file_stem(&track);
-    assert!(first.len() + " (без цензуры).flac".len() <= 255);
-    track.id = "5".into();
-    assert_ne!(first, track_file_stem(&track));
-}
-
-#[cfg(test)]
-#[test]
-fn download_uses_the_playing_bytes_without_resolving_the_track_again() {
-    let dir = tempfile::tempdir().unwrap();
-    let track = crate::api::parse_track(&serde_json::json!({"id":142464338,"title":"test"})).unwrap();
-    let bytes = b"fLaC1234567890123456789";
-    for replacement in [false, true] {
-        let mut buf = crate::stream::Buf::completed_bytes(bytes.to_vec());
-        Arc::get_mut(&mut buf).unwrap().replacement = replacement;
-        let path = save_track(&Api::new(""), dir.path(), &track, true, Some(buf), true).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        assert_eq!(path.to_string_lossy().contains("(без цензуры)"), replacement);
-        assert_eq!(path.extension().unwrap(), "flac");
-    }
-}
-
-#[cfg(test)]
-#[test]
-#[ignore = "downloads one public catalog recording"]
-fn saved_catalog_audio_matches_the_complete_playback_stream() {
-    use sha2::{Digest, Sha256};
-    let (buf, _decoder) = crate::anticensor::replacement_audio("25168291", Duration::from_secs(8)).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let track = crate::api::parse_track(&serde_json::json!({"id":25168291,"title":"audio"})).unwrap();
-    let path = save_track(&Api::new(""), dir.path(), &track, false, Some(buf.clone()), true).unwrap();
-    let mut played = Sha256::new();
-    let size = std::io::copy(&mut buf.reader(), &mut played).unwrap();
-    let mut saved = Sha256::new();
-    assert_eq!(std::io::copy(&mut std::fs::File::open(path).unwrap(), &mut saved).unwrap(), size);
-    assert!(size > 65536 && buf.complete());
-    assert_eq!(saved.finalize(), played.finalize());
 }
 
 /// Колбэки новых экранов: поиск, исполнитель, полноэкранный плеер, меню, настройки звука.
@@ -5526,7 +5237,7 @@ fn register_extra(app: &App) {
         with_ctx(|c| {
             let Some(data) = c.list() else { return };
             let Data::List(l) = &*data else { return };
-            c.download_tracks(l.title.clone(), l.tracks.to_vec());
+            c.download_tracks(Some(&l.title), l.tracks.clone());
         })
     });
     app.set_eq_presets(ModelRc::from(Rc::new(VecModel::from(

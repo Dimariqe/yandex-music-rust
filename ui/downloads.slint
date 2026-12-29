@@ -231,6 +231,26 @@ export component DownloadsPage inherits Rectangle {
             font-size: Theme.font-size-label-m;
         }
         if App.transfer-active: PillButton { text: T.t("Остановить"); clicked => { App.download-action("cancel"); } }
+        if !App.transfer-active && App.transfer-retry != "": PillButton {
+            text: T.t(App.transfer-retry); clicked => { App.download-action("retry"); }
+        }
+        if !App.transfer-active && App.downloads-status != "": TouchArea {
+            width: 40px; height: 40px;
+            accessible-role: button;
+            accessible-label: T.t("Скрыть уведомление");
+            accessible-action-default => { App.download-action("dismiss"); }
+            mouse-cursor: pointer;
+            Icon { source: Icons.close-small; size: 18px; colorize: root.muted; }
+            clicked => { App.download-action("dismiss"); }
+        }
+    }
+    if App.transfer-active: Rectangle {
+        x: root.pad; y: 196px; height: 3px; width: parent.width - 2 * root.pad;
+        border-radius: 2px; background: Theme.controls-color-secondary-default-enabled;
+        Rectangle {
+            x: 0; width: parent.width * App.transfer-progress;
+            border-radius: 2px; background: Theme.controls-color-primary-default-enabled;
+        }
     }
     if root.empty: Rectangle {
         y: root.rows-y; height: parent.height - self.y;

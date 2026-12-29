@@ -210,6 +210,8 @@ export global App {
     callback download-pick(int, string);
     callback download-cover(int);
     in property <bool> transfer-active;
+    in property <float> transfer-progress;
+    in property <string> transfer-retry;
     in property <bool> local-track;
     callback library(int);
     callback library-pick(int, bool);
