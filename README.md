@@ -7,7 +7,7 @@
   <img src="docs/showcase/hero.gif" width="100%" alt="Яндекс Музыка Rust. Независимый плеер для Windows, macOS и Linux.">
 </picture>
 
-**[Версия 1.4.1](https://github.com/rnqg/yandex-music-rust/releases/tag/v1.4.1)** · [Установка и вход](#установка-и-вход) · [Что нового](#что-нового-в-141) · [Исходники](https://github.com/rnqg/yandex-music-rust/tree/v1.4.1)
+**[Версия 1.4.2](https://github.com/rnqg/yandex-music-rust/releases/tag/v1.4.2)** · [Установка и вход](#установка-и-вход) · [Что нового](#что-нового-в-142) · [Исходники](https://github.com/rnqg/yandex-music-rust/tree/v1.4.2)
 
 <a href="https://github.com/rnqg/yandex-music-rust/releases/latest/download/music-rust-windows-x64-portable.zip"><img src="docs/showcase/windows.svg" width="32%" alt="Скачать ZIP для Windows x64"></a>
 <a href="https://github.com/rnqg/yandex-music-rust/releases/latest/download/music-rust-macos-arm64.dmg"><img src="docs/showcase/macos.svg" width="32%" alt="Скачать DMG для Mac с Apple Silicon"></a>
@@ -22,6 +22,15 @@
 Независимый плеер для **Windows, macOS и Linux**. Сводит треки в такт, ищет оригинальные записи и тексты, позволяет настроить «Мою волну» под себя.
 
 [Автомикс](#автомикс) · [Анти-цензура](#анти-цензура) · [Моя волна](#моя-волна) · [Коллекция](#коллекция-и-очередь) · [Эквалайзер](#эквалайзер) · [Быстрые действия](#быстрые-действия)
+
+## Что нового в 1.4.2
+
+- **Моя волна** быстрее реагирует на смену станции и пропуски при медленном соединении. Лайки и пропуски учитываются в той волне, где звучал трек. После обрыва связи карточки и обложки загружаются повторно.
+- **Windows**. По умолчанию крестик закрывает плеер и останавливает музыку. Чтобы оставить музыку в фоне, включите «Сворачивать в трей при закрытии». Если значок недоступен, окно останется на панели задач.
+- **Discord**. Плеер заново подключается после разрыва связи и различает ошибку подключения, отказ в доступе и неверный Application ID.
+- **Управление**. Нажмите пробел или K, чтобы поставить музыку на паузу или продолжить воспроизведение. N включает следующий трек, P возвращает к предыдущему.
+- **AutoMix Studio** расходует меньше памяти при разделении инструментов на процессоре. При долгой паузе плеер освобождает память моделей и загружает их снова, когда они нужны.
+- **Поиск и воспроизведение**. Популярные треки артиста открываются до загрузки всех разделов. Строки текста точнее следуют за звуком при перемотке и смене скорости. При временной ошибке входа можно повторить попытку без нового кода.
 
 ## Что нового в 1.4.1
 
@@ -223,10 +232,10 @@ chmod +x music-rust-linux-x86_64.AppImage
 
 ## Сборка из исходников
 
-Для повторения сборки [версии 1.4.1](https://github.com/rnqg/yandex-music-rust/tree/v1.4.1) используйте тег релиза. Нужен Rust 1.92 или новее. Точные зависимости и команды для трёх платформ есть в [сценарии сборки](https://github.com/rnqg/yandex-music-rust/blob/v1.4.1/.github/workflows/build.yml).
+Для повторения сборки [версии 1.4.2](https://github.com/rnqg/yandex-music-rust/tree/v1.4.2) используйте тег релиза. Нужен Rust 1.92 или новее. Точные зависимости и команды для трёх платформ есть в [сценарии сборки](https://github.com/rnqg/yandex-music-rust/blob/v1.4.2/.github/workflows/build.yml).
 
 ```sh
-git clone --branch v1.4.1 --depth 1 https://github.com/rnqg/yandex-music-rust.git
+git clone --branch v1.4.2 --depth 1 https://github.com/rnqg/yandex-music-rust.git
 cd yandex-music-rust
 ```
 

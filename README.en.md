@@ -7,7 +7,7 @@
   <img src="docs/showcase/hero.gif" width="100%" alt="Yandex Music Rust for Windows, macOS and Linux">
 </picture>
 
-**[Version 1.4.1](https://github.com/rnqg/yandex-music-rust/releases/tag/v1.4.1)** · [Install and sign in](#install-and-sign-in) · [What's new](#whats-new-in-141) · [Source code](https://github.com/rnqg/yandex-music-rust/tree/v1.4.1)
+**[Version 1.4.2](https://github.com/rnqg/yandex-music-rust/releases/tag/v1.4.2)** · [Install and sign in](#install-and-sign-in) · [What's new](#whats-new-in-142) · [Source code](https://github.com/rnqg/yandex-music-rust/tree/v1.4.2)
 
 <a href="https://github.com/rnqg/yandex-music-rust/releases/latest/download/music-rust-windows-x64-portable.zip"><img src="docs/showcase/windows.svg" width="32%" alt="Download ZIP for Windows x64"></a>
 <a href="https://github.com/rnqg/yandex-music-rust/releases/latest/download/music-rust-macos-arm64.dmg"><img src="docs/showcase/macos.svg" width="32%" alt="Download DMG for Apple Silicon"></a>
@@ -22,6 +22,15 @@
 An independent Yandex Music desktop player for **Windows, macOS and Linux**. Mix songs on the beat, look for original recordings and lyrics, and tune My Wave recommendations.
 
 [AutoMix](#automix) · [Uncensored tracks](#uncensored-tracks) · [My Wave](#my-wave) · [Collection](#collection-and-queue) · [Equalizer](#equalizer) · [Quick actions](#quick-actions)
+
+## What's new in 1.4.2
+
+- **My Wave** responds faster to station changes and skips on slow connections. Likes and skips stay with the station that played the track. Cards and artwork retry loading when the connection returns.
+- **Windows**. Closing the window stops playback and exits the player by default. Enable the tray option in settings to keep music playing. If the tray icon is unavailable, the window stays on the taskbar.
+- **Discord**. The player reconnects automatically and distinguishes connection problems from permission errors and invalid application IDs.
+- **Keyboard shortcuts**. Press Space or K to play or pause, N for the next track and P for the previous one.
+- **AutoMix Studio** uses less memory when separating stems on the CPU. The player unloads models during long pauses and reloads them as needed.
+- **Search and playback**. Popular tracks appear before the rest of the artist page finishes loading. Lyrics follow playback more closely after seeking and changing speed. You can retry sign-in after a temporary error without requesting a new code.
 
 ## What's new in 1.4.1
 
@@ -223,10 +232,10 @@ The test measured all processes for each player using Mikhail Krug’s “Вла
 
 ## Build from source
 
-To reproduce [version 1.4.1](https://github.com/rnqg/yandex-music-rust/tree/v1.4.1), check out the release tag. You need Rust 1.92 or newer. The [build workflow](https://github.com/rnqg/yandex-music-rust/blob/v1.4.1/.github/workflows/build.yml) lists dependencies and commands for each platform.
+To reproduce [version 1.4.2](https://github.com/rnqg/yandex-music-rust/tree/v1.4.2), check out the release tag. You need Rust 1.92 or newer. The [build workflow](https://github.com/rnqg/yandex-music-rust/blob/v1.4.2/.github/workflows/build.yml) lists dependencies and commands for each platform.
 
 ```sh
-git clone --branch v1.4.1 --depth 1 https://github.com/rnqg/yandex-music-rust.git
+git clone --branch v1.4.2 --depth 1 https://github.com/rnqg/yandex-music-rust.git
 cd yandex-music-rust
 ```
 
