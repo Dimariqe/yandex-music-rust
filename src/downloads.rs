@@ -354,6 +354,7 @@ pub(crate) struct Catalog {
     pub(crate) tracks: Arc<[Track]>,
     details: Arc<[Details]>,
     footprint: usize,
+    pub(crate) retains_artwork: bool,
     pub(crate) skipped: usize,
     pub(crate) bytes: u64,
 }
@@ -395,6 +396,7 @@ impl Catalog {
             check(stop)?;
             return Ok(Self {
                 skipped: skipped + count - old.tracks.len(),
+                retains_artwork: true,
                 ..old.clone()
             });
         }
@@ -408,6 +410,7 @@ impl Catalog {
         let mut details = Vec::with_capacity(count);
         let mut bytes = 0u64;
         let mut footprint = 0usize;
+        let mut reused = 0usize;
         let mut last = std::time::Instant::now();
         for (i, FileEntry { path, stamp }) in entries.into_iter().enumerate() {
             check(stop)?;
@@ -418,6 +421,7 @@ impl Catalog {
             let (track, detail) = if let Some(&j) = cached.get(path.as_path()).filter(|&&j| {
                 root == old.root && stamp.modified.is_some() && old.details[j].stamp == stamp
             }) {
+                reused += 1;
                 (old.tracks[j].clone(), old.details[j].clone())
             } else if let Some(t) = local_track(path, &root) {
                 let relative = t
@@ -460,6 +464,7 @@ impl Catalog {
         }
         check(stop)?;
         Ok(Self {
+            retains_artwork: root == old.root && reused == old.tracks.len(),
             root,
             tracks: tracks.into(),
             details: details.into(),
@@ -611,6 +616,30 @@ mod tests {
         assert_eq!(changed.tracks[0].title, "Новая запись");
         assert_eq!(changed.tracks[0].id, t.id);
         assert_eq!(changed.bytes, first.metadata().unwrap().len());
+    }
+
+    #[test]
+    fn new_files_keep_cached_artwork_and_replacing_a_song_invalidates_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let first = base.join("one.mp3");
+        std::fs::write(&first, mp3()).unwrap();
+        let initial = scan(base);
+        let refresh = |old: &Catalog| {
+            Catalog::scan(base.to_owned(), old, &AtomicBool::new(false), |_, _| {}).unwrap()
+        };
+        assert!(!initial.retains_artwork);
+        assert!(refresh(&initial).retains_artwork);
+        std::fs::write(base.join("two.mp3"), tagged("Два", 2)).unwrap();
+        let added = refresh(&initial);
+        assert!(added.retains_artwork);
+        assert_eq!(added.tracks.len(), 2);
+        std::fs::write(&first, tagged("Один", 1)).unwrap();
+        let updated = refresh(&added);
+        assert!(!updated.retains_artwork);
+        assert!(refresh(&updated).retains_artwork);
+        std::fs::remove_file(first).unwrap();
+        assert!(!refresh(&updated).retains_artwork);
     }
 
     #[test]

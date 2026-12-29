@@ -444,7 +444,7 @@ struct Completed {
 
 #[derive(Clone)]
 struct Batch {
-    dir: PathBuf,
+    folder: Option<String>,
     tracks: Arc<[Track]>,
     offset: usize,
     flac: bool,
@@ -452,6 +452,13 @@ struct Batch {
 }
 
 impl Batch {
+    fn directory(&self, mut root: PathBuf) -> PathBuf {
+        if let Some(name) = &self.folder {
+            root.push(file_name(name));
+        }
+        root
+    }
+
     fn len(&self) -> usize {
         self.tracks.len() - self.offset
     }
@@ -638,6 +645,10 @@ impl State {
         stopped && self.total > self.saved + self.failed
     }
 
+    pub(super) fn pending(&self) -> usize {
+        self.retry.iter().map(Batch::len).sum()
+    }
+
     fn summary(&self, stopped: bool) -> String {
         if stopped {
             format!("Остановлено · сохранено {} из {}", self.saved, self.total)
@@ -654,8 +665,7 @@ impl State {
             if self.retry.is_empty() {
                 saved
             } else {
-                let pending = self.retry.iter().map(Batch::len).sum::<usize>();
-                format!("{saved} · В ожидании {pending}")
+                format!("{saved} · В ожидании {}", self.pending())
             }
         }
     }
@@ -676,10 +686,6 @@ impl Ctx {
             self.toast("Для скачивания нужен вход");
             return;
         }
-        let mut dir = music_dir(&st.cfg);
-        if let Some(name) = folder {
-            dir.push(file_name(name));
-        }
         let tx = &st.transfers;
         if tx.active.as_ref().is_some_and(|s| s.cancelled()) {
             drop(st);
@@ -690,7 +696,7 @@ impl Ctx {
         let flac = st.cfg.download_flac;
         let count = tracks_word(tracks.len() as u64);
         st.transfers.add(Batch {
-            dir,
+            folder: folder.map(str::to_owned),
             tracks,
             offset: 0,
             flac,
@@ -720,12 +726,20 @@ impl Ctx {
     }
 
     fn start_transfer(self: &Rc<Self>) {
-        let (net, job, flag, before, total) = {
+        let (net, dir, job, flag, before, total) = {
             let mut st = self.st.borrow_mut();
             let Some(net) = st.net.clone() else { return };
+            let root = music_dir(&st.cfg);
             let tx = &mut st.transfers;
             let Some((job, flag)) = tx.next() else { return };
-            (net, job, flag, tx.saved + tx.failed, tx.total)
+            (
+                net,
+                job.directory(root),
+                job,
+                flag,
+                tx.saved + tx.failed,
+                tx.total,
+            )
         };
         let ui = self.ui();
         let app = ui.global::<App>();
@@ -750,7 +764,7 @@ impl Ctx {
                     });
                     save_track(
                         &net.api,
-                        &job.dir,
+                        &dir,
                         t,
                         job.flac,
                         audio,
@@ -854,7 +868,7 @@ mod tests {
 
     fn batch(first: u32, last: u32) -> Batch {
         Batch {
-            dir: PathBuf::new(),
+            folder: None,
             tracks: (first..=last).map(task).collect(),
             offset: 0,
             flac: false,
@@ -1062,6 +1076,62 @@ mod tests {
             }
             assert!(ticket.files.lock().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn changing_directory_after_a_write_error_preserves_only_pending_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let mut state = State::default();
+        let mut album = batch(1, 3);
+        album.folder = Some("Альбом/лето".to_owned());
+        state.add(album);
+        state.add(batch(4, 4));
+        let (job, flag) = state.next().unwrap();
+        assert_eq!(
+            job.directory(dir.path().into()),
+            dir.path().join("Альбом_лето")
+        );
+        let outcome = job.run(
+            &flag,
+            |t, p| match t.id.as_str() {
+                "1" => Ok(PathBuf::new()),
+                "2" => Err("Не удалось записать файл".into()),
+                _ => {
+                    state.stop();
+                    p.check()?;
+                    unreachable!()
+                }
+            },
+            |_, _, _| {},
+        );
+        assert!(state.complete(outcome));
+        assert_eq!(state.pending(), 3);
+        assert!(state.resume());
+        let mut saved = Vec::new();
+        while let Some((job, flag)) = state.next() {
+            let folder = job.directory(other.path().into());
+            let outcome = job.run(
+                &flag,
+                |track, _| {
+                    let path = folder.join(&track.id);
+                    saved.push(path.clone());
+                    Ok(path)
+                },
+                |_, _, _| {},
+            );
+            assert!(!state.complete(outcome));
+        }
+        assert_eq!(state.pending(), 0);
+        let root = other.path();
+        assert_eq!(
+            saved,
+            [
+                root.join("Альбом_лето/2"),
+                root.join("Альбом_лето/3"),
+                root.join("4")
+            ]
+        );
     }
 
     #[test]
@@ -1329,6 +1399,34 @@ mod tests {
         assert!(!reusable_audio(&buf, true, false));
         assert!(reusable_audio(&buf, true, true));
         assert!(reusable_audio(&buf, false, false));
+    }
+
+    #[test]
+    fn newly_downloaded_names_remain_visible_to_the_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let hidden = ".первый сеанс";
+        let folder = dir.path().join(file_name(hidden));
+        std::fs::create_dir(&folder).unwrap();
+        let mut track = task(8);
+        track.artists = ".группа".into();
+        let path = folder.join(format!("{}.mp3", track_file_stem(&track)));
+        std::fs::write(&path, sample_mp3()).unwrap();
+        let lib = crate::downloads::Catalog::scan(
+            dir.path().into(),
+            &Default::default(),
+            &AtomicBool::new(false),
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(lib.tracks.len(), 1);
+        assert_eq!(lib.tracks[0].local.as_deref(), Some(&path));
+        for reserved in ["CON", "aux.list", "lpt3.", "CoM¹", "LPT².mp3", "com³"] {
+            assert!(file_name(reserved).starts_with('_'), "{reserved}");
+        }
+        for ordinary in ["Comfort", "LPT band", "Conway", "A.B", "COM12"] {
+            assert_eq!(file_name(ordinary), ordinary);
+        }
+        assert!(!file_name(" ... ").is_empty());
     }
 
     #[test]

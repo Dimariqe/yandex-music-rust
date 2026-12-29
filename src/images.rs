@@ -5,7 +5,7 @@ use crate::config::log;
 use reqwest::blocking::Client;
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -40,6 +40,7 @@ struct Inner {
     tick: u64,
     waiting: HashMap<String, Vec<Waiter>>,
     files: u64,
+    missing: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -133,7 +134,10 @@ impl Images {
     pub fn track(&self, track: &crate::api::Track, px: u32, cancellable: bool, f: impl FnOnce(&Image) + 'static) {
         if let Some(path) = track.local.as_ref() {
             let files = self.inner.borrow().files;
-            self.enqueue(&format!("disk:{files}:{}", track.id), px, cancellable, Some(path.clone()), f);
+            let key = format!("disk:{files}:{}", track.id);
+            if !self.inner.borrow().missing.contains(&key) {
+                self.enqueue(&key, px, cancellable, Some(path.clone()), f);
+            }
         } else if let Some(url) = track.cover_url(px) {
             self.request(&url, px, cancellable, f);
         }
@@ -199,6 +203,7 @@ impl Images {
     pub fn refresh_files(&self) {
         let mut inner = self.inner.borrow_mut();
         inner.files = inner.files.wrapping_add(1);
+        inner.missing.clear();
         inner.cache.retain(|key, _| !key.starts_with("disk:"));
         inner.bytes = inner.cache.values().map(|item| item.bytes).sum();
     }
@@ -206,6 +211,7 @@ impl Images {
     pub fn clear(&self) {
         let mut inner = self.inner.borrow_mut();
         inner.cache.clear();
+        inner.missing.clear();
         inner.bytes = 0;
     }
 
@@ -233,9 +239,30 @@ impl Images {
     fn done(&self, url: String, buf: Option<SharedPixelBuffer<Rgba8Pixel>>) {
         let mut inner = self.inner.borrow_mut();
         let Some(waiters) = inner.waiting.remove(&url) else { return };
-        let Some(buf) = buf.filter(|_| !waiters.is_empty()) else { return };
+        if waiters.is_empty() {
+            return;
+        }
+        let disk = url.strip_prefix("disk:");
+        let current = disk.is_none_or(|key| key.split_once(':').and_then(|(v, _)| v.parse::<u64>().ok()) == Some(inner.files));
+        let Some(buf) = buf else {
+            if current && disk.is_some() && inner.missing.len() < 2048 {
+                if let Some((key, _)) = url.rsplit_once('#') {
+                    inner.missing.insert(key.to_owned());
+                }
+            }
+            return;
+        };
         let bytes = buf.as_bytes().len();
         let image = Image::from_rgba8(buf);
+        if !current {
+            drop(inner);
+            for (cancel, receive) in waiters {
+                if !cancel {
+                    receive(&image);
+                }
+            }
+            return;
+        }
         inner.tick += 1;
         let tick = inner.tick;
         inner.bytes += bytes;
@@ -273,6 +300,32 @@ fn refreshing_disk_artwork_preserves_online_covers_and_rejects_stale_bytes() {
     assert_eq!(inner.cache.len(), 1);
     assert!(inner.cache.contains_key("cover#30"));
     assert_eq!(inner.bytes, 4 * 30 * 30);
+}
+
+#[test]
+fn missing_file_art_is_probed_once_per_revision_without_hiding_network_retries() {
+    let images = Images { inner: Default::default(), queue: Default::default(), lite: Default::default() };
+    let t = crate::api::Track::on_device("library/test.mp3".into(), "Test".into(), "Artist".into());
+    let pop = || images.queue.0.lock().unwrap().pop().unwrap().key;
+    images.track(&t, 40, true, |_| {});
+    images.done(pop(), None);
+    for px in [40, 80, 120] {
+        images.track(&t, px, true, |_| {});
+    }
+    assert!(images.queue.0.lock().unwrap().is_empty());
+    for _ in 0..2 {
+        images.get("cover", 80, |_| {});
+        images.done(pop(), None);
+    }
+    images.refresh_files();
+    images.track(&t, 80, true, |_| panic!("obsolete file"));
+    let old = pop();
+    images.refresh_files();
+    images.done(old, Some(SharedPixelBuffer::new(80, 80)));
+    assert!(images.inner.borrow().cache.is_empty());
+    images.track(&t, 40, true, |_| {});
+    images.done(pop(), Some(SharedPixelBuffer::new(40, 40)));
+    assert_eq!(images.inner.borrow().cache.len(), 1);
 }
 
 #[test]

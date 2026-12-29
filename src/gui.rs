@@ -2992,8 +2992,10 @@ fn file_name_max(s: &str, max: usize) -> String {
     }
     let stem = out.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
     let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit());
-    if reserved {
+        || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|number| matches!(number, "¹" | "²" | "³")
+                || (number.len() == 1 && number.as_bytes()[0].is_ascii_digit()));
+    if reserved || out.starts_with('.') {
         format!("_{out}")
     } else {
         out
@@ -3771,10 +3773,15 @@ impl Ctx {
                 let Some(dir) = sys::pick_folder(ui.window(), &crate::i18n::tr("Папка для скачивания"), &cur) else { return };
                 if app.get_download_dir() == dir { return; }
                 app.set_download_dir(dir.clone().into());
-                app.set_downloads_status(SharedString::new());
-                app.set_transfer_retry(SharedString::new());
+                let pending = self.st.borrow().transfers.pending();
+                if pending > 0 {
+                    app.set_downloads_status(format!("В ожидании {pending}").into());
+                    app.set_transfer_retry("Продолжить".into());
+                } else {
+                    app.set_downloads_status(SharedString::new());
+                    app.set_transfer_retry(SharedString::new());
+                }
                 let mut st = self.st.borrow_mut();
-                st.transfers.reset();
                 st.cfg.download_dir = dir;
                 st.cfg.save();
             }

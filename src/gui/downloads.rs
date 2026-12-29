@@ -188,10 +188,7 @@ impl Ctx {
                     c.st.borrow_mut().downloads.next_check = Some(Instant::now() + pause);
                     match result {
                         Ok(catalog) => {
-                            if !Arc::ptr_eq(
-                                &catalog.tracks,
-                                &c.st.borrow().downloads.catalog.tracks,
-                            ) {
+                            if !catalog.retains_artwork {
                                 c.images.refresh_files();
                             }
                             c.st.borrow_mut().downloads.catalog = Arc::new(catalog);
@@ -390,7 +387,6 @@ impl Ctx {
                 let before = app.get_download_dir();
                 self.setting("download-dir");
                 if before != app.get_download_dir() {
-                    app.set_downloads_status(SharedString::new());
                     self.refresh_downloads();
                 }
             }
