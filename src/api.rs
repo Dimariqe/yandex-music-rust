@@ -2182,10 +2182,6 @@ impl Api {
     }
 
     /// Блоки лендингов отвечают так же, как официальному приложению для Windows.
-    pub fn get_raw(&self, path: &str) -> Res<Value> {
-        self.send_raw(self.desktop_req(Method::GET, path))
-    }
-
     async fn landing_section(&self, path: &str) -> Res<Value> {
         Self::parse_raw(Load::get_text(self.desktop_req(Method::GET, path), 16 << 20).await?)
     }
@@ -2206,8 +2202,8 @@ impl Api {
         Self::parse_raw(response).map_err(|e| (Some(status), e))
     }
 
-    pub fn post_raw(&self, path: &str, body: &Value) -> Res<Value> {
-        self.send_raw(self.desktop_req(Method::POST, path).json(body))
+    pub fn post_raw(&self, path: &str, body: &Value, load: &Load) -> Res<Value> {
+        Self::parse_raw(load.post_json(self.desktop_req(Method::POST, path), body)?)
     }
 
     fn send_raw(&self, rb: RequestBuilder) -> Res<Value> {
@@ -2361,10 +2357,10 @@ impl Api {
         Ok(data.into_inner())
     }
 
-    pub fn mixed_search(&self, text: &str, kind: &str) -> Res<Value> {
+    pub fn mixed_search(&self, text: &str, kind: &str, load: &Load) -> Res<Value> {
         let request = self.desktop_req(Method::GET, "/search/instant/mixed")
             .query(&[("text", text), ("type", kind), ("page","0"), ("page-size","40"), ("with-best-results","true")]);
-        self.send_raw(request)
+        Self::parse_raw(load.response_text(request, 12 << 20)?)
     }
 
     pub fn clip_like(&self, uid: &str, id: &str, add: bool) -> Res<()> {
@@ -3018,18 +3014,15 @@ impl Api {
 
     // ---------- каталог ----------
 
+    #[cfg(test)]
     pub fn search(&self, text: &str, kind: &str) -> Res<Search> {
-        self.search_with(text, kind, None)
+        Load::default().wait(self.search_data(text, kind))
     }
 
-    pub(crate) fn search_with(&self, text: &str, kind: &str, load: Option<&Load>) -> Res<Search> {
+    pub(crate) async fn search_data(&self, text: &str, kind: &str) -> Res<Search> {
         let request = self.req(Method::GET, "/search").query(&[("text", text), ("type", kind), ("page", "0"), ("nocorrect", "false")]);
-        let v = if let Some(load) = load {
-            let (status, body) = load.response_text(request, 12 << 20)?;
-            Self::parse_result(status, &body)?
-        } else {
-            self.send(request)?
-        };
+        let (status, body) = Load::get_text(request, 12 << 20).await?;
+        let v = Self::parse_result(status, &body)?;
         Ok(Search {
             tracks: results(&v, "tracks", parse_track),
             artists: results(&v, "artists", parse_artist),

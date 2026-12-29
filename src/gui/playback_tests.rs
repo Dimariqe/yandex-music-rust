@@ -783,6 +783,52 @@ fn view_track(id: usize) -> Track {
 }
 
 #[test]
+fn replacing_a_pending_clip_query_cancels_the_old_search_and_ignores_repeated_enter() {
+    let server = crate::test_server::Server::new();
+    let (_ctx, ui, _, _) = test_view(server.api());
+    let app = ui.global::<App>();
+    app.set_search_text("first".into());
+    app.invoke_library(1);
+    let first = server.request();
+    assert!(first.path.contains("text=first"));
+    app.set_library_query("second".into());
+    app.invoke_library_action("search".into());
+    first.expect_closed();
+    let second = server.request();
+    assert!(second.path.contains("text=second"));
+    app.invoke_library_action("search".into());
+    server.assert_idle();
+    app.invoke_library(-1);
+    second.expect_closed();
+    server.assert_idle();
+}
+
+#[test]
+fn closing_the_library_aborts_pending_clip_wave_and_preference_reads() {
+    let server = crate::test_server::Server::new();
+    let (_ctx, ui, _, _) = test_view(server.api());
+    let app = ui.global::<App>();
+    for (tab, query, path) in [
+        (1, "", "/users/42/likes/clips?"),
+        (1, "clip", "/search/instant/mixed?"),
+        (2, "wave", "/search/instant/mixed?"),
+        (3, "", "/feed/wizard2-new/get-genres"),
+        (5, "", "/feed/wizard2-new/get-artists-by-genre"),
+    ] {
+        app.set_search_text(query.into());
+        app.invoke_library(tab);
+        assert!(app.get_library_busy());
+        let pending = server.request();
+        assert!(pending.path.starts_with(path), "{}", pending.path);
+        app.invoke_library(-1);
+        pending.expect_closed();
+        assert!(!app.get_library_open() && !app.get_library_busy());
+        assert_eq!(app.get_library_rows().row_count(), 0);
+    }
+    server.assert_idle();
+}
+
+#[test]
 fn disabling_updates_cancels_the_timer_and_discards_late_releases() {
     let (ctx, ui, _, _) = test_view(Api::new(""));
     let app = ui.global::<App>();

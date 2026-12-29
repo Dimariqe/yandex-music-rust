@@ -1,4 +1,5 @@
 use super::*;
+use crate::stream::Load;
 use serde_json::{json, Value};
 
 const PAGE: usize = 50;
@@ -8,7 +9,7 @@ enum Action {
     Clip(String),
     Genre(String),
     Artist(String, bool),
-    Import(Option<Box<Track>>),
+    Import(Option<Arc<Track>>),
 }
 
 struct Row {
@@ -39,9 +40,16 @@ impl Row {
 pub(super) struct State {
     rows: Vec<Row>,
     page: usize,
-    token: Arc<AtomicBool>,
+    token: Arc<Load>,
+    reading: bool,
     query: String,
     genre: String,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.token.cancel();
+    }
 }
 
 fn id(v: &Value) -> Option<String> {
@@ -103,14 +111,17 @@ fn clip(v: &Value) -> Option<Row> {
     ))
 }
 
+fn search_items(v: &Value) -> impl Iterator<Item = &Value> {
+    ["bestResults", "results", "items", "clips", "waves"]
+        .into_iter()
+        .filter_map(|k| v[k].as_array())
+        .flatten()
+        .map(|x| x.get("data").unwrap_or(x))
+}
+
 fn search_rows(v: &Value, clips: bool) -> Vec<Row> {
     let mut rows = Vec::new();
-    for x in ["bestResults", "results", "items", "clips", "waves"]
-        .iter()
-        .filter_map(|k| v[*k].as_array())
-        .flatten()
-    {
-        let item = x.get("data").unwrap_or(x);
+    for item in search_items(v) {
         let row = if clips {
             clip(item.get("clip").unwrap_or(item))
         } else {
@@ -151,48 +162,113 @@ fn matches_track(t: &Track, line: &str) -> bool {
         return false;
     }
     for separator in [" — ", " – ", " - ", "\t"] {
-        if line.contains(separator) {
-            return line.match_indices(separator).any(|(i, _)| {
-                let (left, right) = line.split_at(i);
-                let a = norm(left);
-                let b = norm(&right[separator.len()..]);
-                (a == artist && b == title) || (a == title && b == artist)
-            });
+        if line.match_indices(separator).any(|(i, _)| {
+            let (left, right) = line.split_at(i);
+            let a = norm(left);
+            let b = norm(&right[separator.len()..]);
+            (a == artist && b == title) || (a == title && b == artist)
+        }) {
+            return true;
         }
     }
     false
 }
 
-fn fetch(
-    net: &Net,
-    tab: i32,
-    query: &str,
-    genre: &str,
-    stop: &AtomicBool,
-) -> Result<Vec<Row>, String> {
+async fn match_import(api: &Api, line: &str) -> Result<Option<Arc<Track>>, String> {
+    Ok(api
+        .search_data(line, "track")
+        .await?
+        .tracks
+        .into_iter()
+        .find(|t| matches_track(t, line))
+        .map(Arc::new))
+}
+
+fn import_rows(api: &Api, query: &str, load: &Load) -> Result<Vec<Row>, String> {
+    let lines: Vec<_> = query
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(201)
+        .collect();
+    if lines.len() > 200 || lines.iter().any(|s| s.chars().nth(250).is_some()) {
+        return Err("До 200 строк по 250 символов".into());
+    }
+    let mut matched = HashMap::with_capacity(lines.len());
+    let mut pending = Vec::new();
+    for &line in &lines {
+        if let std::collections::hash_map::Entry::Vacant(slot) = matched.entry(line) {
+            slot.insert(None);
+            pending.push(line);
+        }
+    }
+    for pair in pending.chunks(2) {
+        let first = match_import(api, pair[0]);
+        if let [a, b] = pair {
+            let (left, right) =
+                load.wait(futures_lite::future::try_zip(first, match_import(api, b)))?;
+            matched.insert(*a, left);
+            matched.insert(*b, right);
+        } else {
+            matched.insert(pair[0], load.wait(first)?);
+        }
+    }
+    Ok(lines
+        .into_iter()
+        .map(|line| {
+            let track = matched[line].clone();
+            let label = if let Some(t) = &track {
+                format!("{} — {}", t.artists, t.title)
+            } else {
+                format!("Не найдено · {line}")
+            };
+            Row {
+                label,
+                selected: track.is_some(),
+                action: Action::Import(track),
+            }
+        })
+        .collect())
+}
+
+fn fetch(net: &Net, tab: i32, query: &str, genre: &str, load: &Load) -> Result<Vec<Row>, String> {
     let api = &net.api;
     match tab {
         1 if query.is_empty() => {
             let mut rows = Vec::new();
             let mut seen = std::collections::HashSet::new();
-            let mut page = 0;
+            let mut page = 0u64;
+            let mut previous = Vec::new();
             loop {
-                if stop.load(Ordering::Acquire) {
+                if load.cancelled() {
                     return Err("Отменено".into());
                 }
-                let v = api.get_raw(&format!(
-                    "/users/{}/likes/clips?page={page}&page-size=100",
-                    net.uid
-                ))?;
+                let v = api.landing_data(
+                    &format!("/users/{}/likes/clips?page={page}&page-size=100", net.uid),
+                    load,
+                )?;
+                let mut ids = Vec::new();
                 let before = rows.len();
-                rows.extend(search_rows(&v, true).into_iter().filter(
-                    |row| matches!(&row.action, Action::Clip(id) if seen.insert(id.clone())),
-                ));
+                for item in search_items(&v) {
+                    let entry = item.get("clip").unwrap_or(item);
+                    if let Some(row) = clip(entry) {
+                        if let Action::Clip(key) = &row.action {
+                            ids.push((key.clone(), true));
+                            if seen.insert(key.clone()) {
+                                rows.push(row);
+                            }
+                        }
+                    } else if let Some(key) = id(&entry["clipId"]).or_else(|| id(&entry["id"])) {
+                        ids.push((key, false));
+                    }
+                }
+                if ids.is_empty() || (before == rows.len() && ids == previous) {
+                    break;
+                }
+                previous = ids;
                 page += 1;
                 let per = v["pager"]["perPage"].as_u64().unwrap_or(100);
-                if per == 0
-                    || v["pager"]["total"].as_u64().unwrap_or(0) <= page * per
-                    || (before == rows.len() && v["clips"].as_array().is_none_or(Vec::is_empty))
+                if per == 0 || v["pager"]["total"].as_u64().unwrap_or(0) <= page.saturating_mul(per)
                 {
                     break;
                 }
@@ -200,18 +276,17 @@ fn fetch(
             Ok(rows)
         }
         1 => api
-            .mixed_search(query, "clip")
+            .mixed_search(query, "clip", load)
             .map(|v| search_rows(&v, true)),
         2 => {
             let response = api
-                .mixed_search(query, "wave")
+                .mixed_search(query, "wave", load)
                 .map(|v| search_rows(&v, false));
-            if response.as_ref().is_ok_and(|rows| !rows.is_empty()) || stop.load(Ordering::Acquire)
-            {
+            if response.as_ref().is_ok_and(|rows| !rows.is_empty()) || load.cancelled() {
                 return response;
             }
-            let alternatives = api
-                .search(query, "track")?
+            let alternatives = load
+                .wait(api.search_data(query, "track"))?
                 .tracks
                 .into_iter()
                 .take(8)
@@ -229,7 +304,7 @@ fn fetch(
             }
         }
         3 => {
-            let v = api.get_raw("/feed/wizard2-new/get-genres")?;
+            let v = api.landing_data("/feed/wizard2-new/get-genres", load)?;
             Ok(v["genres"]
                 .as_array()
                 .into_iter()
@@ -243,7 +318,7 @@ fn fetch(
                 .collect())
         }
         5 => {
-            let v=api.post_raw("/feed/wizard2-new/get-artists-by-genre",&json!({"genre":genre,"showedArtists":[],"likedArtists":[],"unlikedArtists":[],"countOfNewArtists":40}))?;
+            let v=api.post_raw("/feed/wizard2-new/get-artists-by-genre",&json!({"genre":genre,"showedArtists":[],"likedArtists":[],"unlikedArtists":[],"countOfNewArtists":40}),load)?;
             let likes: std::collections::HashSet<_> = v["likedArtists"]
                 .as_array()
                 .into_iter()
@@ -265,36 +340,7 @@ fn fetch(
                 })
                 .collect())
         }
-        4 => {
-            let lines: Vec<_> = query
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .collect();
-            if lines.len() > 200 || lines.iter().any(|s| s.chars().count() > 250) {
-                return Err("До 200 строк по 250 символов".into());
-            }
-            let mut rows = Vec::new();
-            for line in lines {
-                if stop.load(Ordering::Acquire) {
-                    return Err("Отменено".into());
-                }
-                let result = api.search(line, "track")?;
-                let t = result.tracks.into_iter().find(|t| matches_track(t, line));
-                let found = t.is_some();
-                let label = if let Some(track) = &t {
-                    format!("{} — {}", track.artists, track.title)
-                } else {
-                    format!("Не найдено · {line}")
-                };
-                rows.push(Row {
-                    label,
-                    selected: found,
-                    action: Action::Import(t.map(Box::new)),
-                });
-            }
-            Ok(rows)
-        }
+        4 => import_rows(api, query, load),
         _ => Err("Недоступно".into()),
     }
 }
@@ -327,7 +373,9 @@ impl Ctx {
         {
             let mut st = self.st.borrow_mut();
             let lib = &mut st.library;
-            lib.token.store(true, Ordering::Release);
+            lib.token.cancel();
+            lib.reading = false;
+            lib.query = String::new();
             lib.rows = Vec::new();
             lib.page = 0;
         }
@@ -373,6 +421,10 @@ impl Ctx {
         app.set_library_rows(ModelRc::from(Rc::new(VecModel::from(entries))));
         app.set_library_prev(lib.page > 0);
         app.set_library_next((lib.page + 1) * PAGE < lib.rows.len());
+        Self::library_status(&app, lib);
+    }
+
+    fn library_status(app: &App<'_>, lib: &State) {
         let message = if lib.rows.is_empty() {
             match app.get_library_tab() {
                 1 => "Клипов не найдено",
@@ -406,7 +458,13 @@ impl Ctx {
             return;
         }
         if app.get_library_busy() {
-            return;
+            let st = self.st.borrow();
+            if action != "search"
+                || !st.library.reading
+                || st.library.query == app.get_library_query().trim()
+            {
+                return;
+            }
         }
         match action {
             "next" | "prev" => {
@@ -438,11 +496,12 @@ impl Ctx {
             app.set_library_message("Сократите запрос".into());
             return;
         }
-        let token = Arc::new(AtomicBool::new(false));
+        let token = Arc::new(Load::default());
         let (net, genre) = {
             let mut st = self.st.borrow_mut();
-            st.library.token.store(true, Ordering::Release);
+            st.library.token.cancel();
             st.library.token = token.clone();
+            st.library.reading = true;
             st.library.page = 0;
             st.library.query = query.clone();
             st.library.rows.clear();
@@ -462,11 +521,12 @@ impl Ctx {
             };
             let _ = slint::invoke_from_event_loop(move || {
                 with_ctx(|c| {
-                    if token.load(Ordering::Acquire) {
+                    if token.cancelled() {
                         return;
                     }
                     let ui = c.ui();
                     let app = ui.global::<App>();
+                    c.st.borrow_mut().library.reading = false;
                     app.set_library_busy(false);
                     if !net.as_ref().is_some_and(|n| c.current_session(n)) {
                         c.library_open(-1);
@@ -524,7 +584,7 @@ impl Ctx {
             let result = net.api.clip_like(&net.uid, &id, add);
             let _ = slint::invoke_from_event_loop(move || {
                 with_ctx(|c| {
-                    if token.load(Ordering::Acquire) || !c.current_session(&net) {
+                    if token.cancelled() || !c.current_session(&net) {
                         return;
                     }
                     let ui = c.ui();
@@ -588,8 +648,10 @@ impl Ctx {
             }
             Action::Artist(..) | Action::Import(Some(_)) => {
                 row.selected = !row.selected;
+                let label = row.text();
                 drop(st);
-                self.library_render();
+                app.get_library_rows().set_row_data(i as usize, label);
+                Self::library_status(&app, &self.st.borrow().library);
             }
             _ => {}
         }
@@ -651,7 +713,7 @@ impl Ctx {
                         return;
                     }
                     let ok = result.is_ok();
-                    if !token.load(Ordering::Acquire) {
+                    if !token.cancelled() {
                         c.ui().global::<App>().set_library_busy(false);
                         if ok {
                             c.library_open(-1);
@@ -678,6 +740,106 @@ mod tests {
         let rows = search_rows(&v, false);
         assert_eq!(rows.len(), 2);
         assert!(matches!(&rows[1].action,Action::Wave(seeds) if seeds==&["genre:pop"]));
+    }
+
+    #[test]
+    fn import_keeps_order_and_duplicates_while_resolving_distinct_lines_in_pairs() {
+        let server = crate::test_server::Server::new();
+        let api = server.api();
+        let load = Load::default();
+        std::thread::scope(|scope| {
+            let query = "Band - Set — Song1\nBand — Song2\n Band - Set — Song1 \nBand - Song3";
+            let work = scope.spawn(|| import_rows(&api, query, &load));
+            let first = server.request();
+            let second = server.request();
+            server.assert_idle();
+            for req in [second, first] {
+                assert!(req.path.starts_with("/search?"));
+                let (id, title) = if req.path.contains("Song1") {
+                    (1, "Set — Song1")
+                } else {
+                    assert!(req.path.contains("Song2"));
+                    (2, "Song2")
+                };
+                let track = json!({"id":id,"title":title,"artists":[{"id":1,"name":"Band"}]});
+                req.respond(
+                    200,
+                    &json!({"result":{"tracks":{"results":[track]}}}).to_string(),
+                );
+            }
+            let last = server.request();
+            assert!(last.path.contains("Song3"));
+            last.respond(200, r#"{"result":{"tracks":{"results":[]}}}"#);
+            let rows = work.join().unwrap().unwrap();
+            assert_eq!(rows.len(), 4);
+            let ids = rows
+                .iter()
+                .map(|r| match &r.action {
+                    Action::Import(Some(t)) if r.selected => t.id.as_str(),
+                    Action::Import(None) if !r.selected => "",
+                    _ => panic!("unexpected import row"),
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(ids, ["1", "2", "1", ""]);
+        });
+        server.assert_idle();
+    }
+
+    #[test]
+    fn cancelled_import_drops_both_requests_and_does_not_start_the_next_pair() {
+        let server = crate::test_server::Server::new();
+        let api = server.api();
+        let load = Load::default();
+        std::thread::scope(|scope| {
+            let work = scope.spawn(|| import_rows(&api, "A - B\nC - D\nE - F\nG - H", &load));
+            let first = server.request();
+            let second = server.request();
+            load.cancel();
+            assert!(work.join().unwrap().is_err());
+            first.expect_closed();
+            second.expect_closed();
+        });
+        server.assert_idle();
+    }
+
+    #[test]
+    fn repeated_clip_pages_finish_without_losing_available_items_or_duplicating_rows() {
+        let server = crate::test_server::Server::new();
+        let net = Net::new(server.api(), "42".into(), Arc::new(|| {}));
+        let load = Load::default();
+        std::thread::scope(|scope| {
+            let work = scope.spawn(|| fetch(&net, 1, "", "", &load));
+            for (page, id, available) in [(0, 1, false), (1, 2, true), (2, 2, true)] {
+                let req = server.request();
+                assert!(req
+                    .path
+                    .starts_with(&format!("/users/42/likes/clips?page={page}&")));
+                let v = json!({"clips":[{"clipId":id,"title":"Test","available":available}],"pager":{"total":1234,"perPage":1}});
+                req.respond(200, &v.to_string());
+            }
+            let rows = work.join().unwrap().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert!(matches!(&rows[0].action,Action::Clip(id) if id=="2"));
+        });
+        server.assert_idle();
+    }
+
+    #[test]
+    fn unavailable_clip_page_repeated_under_an_unbounded_total_ends_the_load() {
+        let server = crate::test_server::Server::new();
+        let net = Net::new(server.api(), "42".into(), Arc::new(|| {}));
+        let load = Load::default();
+        std::thread::scope(|scope| {
+            let work = scope.spawn(|| fetch(&net, 1, "", "", &load));
+            for page in 0..2 {
+                let req = server.request();
+                assert!(req.path.contains(&format!("page={page}&")));
+                let v = json!({"items":[{"clip":{"id":"3","available":false}}],"pager":{"total":u64::MAX,"perPage":1}});
+                req.respond(200, &v.to_string());
+            }
+            assert!(work.join().unwrap().unwrap().is_empty());
+        });
+        server.assert_idle();
     }
 
     #[test]

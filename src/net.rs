@@ -164,7 +164,7 @@ fn fetch(
     match kind {
         "search" => {
             let (t, text) = arg.split_once(':').unwrap_or(("all", arg));
-            api.search_with(text, t, Some(load)).map(Data::Search)
+            load.wait(api.search_data(text, t)).map(Data::Search)
         }
         "artist" => api.artist_full(arg, load).map(Data::Artist),
         "search-landing" => api.search_landing(load).map(Data::SearchLanding),
