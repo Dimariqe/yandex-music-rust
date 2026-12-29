@@ -2194,8 +2194,16 @@ impl Api {
         load.wait(self.landing_section(path))
     }
 
-    pub(crate) fn post_landing(&self, path: &str, body: &Value, load: &Load) -> Res<Value> {
-        Self::parse_raw(load.post_data(self.desktop_req(Method::POST, path), body, 16 << 20)?)
+    pub(crate) async fn history_items(
+        &self,
+        body: &Value,
+    ) -> Result<Value, (Option<reqwest::StatusCode>, String)> {
+        let request = self.desktop_req(Method::POST, "/music-history/items");
+        let response = Load::post_data(request, body, 16 << 20)
+            .await
+            .map_err(|e| (None, e))?;
+        let status = response.0;
+        Self::parse_raw(response).map_err(|e| (Some(status), e))
     }
 
     pub fn post_raw(&self, path: &str, body: &Value) -> Res<Value> {

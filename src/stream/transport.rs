@@ -155,16 +155,15 @@ impl Load {
         request: reqwest::blocking::RequestBuilder,
         body: &serde_json::Value,
     ) -> Result<(reqwest::StatusCode, String), String> {
-        self.post_data(request, body, 2 << 20)
+        self.wait(Self::post_data(request, body, 2 << 20))
     }
 
-    pub(crate) fn post_data(
-        &self,
+    pub(crate) async fn post_data(
         request: reqwest::blocking::RequestBuilder,
         body: &serde_json::Value,
         limit: usize,
     ) -> Result<(reqwest::StatusCode, String), String> {
-        self.wait(Self::read_text(Self::post(request)?.json(body), limit))
+        Self::read_text(Self::post(request)?.json(body), limit).await
     }
 
     pub(crate) fn post_form(
