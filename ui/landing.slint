@@ -777,11 +777,24 @@ component ConcertGrid inherits Rectangle {
     in property <LBlock> block;
     in property <int> index;
     property <int> cols: max(1, floor((self.width + 16px) / 202px));
+    in property <length> top;
+    in property <length> view-height;
+    property <int> first: max(0, floor((top - 42px) / 369px) - 1) * cols;
+    property <int> last: min(block.cards.length, max(0, ceil((top + view-height - 42px) / 369px) + 1) * cols);
+    property <int> revision: block.revision;
+    function update-range() {
+        App.visible-landing(index, revision, first, last);
+    }
+    init => { self.update-range(); }
+    changed first => { self.update-range(); }
+    changed last => { self.update-range(); }
+    changed revision => { self.update-range(); }
     LHeader { x: 0; y: 0; width: root.width; block: root.block; index: root.index; }
     height: 42px + ceil(block.cards.length / cols) * 369px;
     for c[i] in block.cards: ConcertTile {
         x: mod(i, root.cols) * 202px;
         y: 42px + floor(i / root.cols) * 369px;
+        visible: i >= root.first && i < root.last;
         card: c;
         clicked => { App.landing-open(root.index, i); }
     }
@@ -793,6 +806,13 @@ component TrackColumns inherits Rectangle {
     in property <int> index;
     property <length> col-w: (self.width - 24px) / 2;
     property <int> pages: ceil(max(block.tracks.length, block.chart.length) / 8);
+    property <int> revision: block.revision;
+    function update-range() {
+        App.visible-landing(index, revision, page * 8, page * 8 + 8);
+    }
+    init => { self.update-range(); }
+    changed page => { self.update-range(); }
+    changed revision => { page = 0; self.update-range(); }
     in-out property <int> page: 0;
     property <bool> has-cover: block.cover.width > 0;
     property <length> top: has-cover ? 82px : block.desc != "" ? 62px : 45px;
@@ -1078,6 +1098,8 @@ component PageTabs inherits Rectangle {
 
 // Отступ снизу после блока, как у оригинала.
 component BlockView inherits VerticalLayout {
+    in property <length> view-offset;
+    in property <length> view-height;
     in property <LBlock> block;
     in property <int> index;
     // Курсор над страницей (в координатах колонки блоков): стрелки карусели видны только у блока под ним.
@@ -1103,7 +1125,12 @@ component BlockView inherits VerticalLayout {
     if k == "NEW_RELEASES" || k == "EDITORIAL_NEW_RELEASES": NewReleases { block: root.block; index: root.index; }
     if k == "IN_STYLE": Cards { block: root.block; index: root.index; size: 186px; with-tabs: true; }
     if k == "CONCERTS_PERSONAL" || k == "CONCERTS_TOP" || k == "VIEWED_CONCERTS" || k == "CONCERTS_BIG": Concerts { block: root.block; index: root.index; }
-    if k == "CONCERTS_GRID": ConcertGrid { block: root.block; index: root.index; }
+    if k == "CONCERTS_GRID": ConcertGrid {
+        block: root.block;
+        index: root.index;
+        top: root.view-offset - root.y - self.y;
+        view-height: root.view-height;
+    }
     if k == "SMART_OPEN_PLAYLIST" || k == "OPEN_PLAYLIST" || k == "NON_MUSIC_OPEN_PLAYLIST" || k == "CHART_TRACKS": TrackColumns { block: root.block; index: root.index; }
     if k == "DONATIONS": Donations { block: root.block; index: root.index; }
     if k == "NEUROMUSIC": Neuro { block: root.block; index: root.index; }
@@ -1168,7 +1195,14 @@ export component LandingPage inherits Rectangle {
                 height: 400px;
                 for i in 5: Shimmer { x: i * 207px; y: 0; width: 191px; height: 191px; border-radius: Theme.radius-size-l; }
             }
-            for b[i] in App.landing-blocks: BlockView { block: b; index: i; pointer-in: hover.has-hover; pointer-y: hover.mouse-y; }
+            for b[i] in App.landing-blocks: BlockView {
+                block: b;
+                index: i;
+                pointer-in: hover.has-hover;
+                pointer-y: hover.mouse-y;
+                view-offset: -flick.content-y;
+                view-height: flick.height;
+            }
         }
         }
     }
@@ -1305,6 +1339,16 @@ export component ChartPage inherits Rectangle {
         width: root.width;
         height: root.height;
         content-height: 103px + App.chart-rows.length * 56px + 40px;
+        property <int> first: max(0, floor((-self.content-y - 97px) / 56px) - 4);
+        property <int> last: min(App.chart-rows.length, ceil((self.height - self.content-y - 97px) / 56px) + 4);
+        property <int> revision: App.chart-revision;
+        function update-range() {
+            App.visible-chart(self.first, self.last);
+        }
+        init => { self.update-range(); }
+        changed first => { self.update-range(); }
+        changed last => { self.update-range(); }
+        changed revision => { self.content-y = 0px; self.update-range(); }
         for r[i] in App.chart-rows: Rectangle {
             x: root.pad;
             y: 97px + i * 56px;

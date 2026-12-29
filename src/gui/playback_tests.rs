@@ -956,6 +956,92 @@ fn normal_and_quick_search_release_the_socket_only_after_both_leave_the_query() 
 }
 
 #[test]
+fn visible_feed_covers_follow_scrolling_and_clear_when_the_page_changes() {
+    use crate::landing::{LBlock as DataBlock, LCard};
+    let (ctx, ui, net, _) = test_view(Api::local("127.0.0.1:1".parse().unwrap()));
+    let app = ui.global::<App>();
+    landing_ui::register(&app);
+    net.seed(
+        landing_ui::CHART,
+        Some(Ok(Data::Block(DataBlock {
+            tracks: (1..=100)
+                .map(|id| {
+                    let mut t = view_track(id);
+                    t.cover = Some(format!("avatars.mds.yandex.net/test/h/{id}/%%"));
+                    t
+                })
+                .collect(),
+            chart: (1..=100).map(|i| (i, 0)).collect(),
+            ..Default::default()
+        }))),
+    );
+    net.seed(
+        "lblock:CONCERTS_BIG|/concerts/feed",
+        Some(Ok(Data::Block(DataBlock {
+            cards: (1..=185)
+                .map(|id| LCard {
+                    title: format!("Афиша {id}"),
+                    target: format!("concert:{id}"),
+                    covers: vec![format!("avatars.mds.yandex.net/test/g/{id}/%%")],
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }))),
+    );
+    app.set_motion(false);
+    app.set_windows(true);
+    ui.window().set_size(slint::LogicalSize::new(1170., 756.));
+    ctx.navigate(Page::Chart, None, true);
+    ui.show().unwrap();
+    let scroll = |dy| {
+        let position = slint::LogicalPosition::new(688.0, 458.0);
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position,
+            delta_x: 0.,
+            delta_y: dy,
+        });
+        view_time(300);
+        for _ in 0..4 {
+            view_time(22);
+            ui.window()
+                .dispatch_event(WindowEvent::PointerMoved { position });
+            slint::platform::update_timers_and_animations();
+        }
+        ctx.images.paint_pending();
+    };
+    for (dy, head, tail) in [
+        (0., true, false),
+        (-1160., false, false),
+        (-6500., false, true),
+        (6700., true, false),
+    ] {
+        scroll(dy);
+        let rows = app.get_chart_rows();
+        let painted = |i| rows.row_data(i).unwrap().item.cover.size().width > 0;
+        assert_eq!(rows.row_count(), 100);
+        assert_eq!((painted(0), painted(99)), (head, tail));
+        assert!((8..30).contains(&(0..100).filter(|&i| painted(i)).count()));
+    }
+    ctx.navigate(Page::Concerts, None, true);
+    for (dy, head, tail) in [
+        (0., true, false),
+        (-3000., false, false),
+        (-21200., false, true),
+        (26000., true, false),
+    ] {
+        scroll(dy);
+        let rows = app.get_landing_blocks().row_data(1).unwrap().cards;
+        let painted = |i| rows.row_data(i).unwrap().cover.size().width > 0;
+        assert_eq!(rows.row_count(), 180);
+        assert_eq!((painted(0), painted(179)), (head, tail));
+        assert!((1..30).contains(&(0..180).filter(|&i| painted(i)).count()));
+        assert_eq!(app.get_chart_rows().row_count(), 0);
+    }
+    ui.hide().unwrap();
+}
+
+#[test]
 fn landing_switches_identical_block_ids_and_forgets_hidden_tracks_and_chart_actions() {
     use crate::landing::{BlockDef, LBlock as DataBlock, Skeleton, Tab};
     let (ctx, ui, net, commands) = test_view(Api::local("127.0.0.1:1".parse().unwrap()));

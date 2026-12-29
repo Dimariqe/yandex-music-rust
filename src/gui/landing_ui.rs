@@ -4,6 +4,7 @@
 use super::*;
 use crate::landing::{BlockDef, LBlock as Block, LCard as Card2};
 use crate::net::group_digits;
+use crate::images::ImageWindow;
 
 #[derive(Default)]
 struct LandingState {
@@ -14,12 +15,13 @@ struct LandingState {
     shown: Vec<Option<Arc<Data>>>,
     /// Карточки и треки, которые сейчас на экране, — по ним открываются клики.
     cards: Vec<Vec<Card2>>,
-    tracks: Vec<Vec<Track>>,
+    windows: Vec<Rc<ImageWindow>>,
+    revision: i32,
     /// Выбранная вкладка внутри блока («топ / по жанру»), по id блока.
     sub: HashMap<String, usize>,
     model: Option<Rc<VecModel<LBlock>>>,
     chart_shown: Option<Arc<Data>>,
-    chart_tracks: Vec<Track>,
+    chart_window: Rc<ImageWindow>,
     concert_cities: Vec<String>,
     concert_city: String,
     concert_query: String,
@@ -27,6 +29,123 @@ struct LandingState {
 
 thread_local! {
     static LS: RefCell<LandingState> = RefCell::new(LandingState::default());
+}
+
+impl LandingState {
+    fn tracks(&self, block: Option<usize>) -> &[Track] {
+        let data = match block {
+            Some(i) => self.shown.get(i).and_then(Option::as_deref),
+            None => self.chart_shown.as_deref(),
+        };
+        match data {
+            Some(Data::Block(data)) => &data.tracks,
+            _ => &[],
+        }
+    }
+}
+
+impl Ctx {
+    fn chart_model(&self, b: &Block) -> ModelRc<ChartRow> {
+        let items: Vec<_> = b.tracks.iter().zip(&b.chart).map(|(track, (pos, trend))| ChartRow {
+            item: self.track_item(track), pos: pos.to_string().into(), trend: *trend,
+        }).collect();
+        ModelRc::from(Rc::new(VecModel::from(items)))
+    }
+
+    fn set_artwork_range<T: Clone + 'static>(
+        &self,
+        view: &Rc<ImageWindow>,
+        rows: ModelRc<T>,
+        range: (i32, i32),
+        source: impl Fn(usize) -> Option<(String, u32)>,
+        image: fn(&mut T) -> &mut Image,
+    ) {
+        let Some((old, new)) = view.update(range.0, range.1, rows.row_count()) else { return };
+        if !old.is_empty() {
+            self.images.prune();
+            for index in old.clone().filter(|i| !new.contains(i)) {
+                if let Some(mut item) = rows.row_data(index) {
+                    if image(&mut item).size().width > 0 {
+                        *image(&mut item) = Image::default();
+                        rows.set_row_data(index, item);
+                    }
+                }
+            }
+        }
+        for index in new.filter(|i| !old.contains(i)) {
+            let Some((url, px)) = source(index) else { continue };
+            let model = rows.clone();
+            self.images.visible(view, index, &url, px, move |img| {
+                if let Some(mut item) = model.row_data(index) {
+                    *image(&mut item) = img.clone();
+                    model.set_row_data(index, item);
+                }
+            });
+        }
+    }
+
+    fn visible_landing(&self, block: usize, revision: i32, first: i32, last: i32) {
+        let Some((view, row)) = LS.with(|l| {
+            let l = l.borrow();
+            let row = l.model.as_ref()?.row_data(block)?;
+            if row.revision != revision || !row.ready { return None; }
+            Some((l.windows.get(block)?.clone(), row))
+        }) else { return };
+        if row.kind == "CONCERTS_GRID" {
+            let px = (265.0 * self.ui().window().scale_factor()).round() as u32;
+            let source = |i| LS.with(|l| {
+                let l = l.borrow();
+                let card: &Card2 = l.cards.get(block)?.get(i)?;
+                let uri = card.covers.first().filter(|s| !s.is_empty())?;
+                Some((crate::api::pic(uri, afisha_size(px)), px))
+            });
+            self.set_artwork_range(&view, row.cards, (first, last), source, |c| &mut c.cover);
+        } else {
+            let px = self.size_for(40.0);
+            let source = |i| track_artwork(Some(block), i, px);
+            if row.kind == "CHART_TRACKS" {
+                self.set_artwork_range(&view, row.chart, (first, last), source, |c| &mut c.item.cover);
+            } else {
+                self.set_artwork_range(&view, row.tracks, (first, last), source, |t| &mut t.cover);
+            }
+        }
+    }
+
+    fn visible_chart(&self, first: i32, last: i32) {
+        let ui = self.ui();
+        let app = ui.global::<App>();
+        if app.get_page() != Page::Chart { return; }
+        let view = LS.with(|l| l.borrow().chart_window.clone());
+        let px = self.size_for(40.0);
+        self.set_artwork_range(&view, app.get_chart_rows(), (first, last),
+            |i| track_artwork(None, i, px), |c| &mut c.item.cover);
+    }
+
+    fn release_block_images(&self, block: &LBlock) {
+        self.images.release_models(&[
+            block.cards.as_any(), block.tabs.as_any(), block.tracks.as_any(), block.chart.as_any(),
+        ]);
+    }
+
+    fn release_feed_images(&self) {
+        let ui = self.ui();
+        let app = ui.global::<App>();
+        let blocks: Vec<_> = app.get_landing_blocks().iter().collect();
+        let tabs = app.get_landing_tabs();
+        let mut removed = vec![tabs.as_any()];
+        for b in &blocks {
+            removed.extend([b.cards.as_any(), b.tabs.as_any(), b.tracks.as_any(), b.chart.as_any()]);
+        }
+        self.images.release_models(&removed);
+    }
+}
+
+fn track_artwork(block: Option<usize>, index: usize, px: u32) -> Option<(String, u32)> {
+    LS.with(|l| {
+        let l = l.borrow();
+        let uri = l.tracks(block).get(index)?.cover.as_deref().filter(|s| !s.is_empty())?;
+        Some((crate::api::pic(uri, px), px))
+    })
 }
 
 pub(super) const CHART: &str = "lblock:CHART_TRACKS|/landing3/chart";
@@ -136,7 +255,7 @@ impl Ctx {
         if page == Page::Concerts && app.get_concert_date_bg().size().width == 0 {
             let size = self.size_for(94.0);
             let w = self.ui.clone();
-            self.images.get(&crate::api::pic(DATE_BG, size), size, move |img| {
+            self.images.replace(ImageTarget::ConcertDate, &crate::api::pic(DATE_BG, size), size, move |img| {
                 if let Some(ui) = w.upgrade() {
                     ui.global::<App>().set_concert_date_bg(img.clone());
                 }
@@ -194,6 +313,8 @@ impl Ctx {
                 && app.get_landing_tab() == selected as i32 && l.defs == defs
         });
         if !same {
+            LS.with(|l| l.borrow_mut().windows.clear());
+            self.release_feed_images();
             let mut active: Vec<_> = defs.iter().filter_map(Self::landing_key).collect();
             if let Some(id) = skel { active.push(format!("skeleton:{id}")); }
             net.retain_landing(&active);
@@ -231,7 +352,7 @@ impl Ctx {
                 l.skeleton = sk_data.clone();
                 l.shown = vec![None; defs.len()];
                 l.cards = vec![Vec::new(); defs.len()];
-                l.tracks = vec![Vec::new(); defs.len()];
+                l.windows = (0..defs.len()).map(|_| Rc::default()).collect();
                 l.defs = defs.clone();
                 l.model = Some(model);
             });
@@ -271,11 +392,19 @@ impl Ctx {
     /// Строка модели для блока `i`. `None` — блок не загрузился, он прячется.
     fn landing_set(self: &Rc<Self>, i: usize, def: &BlockDef, b: Option<&Block>) {
         let Some(model) = LS.with(|l| l.borrow().model.clone()) else { return };
+        let revision = LS.with(|l| {
+            let mut l = l.borrow_mut();
+            l.windows[i] = Rc::default();
+            l.revision = l.revision.wrapping_add(1);
+            l.revision
+        });
+        if let Some(old) = model.row_data(i).filter(|row| row.ready) {
+            self.release_block_images(&old);
+        }
         let empty = || {
             LS.with(|l| {
                 let mut l = l.borrow_mut();
                 l.cards[i] = Vec::new();
-                l.tracks[i] = Vec::new();
             });
             LBlock::default()
         };
@@ -380,11 +509,13 @@ impl Ctx {
                 _ => c.covers.first(),
             };
             if concert {
+                if def.kind == "CONCERTS_GRID" { break; }
                 if let Some(u) = main.filter(|u| !u.is_empty()) {
                     let px = (css * self.ui().window().scale_factor()).round() as u32;
                     let size = afisha_size(px);
-                    let m = cards_model.clone();
-                    self.images.get_cancellable(&crate::api::pic(u, size), px, move |img| {
+                    let weak = Rc::downgrade(&cards_model);
+                    self.images.for_model(&cards_model, &crate::api::pic(u, size), px, move |img| {
+                        let Some(m) = weak.upgrade() else { return };
                         if let Some(mut r) = m.row_data(k) {
                             r.cover = img.clone();
                             m.set_row_data(k, r);
@@ -412,31 +543,12 @@ impl Ctx {
             self.load_cover(&tabs_model, k, t.1.as_deref(), 32.0, |r, img| r.cover = img);
         }
 
-        let tracks = b.tracks.clone();
-        let chart = if def.kind == "CHART_TRACKS" {
-            let rows = Rc::new(VecModel::from(
-                tracks
-                    .iter()
-                    .zip(b.chart.iter())
-                    .map(|(t, (pos, trend))| ChartRow { item: self.track_item(t), pos: pos.to_string().into(), trend: *trend })
-                    .collect::<Vec<_>>(),
-            ));
-            for (k, t) in tracks.iter().enumerate() {
-                let Some(uri) = t.cover.as_deref() else { continue };
-                let size = self.size_for(40.0);
-                let m = rows.clone();
-                self.images.get(&crate::api::pic(uri, size), size, move |img| {
-                    if let Some(mut r) = m.row_data(k) {
-                        r.item.cover = img.clone();
-                        m.set_row_data(k, r);
-                    }
-                });
-            }
-            ModelRc::from(rows)
+        let (chart, track_items) = if def.kind == "CHART_TRACKS" {
+            (self.chart_model(b), ModelRc::default())
         } else {
-            ModelRc::default()
+            let items = b.tracks.iter().map(|t| self.track_item(t)).collect::<Vec<_>>();
+            (ModelRc::default(), ModelRc::from(Rc::new(VecModel::from(items))))
         };
-        let track_items = if def.kind == "CHART_TRACKS" { ModelRc::default() } else { self.track_model(&tracks) };
 
         let banner = b.banner.clone().unwrap_or_default();
         let title = match def.kind.as_str() {
@@ -451,6 +563,7 @@ impl Ctx {
         // На странице «Концерты» два блока и есть вся страница, их не прячем.
         let can_hide = !def.id.is_empty() && !title.is_empty() && !matches!(def.kind.as_str(), "CONCERTS_BIG" | "CONCERTS_GRID");
         let row = LBlock {
+            revision,
             kind: kind.into(),
             title: crate::i18n::tr(&title).into(),
             desc: desc.into(),
@@ -458,7 +571,7 @@ impl Ctx {
             can_hide,
             tabs: ModelRc::from(tabs_model),
             tab: tab as i32,
-            cards: ModelRc::from(cards_model),
+            cards: ModelRc::from(cards_model.clone()),
             tracks: track_items,
             chart,
             ready: true,
@@ -469,24 +582,17 @@ impl Ctx {
             ad: banner.ad,
             ..Default::default()
         };
+        LS.with(|l| l.borrow_mut().cards[i] = cards);
         model.set_row_data(i, row);
-        LS.with(|l| {
-            let mut l = l.borrow_mut();
-            if let Some(c) = l.cards.get_mut(i) {
-                *c = cards;
-            }
-            if let Some(t) = l.tracks.get_mut(i) {
-                *t = tracks;
-            }
-        });
         // Обложка в заголовке блока и картинка баннера.
         let cover = if def.kind == "SPECIAL" { banner.image.clone() } else { b.cover.clone() };
         if let Some(uri) = cover {
             let css = if def.kind == "SPECIAL" { 211.0 } else { 58.0 };
             let size = self.size_for(css);
-            let m = model.clone();
-            self.images.get(&crate::api::pic(&uri, size), size, move |img| {
-                if let Some(mut r) = m.row_data(i) {
+            let weak = Rc::downgrade(&model);
+            self.images.for_model(&cards_model, &crate::api::pic(&uri, size), size, move |img| {
+                let Some(m) = weak.upgrade() else { return };
+                if let Some(mut r) = m.row_data(i).filter(|row| row.revision == revision) {
                     r.cover = img.clone();
                     m.set_row_data(i, r);
                 }
@@ -496,6 +602,8 @@ impl Ctx {
 
     pub(super) fn reset_landing(&self) {
         LS.with(|l| *l.borrow_mut() = LandingState::default());
+        self.images.dismiss(ImageTarget::ConcertDate);
+        self.release_feed_images();
         let ui = self.ui();
         let app = ui.global::<App>();
         app.set_concert_city(SharedString::new());
@@ -516,8 +624,10 @@ impl Ctx {
             l.skeleton = None;
             l.shown.clear();
             l.cards.clear();
-            l.tracks.clear();
+            l.windows.clear();
         });
+        self.images.dismiss(ImageTarget::ConcertDate);
+        self.release_feed_images();
         let ui = self.ui();
         let app = ui.global::<App>();
         app.set_landing_blocks(ModelRc::default());
@@ -585,7 +695,7 @@ impl Ctx {
         let kind = LS.with(|l| l.borrow().defs.get(b).map(|d| d.kind.clone())).unwrap_or_default();
         // Треки в колонках: клик — играть с этого трека.
         if matches!(kind.as_str(), "SMART_OPEN_PLAYLIST" | "OPEN_PLAYLIST" | "NON_MUSIC_OPEN_PLAYLIST" | "CHART_TRACKS") {
-            let tracks = LS.with(|l| l.borrow().tracks.get(b).cloned()).unwrap_or_default();
+            let tracks = LS.with(|l| l.borrow().tracks(Some(b)).to_vec());
             let title = LS.with(|l| l.borrow().defs.get(b).map(|d| d.title.clone())).unwrap_or_default();
             let id = LS.with(|l| {
                 let l = l.borrow();
@@ -647,11 +757,8 @@ impl Ctx {
     }
 
     pub(super) fn landing_track(&self, block: &str, i: usize) -> Option<Track> {
-        if block == "chart-page" {
-            return LS.with(|l| l.borrow().chart_tracks.get(i).cloned());
-        }
-        let b: usize = block.strip_prefix('L')?.parse().ok()?;
-        LS.with(|l| l.borrow().tracks.get(b)?.get(i).cloned())
+        let index = if block == "chart-page" { None } else { Some(block.strip_prefix('L')?.parse().ok()?) };
+        LS.with(|l| l.borrow().tracks(index).get(i).cloned())
     }
 
     fn landing_like(self: &Rc<Self>, b: usize, i: usize) {
@@ -677,30 +784,15 @@ impl Ctx {
                     return;
                 }
                 let Data::Block(b) = &*data else { return };
-                let rows = Rc::new(VecModel::from(
-                    b.tracks
-                        .iter()
-                        .zip(b.chart.iter())
-                        .map(|(t, (pos, trend))| ChartRow { item: self.track_item(t), pos: pos.to_string().into(), trend: *trend })
-                        .collect::<Vec<_>>(),
-                ));
-                for (k, t) in b.tracks.iter().enumerate() {
-                    let Some(uri) = t.cover.as_deref() else { continue };
-                    let size = self.size_for(40.0);
-                    let m = rows.clone();
-                    self.images.get_cancellable(&crate::api::pic(uri, size), size, move |img| {
-                        if let Some(mut r) = m.row_data(k) {
-                            r.item.cover = img.clone();
-                            m.set_row_data(k, r);
-                        }
-                    });
-                }
-                app.set_chart_rows(ModelRc::from(rows));
+                let rows = self.chart_model(b);
                 LS.with(|l| {
                     let mut l = l.borrow_mut();
                     l.chart_shown = Some(data.clone());
-                    l.chart_tracks = b.tracks.clone();
+                    l.chart_window = Rc::default();
                 });
+                self.images.prune();
+                app.set_chart_rows(rows);
+                app.set_chart_revision(app.get_chart_revision().wrapping_add(1));
             }
         }
     }
@@ -709,8 +801,9 @@ impl Ctx {
         LS.with(|l| {
             let mut l = l.borrow_mut();
             l.chart_shown = None;
-            l.chart_tracks = Vec::new();
+            l.chart_window = Rc::default();
         });
+        self.images.prune();
         if let Some(net) = &self.st.borrow().net { net.retain_landing(&[]); }
         let ui = self.ui();
         let app = ui.global::<App>();
@@ -750,6 +843,10 @@ pub(super) fn load_concert_assets(app: &App) {
 }
 
 pub(super) fn register(app: &App) {
+    app.on_visible_landing(|block, revision, first, last| {
+        with_ctx(|ctx| ctx.visible_landing(block as usize, revision, first, last))
+    });
+    app.on_visible_chart(|first, last| with_ctx(|ctx| ctx.visible_chart(first, last)));
     app.on_concert_search(|query| with_ctx(|ctx| {
         let cities = LS.with(|l| {
             let mut l = l.borrow_mut();
@@ -784,13 +881,13 @@ pub(super) fn register(app: &App) {
     app.on_landing_hide(|b| with_ctx(|c| c.landing_hide(b as usize)));
     app.on_chart_play(|i| {
         with_ctx(|c| {
-            let tracks = LS.with(|l| l.borrow().chart_tracks.clone());
+            let tracks = LS.with(|l| l.borrow().tracks(None).to_vec());
             c.play_tracks(tracks, i as usize, ListKind::Playlist, "414787002:1076", "Чарт");
         })
     });
     app.on_chart_like(|i| {
         with_ctx(|c| {
-            let Some(t) = LS.with(|l| l.borrow().chart_tracks.get(i as usize).cloned()) else { return };
+            let Some(t) = c.landing_track("chart-page", i as usize) else { return };
             c.like(t);
         })
     });

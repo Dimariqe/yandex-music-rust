@@ -34,11 +34,30 @@ pub(crate) enum ImageTarget {
     WaveArtist,
     Preview,
     Notice,
+    ConcertDate,
+}
+
+#[derive(Default)]
+pub(crate) struct ImageWindow(Cell<(usize, usize)>);
+
+impl ImageWindow {
+    pub(crate) fn update(&self, first: i32, last: i32, len: usize) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+        let start = (first.max(0) as usize).min(len);
+        let end = (last.max(0) as usize).clamp(start, len);
+        let (a, b) = self.0.replace((start, end));
+        ((a, b) != (start, end)).then_some((a..b, start..end))
+    }
+
+    fn contains(&self, row: usize) -> bool {
+        let (start, end) = self.0.get();
+        (start..end).contains(&row)
+    }
 }
 
 enum Recipient {
     Target(ImageTarget),
     Model(std::rc::Weak<dyn std::any::Any>),
+    Visible(std::rc::Weak<ImageWindow>, usize),
     Persistent,
     Page,
     Row(usize),
@@ -52,7 +71,11 @@ impl Recipient {
     }
 
     fn alive(&self) -> bool {
-        !matches!(self, Self::Model(model) if model.strong_count() == 0)
+        match self {
+            Self::Model(model) => model.strong_count() != 0,
+            Self::Visible(view, row) => view.upgrade().is_some_and(|view| view.contains(*row)),
+            _ => true,
+        }
     }
 
     fn for_page(cancellable: bool) -> Self {
@@ -307,6 +330,16 @@ impl Images {
     #[cfg(test)]
     pub fn track(&self, track: &crate::api::Track, px: u32, cancellable: bool, f: impl FnOnce(&Image) + 'static) {
         self.track_for(track, px, Recipient::for_page(cancellable), f);
+    }
+
+    pub(crate) fn visible(&self, view: &Rc<ImageWindow>, row: usize, url: &str, px: u32, f: impl FnOnce(&Image) + 'static) {
+        if view.contains(row) {
+            self.enqueue(url, px, Recipient::Visible(Rc::downgrade(view), row), None, f);
+        }
+    }
+
+    pub(crate) fn prune(&self) {
+        self.retain(|_| true);
     }
 
     pub fn for_model<T: 'static>(&self, model: &Rc<T>, url: &str, px: u32, f: impl FnOnce(&Image) + 'static) {
@@ -794,6 +827,40 @@ fn replacing_search_models_keeps_shared_artwork_for_the_player() {
     images.trim();
     assert_eq!(pending(), vec![("shared#40".into(), 1)]);
     assert_eq!(images.queue.0.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn visible_cover_jobs_ignore_stale_rows_when_the_same_image_is_requested_again() {
+    let images = Images::isolated();
+    let pane = Rc::new(ImageWindow::default());
+    let other = Rc::new(ImageWindow::default());
+    let painted = Rc::new(RefCell::new(Vec::new()));
+    let ask = |pane, row, url: &str| {
+        let painted = painted.clone();
+        images.visible(pane, row, url, 40, move |_| painted.borrow_mut().push(row));
+    };
+    pane.update(-5, 8, 24);
+    other.update(6, 9, 12);
+    ask(&pane, 2, "stale");
+    ask(&pane, 6, "shared");
+    ask(&other, 7, "shared");
+    ask(&pane, 8, "hidden");
+    let work = std::mem::take(&mut *images.queue.0.lock().unwrap());
+    assert_eq!(work.len(), 2);
+    pane.update(8, 16, 24);
+    images.prune();
+    ask(&pane, 9, "stale");
+    for task in work {
+        task.finish(&images, Some(SharedPixelBuffer::new(1, 1)));
+    }
+    assert_eq!(*painted.borrow(), vec![7]);
+    images.paint_pending();
+    assert_eq!(*painted.borrow(), vec![7, 9]);
+    ask(&pane, 15, "closed");
+    drop(pane);
+    images.paint_pending();
+    assert_eq!(*painted.borrow(), vec![7, 9]);
+    assert!(images.inner.borrow().waiting.is_empty());
 }
 
 #[test]

@@ -99,6 +99,7 @@ export struct LCard {
 
 // Блок лендинга по типу из скелета (NEW_RELEASES, WAVES, CONCERTS_PERSONAL…).
 export struct LBlock {
+    revision: int,
     kind: string,
     title: string,
     desc: string,
@@ -482,6 +483,7 @@ export global App {
     in property <string> concert-mask-top;
     in property <image> concert-date-bg;
     callback landing-select-tab(int);
+    callback visible-landing(int, int, int, int);
     callback landing-subtab(int, int);
     callback landing-open(int, int);
     callback landing-play(int, int);
@@ -495,6 +497,8 @@ export global App {
     // Страница чарта.
     in property <[ChartRow]> chart-rows;
     in property <bool> chart-loading;
+    in property <int> chart-revision;
+    callback visible-chart(int, int);
     callback chart-play(int);
     callback chart-like(int);
 
