@@ -1,7 +1,7 @@
 // Страница исполнителя.
 
 import { Theme } from "theme.slint";
-import { Icons, Icon, Cover, Shimmer, NavArrows } from "widgets.slint";
+import { Icons, Icon, Cover, Shimmer, NavArrows, PillButton } from "widgets.slint";
 import { T, App } from "state.slint";
 import { TrackRow, BlockHeader } from "rows.slint";
 import { Shelf } from "shelf.slint";
@@ -47,7 +47,27 @@ export component ArtistPage inherits Rectangle {
         background: @linear-gradient(180deg, App.ar-tint 0%, App.ar-tint.with-alpha(0) 100%);
     }
 
+    if App.ar-failed: Text {
+        x: pad;
+        y: parent.height / 2 - 40px;
+        width: parent.width - pad * 2;
+        height: 32px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        color: Theme.controls-color-primary-text-enabled-variant;
+        font-size: Theme.font-size-label-m;
+        text: T.t("Не удалось загрузить исполнителя");
+    }
+    if App.ar-failed: PillButton {
+        x: (parent.width - self.width) / 2;
+        y: parent.height / 2 + 8px;
+        text: T.t("Повторить");
+        primary: true;
+        clicked => { App.artist-retry(); }
+    }
+
     flick := Flickable {
+        visible: !App.ar-failed;
         content-height: body.preferred-height + 315px;
 
         if App.ar-loading: Shimmer {
@@ -104,7 +124,7 @@ export component ArtistPage inherits Rectangle {
                 color: Theme.controls-color-primary-text-enabled-variant;
             }
         }
-        HorizontalLayout {
+        if !App.ar-loading: HorizontalLayout {
             x: text-x;
             y: 222px;
             height: 40px;
@@ -261,7 +281,7 @@ export component ArtistPage inherits Rectangle {
     }
 
     // Шапка при прокрутке: стрелки и имя исполнителя.
-    if flick.content-y < -200px: Rectangle {
+    if !App.ar-failed && flick.content-y < -200px: Rectangle {
         y: 0;
         height: 58px;
         background: Theme.background-color-primary-enabled-content;

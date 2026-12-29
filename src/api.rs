@@ -2863,13 +2863,30 @@ impl Api {
         parse_familiar(&v)
     }
 
-    pub fn artist_full(&self, id: &str, load: &Load) -> Res<ArtistFull> {
+    pub fn artist_full(
+        &self,
+        id: &str,
+        load: &Load,
+        mut show_ready: impl FnMut(&ArtistFull),
+    ) -> Res<ArtistFull> {
         use futures_lite::future::zip;
         let info = self.landing_data(&format!("/artists/{id}/info"), load)?;
         let a = info
             .get("artist")
             .and_then(parse_artist)
             .ok_or("нет данных об исполнителе")?;
+        let mut artist = ArtistFull {
+            id: a.id,
+            name: a.name,
+            cover: a.cover,
+            color: a.color,
+            listeners: info
+                .pointer("/stats/lastMonthListeners")
+                .and_then(|x| x.as_u64()),
+            ..Default::default()
+        };
+        drop(info);
+        show_ready(&artist);
         let get = |path: &'static str| async move {
             self.landing_section(&format!("/artists/{id}/{path}"))
                 .await
@@ -2878,7 +2895,7 @@ impl Api {
         let block = |name: &'static str| async move { cards(&get(name).await) };
         let primary = async {
             let tracks = get("tracks").await;
-            let popular = tracks
+            artist.popular = tracks
                 .get("tracks")
                 .and_then(Value::as_array)
                 .into_iter()
@@ -2887,8 +2904,10 @@ impl Api {
                 .take(5)
                 .collect();
             drop(tracks);
-            let fam = get("familiar-you/info?withWaveInfo=true&withCollectionInfo=true").await;
-            (popular, fam)
+            if !artist.popular.is_empty() {
+                show_ready(&artist);
+            }
+            get("familiar-you/info?withWaveInfo=true&withCollectionInfo=true").await
         };
         let albums = async {
             let studio = block("blocks/artist-studio-albums").await;
@@ -2902,19 +2921,29 @@ impl Api {
             let similar = block("blocks/similar-artists").await;
             (similar, release_card(&get("blocks/artist-release").await))
         };
-        let (((popular, fam), (studio, albums)), ((playlists, compilations), (similar, release))) =
+        let ((fam, (studio, albums)), ((playlists, compilations), (similar, release))) =
             load.wait(async { Ok(zip(zip(primary, albums), zip(lists, more)).await) })?;
         Ok(ArtistFull {
-            id: a.id.clone(),
-            name: a.name.clone(),
-            cover: a.cover.clone(),
-            color: a.color,
-            listeners: info.pointer("/stats/lastMonthListeners").and_then(|x| x.as_u64()),
-            popular,
-            familiar_tracks: fam.pointer("/collection/trackCount").and_then(|x| x.as_u64()).unwrap_or(0)
-                + fam.pointer("/wave/trackCount").and_then(|x| x.as_u64()).unwrap_or(0),
-            familiar_albums: fam.pointer("/collection/albumCount").and_then(|x| x.as_u64()).unwrap_or(0),
-            studio, albums, playlists, compilations, similar, release,
+            familiar_tracks: fam
+                .pointer("/collection/trackCount")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0)
+                .saturating_add(
+                    fam.pointer("/wave/trackCount")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0),
+                ),
+            familiar_albums: fam
+                .pointer("/collection/albumCount")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0),
+            studio,
+            albums,
+            playlists,
+            compilations,
+            similar,
+            release,
+            ..artist
         })
     }
 

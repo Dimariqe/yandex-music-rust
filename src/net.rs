@@ -156,7 +156,7 @@ fn fetch(
     key: &str,
     track: Option<&Track>,
     load: &Load,
-    show_ready: impl FnOnce(&Collection),
+    mut show_ready: impl FnMut(&dyn Fn() -> Data),
 ) -> Res<Data> {
     let api = &net.api;
     let uid = net.uid.as_str();
@@ -166,7 +166,9 @@ fn fetch(
             let (t, text) = arg.split_once(':').unwrap_or(("all", arg));
             load.wait(api.search_data(text, t)).map(Data::Search)
         }
-        "artist" => api.artist_full(arg, load).map(Data::Artist),
+        "artist" => api
+            .artist_full(arg, load, |data| show_ready(&|| Data::Artist(data.clone())))
+            .map(Data::Artist),
         "search-landing" => api.search_landing(load).map(Data::SearchLanding),
         "search-suggestions" => api.search_suggestions(load).map(Data::SearchSuggestions),
         "album" => api.album(arg, load).map(|(a, tracks)| {
@@ -238,7 +240,11 @@ fn fetch(
         "lyrics" => api
             .lyrics_with(track.ok_or("нет метаданных трека")?, load)
             .map(Data::Lyrics),
-        "collection" => api.collection(uid, load, show_ready).map(Data::Collection),
+        "collection" => api
+            .collection(uid, load, |data| {
+                show_ready(&|| Data::Collection(data.clone()))
+            })
+            .map(Data::Collection),
         "history" => crate::history::load(api, load).map(Data::History),
         "skeleton" => {
             let v = api.landing_data(&format!("/landing/skeleton/{arg}?showWizard=false"), load)?;
@@ -566,15 +572,27 @@ impl Net {
             if request.cancelled() {
                 return;
             }
-            let show_ready = |data: &Collection| {
+            let mut preview = None;
+            let show_ready = |build: &dyn Fn() -> Data| {
                 let mut st = store.lock().unwrap();
                 let Some(slot) = st.get_mut(&cache_key) else {
                     return;
                 };
-                if slot.refresh_again || slot.data.is_some() || request.cancelled() {
+                if slot.refresh_again || request.cancelled() {
                     return;
                 }
-                slot.data = Some(Ok(Arc::new(Data::Collection(data.clone()))));
+                if let Some(data) = &slot.data {
+                    let Some(last) = &preview else { return };
+                    if !data
+                        .as_ref()
+                        .is_ok_and(|current| Arc::ptr_eq(current, last))
+                    {
+                        return;
+                    }
+                }
+                let data = Arc::new(build());
+                preview = Some(data.clone());
+                slot.data = Some(Ok(data));
                 drop(st);
                 notify();
             };

@@ -1267,6 +1267,79 @@ fn opening_likes_reuses_the_current_collection_cover_and_preserves_track_order()
 }
 
 #[test]
+fn retrying_an_artist_shows_the_profile_and_music_before_the_last_section() {
+    let server = crate::test_server::Server::new();
+    let (ctx, ui, net, commands) = test_view(server.api());
+    let app = ui.global::<App>();
+    app.set_motion(false);
+    app.set_windows(true);
+    app.set_has_track(false);
+    ui.window().set_size(slint::LogicalSize::new(1200.0, 760.0));
+    ui.show().unwrap();
+    app.set_ar_liked(true);
+    app.set_ar_pinned(true);
+    app.set_ar_current(1);
+    ctx.navigate(Page::Artist, Some("artist:23".into()), true);
+    let req = server.request();
+    assert_eq!(req.path, "/artists/23/info");
+    req.respond(503, "{}");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while net.is_loading("artist:23") {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    ctx.refresh_artist();
+    assert!(app.get_ar_failed() && !app.get_ar_loading());
+    assert!(!app.get_ar_liked() && !app.get_ar_pinned());
+    assert_eq!(app.get_ar_current(), -1);
+    assert!(app.get_ar_name().is_empty() && app.get_toast().is_empty());
+    view_time(500);
+    let position = slint::LogicalPosition::new(708.0, 372.0);
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position,
+        button: PointerEventButton::Left,
+    });
+    ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position,
+        button: PointerEventButton::Left,
+    });
+    assert!(app.get_ar_loading() && !app.get_ar_failed());
+    app.invoke_artist_retry();
+    let second = server.request();
+    assert_eq!(second.path, "/artists/23/info");
+    second.respond(200, r#"{"result":{"artist":{"id":23,"name":"Artist"}}}"#);
+    let mut pending = (0..4).map(|_| server.request()).collect::<Vec<_>>();
+    ctx.refresh_artist();
+    assert_eq!(app.get_ar_name(), "Artist");
+    assert_eq!(app.get_ar_popular().row_count(), 0);
+    assert!(net.is_loading("artist:23"));
+    let pos = pending
+        .iter()
+        .position(|r| r.path == "/artists/23/tracks")
+        .unwrap();
+    pending
+        .swap_remove(pos)
+        .respond(200, r#"{"result":{"tracks":[{"id":"11","title":"A"}]}}"#);
+    let familiar = server.request();
+    assert!(familiar.path.contains("/familiar-you/"));
+    pending.push(familiar);
+    ctx.refresh_artist();
+    assert_eq!(app.get_ar_popular().row_count(), 1);
+    assert!(net.is_loading("artist:23"));
+    ctx.navigate(Page::Search, None, true);
+    for req in pending {
+        req.expect_closed();
+    }
+    assert!(net.peek("artist:23").is_none());
+    assert!(app.get_ar_name().is_empty());
+    assert!(commands().is_empty());
+    server.assert_idle();
+    ui.hide().unwrap();
+}
+
+#[test]
 fn replacing_a_grid_or_artist_page_cancels_the_old_request() {
     let server = crate::test_server::Server::new();
     let (ctx, _ui, net, _) = test_view(server.api());

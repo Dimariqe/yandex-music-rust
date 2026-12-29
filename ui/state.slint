@@ -455,6 +455,7 @@ export global App {
 
     // Исполнитель
     in property <bool> ar-loading: true;
+    in property <bool> ar-failed;
     in property <string> ar-name;
     in property <string> ar-listeners;
     in property <image> ar-cover;
@@ -625,6 +626,7 @@ export global App {
     callback like-result(int);
 
     callback artist-play();
+    callback artist-retry();
     callback artist-like();
     callback artist-pin();
     callback list-pin();

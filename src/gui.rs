@@ -1033,15 +1033,7 @@ impl Ctx {
                         st.artist_tracks.clear();
                         st.cards.retain(|name, _| !name.starts_with("ar-"));
                         drop(st);
-                        app.set_ar_name(SharedString::new());
-                        app.set_ar_listeners(SharedString::new());
-                        app.set_ar_cover(Image::default());
-                        app.set_ar_familiar(SharedString::new());
-                        app.set_ar_popular(ModelRc::default());
-                        for f in [App::set_ar_release, App::set_ar_studio, App::set_ar_albums, App::set_ar_playlists, App::set_ar_compilations, App::set_ar_similar] {
-                            f(&app, ModelRc::default());
-                        }
-                        app.set_ar_tint(Color::from_argb_u8(0, 0, 0, 0));
+                        Self::clear_artist_view(&app);
                     }
                 }
                 self.refresh_artist();
@@ -4013,6 +4005,30 @@ impl Ctx {
 
     // ---------- исполнитель ----------
 
+    fn clear_artist_view(app: &App) {
+        app.set_ar_failed(false);
+        app.set_ar_loading(true);
+        app.set_ar_name(SharedString::new());
+        app.set_ar_listeners(SharedString::new());
+        app.set_ar_cover(Image::default());
+        app.set_ar_familiar(SharedString::new());
+        app.set_ar_current(-1);
+        app.set_ar_liked(false);
+        app.set_ar_pinned(false);
+        app.set_ar_popular(ModelRc::default());
+        for f in [
+            App::set_ar_release,
+            App::set_ar_studio,
+            App::set_ar_albums,
+            App::set_ar_playlists,
+            App::set_ar_compilations,
+            App::set_ar_similar,
+        ] {
+            f(app, ModelRc::default());
+        }
+        app.set_ar_tint(Color::from_argb_u8(0, 0, 0, 0));
+    }
+
     fn refresh_artist(self: &Rc<Self>) {
         let ui = self.ui();
         let app = ui.global::<App>();
@@ -4022,26 +4038,53 @@ impl Ctx {
         };
         let (Some(net), Some(key)) = (net, key) else { return };
         match net.get(&key) {
-            None => app.set_ar_loading(true),
+            None => {
+                app.set_ar_failed(false);
+                app.set_ar_loading(true);
+            }
             Some(Err(e)) => {
-                app.set_ar_loading(false);
-                self.toast(format!("Не удалось загрузить исполнителя: {e}"));
+                if !app.get_ar_failed() {
+                    log(format!("Не удалось загрузить исполнителя: {e}"));
+                    Self::clear_artist_view(&app);
+                    app.set_ar_loading(false);
+                    app.set_ar_failed(true);
+                }
             }
             Some(Ok(data)) => {
                 app.set_ar_loading(false);
-                if self.st.borrow().artist_shown.as_ref().is_some_and(|d| Arc::ptr_eq(d, &data)) {
-                    return;
-                }
-                self.st.borrow_mut().artist_shown = Some(data.clone());
+                app.set_ar_failed(false);
                 let Data::Artist(a) = &*data else { return };
-                self.images.cancel_pending();
-                app.set_ar_cover(Image::default());
+                let (cover_changed, tracks_changed) = {
+                    let mut st = self.st.borrow_mut();
+                    if st
+                        .artist_shown
+                        .as_ref()
+                        .is_some_and(|d| Arc::ptr_eq(d, &data))
+                    {
+                        return;
+                    }
+                    let (cover, tracks) = match st.artist_shown.as_deref() {
+                        Some(Data::Artist(old)) => (
+                            old.cover != a.cover || old.id != a.id,
+                            old.popular != a.popular,
+                        ),
+                        _ => (true, true),
+                    };
+                    st.artist_shown = Some(data.clone());
+                    (cover, tracks)
+                };
+                if cover_changed {
+                    app.set_ar_cover(Image::default());
+                }
                 app.set_ar_name(a.name.clone().into());
                 app.set_ar_listeners(a.listeners.map(crate::net::listeners_word).unwrap_or_default().into());
                 app.set_ar_tint(a.color.map(|c| Color::from_argb_u8(178, c[0], c[1], c[2])).unwrap_or(Color::from_argb_u8(0, 0, 0, 0)));
                 app.set_ar_liked(self.st.borrow().liked_artists.contains(&a.id));
                 app.set_ar_pinned(self.is_pinned(&key));
-                app.set_ar_popular(self.track_model(&a.popular));
+                if tracks_changed {
+                    app.set_ar_popular(self.track_model(&a.popular));
+                    self.st.borrow_mut().artist_tracks = a.popular.clone();
+                }
                 let fam = if a.familiar_tracks > 0 || a.familiar_albums > 0 {
                     let mut s = tracks_word(a.familiar_tracks);
                     if a.familiar_albums > 0 {
@@ -4058,7 +4101,7 @@ impl Ctx {
                 app.set_ar_playlists(self.card_model("ar-playlists", &a.playlists, 191.0));
                 app.set_ar_compilations(self.card_model("ar-compilations", &a.compilations, 191.0));
                 app.set_ar_similar(self.card_model("ar-similar", &a.similar, 191.0));
-                if let Some(uri) = &a.cover {
+                if let Some(uri) = a.cover.as_ref().filter(|_| cover_changed) {
                     let size = self.size_for(204.0);
                     let w = self.ui.clone();
                     let k = key.clone();
@@ -4072,7 +4115,6 @@ impl Ctx {
                         })
                     });
                 }
-                self.st.borrow_mut().artist_tracks = a.popular.clone();
                 let s = self.player.state();
                 self.show_artist_current(&s.source, s.track.as_ref());
             }
@@ -5275,11 +5317,7 @@ impl Ctx {
                 st.artist_tracks.clear();
                 st.cards.retain(|name, _| !name.starts_with("ar-"));
                 drop(st);
-                app.set_ar_cover(Image::default());
-                app.set_ar_popular(ModelRc::default());
-                for f in [App::set_ar_release, App::set_ar_studio, App::set_ar_albums, App::set_ar_playlists, App::set_ar_compilations, App::set_ar_similar] {
-                    f(&app, ModelRc::default());
-                }
+                Self::clear_artist_view(&app);
             }
             Page::Search => {
                 st.search_shown = None;
@@ -5690,6 +5728,20 @@ fn register_extra(app: &App) {
         })
     });
 
+    app.on_artist_retry(|| {
+        with_ctx(|ctx| {
+            let ui = ctx.ui();
+            let app = ui.global::<App>();
+            if app.get_page() == Page::Artist && app.get_ar_failed() {
+                let st = ctx.st.borrow();
+                if let (Some(net), Some(key)) = (&st.net, &st.artist_key) {
+                    net.retry_failed(key);
+                }
+                drop(st);
+                ctx.refresh_artist();
+            }
+        })
+    });
     app.on_artist_play(|| {
         with_ctx(|c| {
             if let Some((id, _)) = c.current_artist() {
