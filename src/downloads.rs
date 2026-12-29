@@ -50,7 +50,7 @@ impl Seek for ProbeFile {
 }
 
 enum Probe {
-    Standard(ProbeResult, u64),
+    Standard(ProbeResult, u64, crate::audio_decoder::timeline::Metadata),
     Wide(Box<WideFlac>),
 }
 
@@ -71,6 +71,7 @@ fn probe(path: &Path) -> Option<Probe> {
         flac.fill().ok()?;
         return Some(Probe::Wide(Box::new(flac)));
     }
+    let timing = crate::audio_decoder::timeline::read(&mut stream).ok()?;
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
         hint.with_extension(ext);
@@ -82,7 +83,7 @@ fn probe(path: &Path) -> Option<Probe> {
     crate::audio_decoder::adts::probe()
         .format(&hint, stream, &Default::default(), &options)
         .ok()
-        .map(|input| Probe::Standard(input, meta.len()))
+        .map(|input| Probe::Standard(input, meta.len(), timing))
 }
 
 fn embedded(meta: &MetadataRevision) -> Option<Vec<u8>> {
@@ -95,7 +96,7 @@ fn embedded(meta: &MetadataRevision) -> Option<Vec<u8>> {
 
 fn artwork(path: &Path) -> Option<Vec<u8>> {
     match probe(path)? {
-        Probe::Standard(mut input, _) => input
+        Probe::Standard(mut input, _, _) => input
             .metadata
             .get()
             .and_then(|m| m.current().and_then(embedded))
@@ -199,8 +200,8 @@ fn adts_frames(path: &Path, mut remaining: u64, stop: &AtomicBool) -> Option<u64
 
 fn details(mut input: Probe, path: &Path, stop: &AtomicBool) -> Option<(Tags, u64)> {
     let mut tags = Tags::default();
-    let (input, size) = match &mut input {
-        Probe::Standard(input, size) => (input, *size),
+    let (input, size, timing) = match &mut input {
+        Probe::Standard(input, size, timing) => (input, *size, *timing),
         Probe::Wide(flac) => {
             tags.has_picture = flac.metadata().get_all::<Picture>()
                 .any(|p| !p.data.is_empty() && p.data.len() <= MAX_ART);
@@ -221,7 +222,7 @@ fn details(mut input: Probe, path: &Path, stop: &AtomicBool) -> Option<(Tags, u6
             return Some((tags, ms));
         }
     };
-    let params = &input
+    let track = input
         .format
         .tracks()
         .iter()
@@ -229,8 +230,8 @@ fn details(mut input: Probe, path: &Path, stop: &AtomicBool) -> Option<(Tags, u6
             symphonia::default::get_codecs()
                 .get_codec(t.codec_params.codec)
                 .is_some()
-        })?
-        .codec_params;
+        })?;
+    let params = &track.codec_params;
     let time_base = params.time_base;
     let frames = if params.codec == symphonia::core::codecs::CODEC_TYPE_AAC
         && params.extra_data.is_none()
@@ -238,7 +239,7 @@ fn details(mut input: Probe, path: &Path, stop: &AtomicBool) -> Option<(Tags, u6
     {
         Some(adts_frames(path, size, stop)?)
     } else {
-        params.n_frames
+        timing.frames(params, track.id)
     };
     let duration_ms = time_base
         .zip(frames)

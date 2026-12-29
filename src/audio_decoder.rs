@@ -1,4 +1,5 @@
 pub(crate) mod adts;
+pub(crate) mod timeline;
 pub(crate) mod flac32;
 use flac32::WideFlac;
 use rodio::source::SeekError;
@@ -46,6 +47,7 @@ enum Frames {
         codec: Box<dyn Codec>,
         track_id: u32,
         time_base: Option<TimeBase>,
+        window: timeline::Window,
         samples: Option<SampleBuffer<f32>>,
     },
     Wide(Box<WideFlac>),
@@ -54,7 +56,7 @@ enum Frames {
 impl Frames {
     fn samples(&self) -> &[f32] {
         match self {
-            Self::Packets { samples, .. } => samples.as_ref().map_or(&[], |buf| buf.samples()),
+            Self::Packets { samples, window, .. } => samples.as_ref().map_or(&[], |buf| &buf.samples()[window.samples.clone()]),
             Self::Wide(audio) => &audio.samples,
         }
     }
@@ -80,6 +82,7 @@ impl Decoder {
             let duration = wide.duration();
             (Frames::Wide(Box::new(wide)), duration)
         } else {
+            let meta = timeline::read(&mut stream)?;
             let format = adts::probe().format(&Hint::new(), stream, &Default::default(), &Default::default())?.format;
             let (track, codec) = format.tracks().iter().find_map(|track| {
                 let codec = symphonia::default::get_codecs().make(&track.codec_params, &Default::default()).ok()?;
@@ -87,8 +90,9 @@ impl Decoder {
             }).ok_or(Error::Unsupported("no supported audio track"))?;
             let track_id = track.id;
             let time_base = track.codec_params.time_base;
-            let duration = time_base.zip(track.codec_params.n_frames).map(|(base, n)| base.calc_time(n).into());
-            (Frames::Packets { format, codec, track_id, time_base, samples: None }, duration)
+            let window = timeline::Window::new(&track.codec_params, track_id, meta);
+            let duration = time_base.zip(meta.frames(&track.codec_params, track_id)).map(|(base, n)| base.calc_time(n).into());
+            (Frames::Packets { format, codec, track_id, time_base, window, samples: None }, duration)
         };
         let mut source = Self { frames, duration,
             offset: 0, rate: 0, channels: 0, ended: false, failed:false, interrupt: None, intro: None };
@@ -205,7 +209,7 @@ impl Decoder {
     pub(crate) fn failed(&self)->bool {self.failed}
 
     fn fill(&mut self, target: Option<u64>) -> Result<()> {
-        let (format, codec, track_id, time_base, samples) = match &mut self.frames {
+        let (format, codec, track_id, time_base, window, samples) = match &mut self.frames {
             Frames::Wide(audio) => {
                 audio.fill()?;
                 self.rate = audio.rate();
@@ -213,8 +217,8 @@ impl Decoder {
                 self.offset = 0;
                 return Ok(());
             }
-            Frames::Packets { format, codec, track_id, time_base, samples } =>
-                (format, codec, *track_id, *time_base, samples),
+            Frames::Packets { format, codec, track_id, time_base, window, samples } =>
+                (format, codec, *track_id, *time_base, window, samples),
         };
         let mut errors = 0;
         loop {
@@ -228,18 +232,20 @@ impl Decoder {
             let spec = *pcm.spec();
             let channels = spec.channels.count();
             if channels == 0 || spec.rate == 0 { return Err(Error::DecodeError("invalid audio format")); }
+            let (at, first, last) = window.select(packet.ts(), pcm.frames());
             let skip = target.zip(time_base).map_or(0, |(ts, base)| {
-                let delta = base.calc_time(ts.saturating_sub(packet.ts()));
+                let delta = base.calc_time(ts.saturating_sub(at));
                 ((delta.seconds as f64 + delta.frac) * f64::from(spec.rate)).round() as usize
             });
-            if skip >= pcm.frames() { continue; }
+            if skip.max(first) >= last { continue; }
             if samples.as_ref().is_none_or(|buf| buf.capacity() < pcm.frames() * channels) {
                 *samples = Some(SampleBuffer::new(pcm.capacity() as u64, spec));
             }
             samples.as_mut().unwrap().copy_interleaved_ref(pcm);
+            window.samples = first * channels..last * channels;
             self.rate = spec.rate;
             self.channels = channels as u16;
-            self.offset = skip * channels;
+            self.offset = skip.saturating_sub(first) * channels;
             return Ok(());
         }
     }
@@ -287,17 +293,17 @@ impl Source for Decoder {
                 audio.seek(position).map_err(map_err)?;
                 None
             }
-            Frames::Packets { format, codec, track_id, time_base, .. } => {
+            Frames::Packets { format, codec, track_id, time_base, window, .. } => {
                 let target = time_base.filter(|t| t.numer > 0 && t.denom > 0).map(|base| {
                     let unit = u128::from(base.numer) * 1_000_000_000;
                     let ticks = position.as_nanos() * u128::from(base.denom);
                     ((ticks + unit / 2) / unit).min(u128::from(u64::MAX)) as u64
                 });
-                let from = if target.is_some() { position.saturating_sub(Duration::from_millis(200)) } else { position };
+                let from = if target.is_some() { position.saturating_sub(Duration::from_millis(window.preroll(self.duration.map(|d| d.saturating_sub(position))))) } else { position };
                 let to = SeekTo::Time { time: from.into(), track_id: Some(*track_id) };
                 let seek = format.seek(SeekMode::Accurate, to).map_err(map_err)?;
                 codec.reset();
-                Some(target.unwrap_or(seek.required_ts))
+                Some(window.seek(target.unwrap_or(seek.required_ts)))
             }
         };
         self.intro = None;
