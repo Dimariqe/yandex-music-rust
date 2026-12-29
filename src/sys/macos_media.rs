@@ -1,6 +1,6 @@
 use crate::api::Track;
 use crate::images::{ImageTarget, Images};
-use crate::player::{Cmd, Player, Shared, SPEEDS};
+use crate::player::{Cmd, MediaClock, Player, Shared, SPEEDS};
 use block2::RcBlock;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::AnyObject;
@@ -162,26 +162,11 @@ fn bind(player: &Player, current: Current) -> Vec<Target> {
     }
 }
 
-struct Clock {
-    position: f32,
-    rate: f32,
-    seeks: u64,
-    at: Instant,
-}
-
-impl Clock {
-    fn changed(&self, next: &Self) -> bool {
-        let expected =
-            self.position + next.at.saturating_duration_since(self.at).as_secs_f32() * self.rate;
-        self.rate != next.rate || self.seeks != next.seeks || (next.position - expected).abs() > 0.6
-    }
-}
-
 type Info = NSMutableDictionary<NSString, AnyObject>;
 
 #[derive(Default)]
 struct Card {
-    clock: Option<Clock>,
+    clock: Option<MediaClock>,
     info: Option<Retained<Info>>,
     track: Option<Track>,
     art: Rc<Cell<Option<Image>>>,
@@ -211,12 +196,7 @@ impl Card {
                 }
             });
         }
-        let clock = Clock {
-            position: state.position.max(0.0),
-            rate: if state.playing { state.speed } else { 0.0 },
-            seeks: state.completed_seeks,
-            at: now,
-        };
+        let clock = MediaClock::new(state, now);
         let picture = self.art.take();
         if !changed
             && picture.is_none()
@@ -224,7 +204,7 @@ impl Card {
             && self
                 .clock
                 .as_ref()
-                .is_some_and(|last| !last.changed(&clock))
+                .is_some_and(|last| !last.should_sync(&clock, None))
         {
             return false;
         }

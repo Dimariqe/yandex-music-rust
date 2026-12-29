@@ -62,7 +62,7 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "
 arboard = { version = "3.7", default-features = false }
 futures-lite = "2"
 slint = { version = "1.18", default-features = false, features = ["accessibility", "unstable-wgpu-30"] }
-souvlaki = { version = "0.8", default-features = false }
+windows = { version = "0.62", features = ["Foundation", "Media", "Storage_Streams", "Win32_Foundation", "Win32_System_WinRT"] }
 wgpu = { version = "30", default-features = false, features = ["dx12", "wgsl", "glsl", "naga-ir"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

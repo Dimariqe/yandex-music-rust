@@ -4,7 +4,7 @@
 
 use crate::api::Track;
 use crate::config::log;
-use crate::player::{Player, Shared};
+use crate::player::{MediaClock, Player, Shared};
 use async_io::Timer;
 use mpris_server::{Metadata, PlaybackStatus, Player as Server, Time, TrackId};
 use std::rc::Rc;
@@ -107,7 +107,7 @@ async fn follow(server: &Server, player: &Player) {
     let mut length = 0.0;
     // Где была позиция при прошлой проверке: скачок больше пары секунд — это перемотка,
     // о ней клиентам нужно сообщить сигналом Seeked.
-    let mut last: Option<(Instant, f32, f32, u64)> = None;
+    let mut last: Option<MediaClock> = None;
     loop {
         Timer::after(Duration::from_millis(500)).await;
         let s = player.state();
@@ -129,12 +129,11 @@ async fn follow(server: &Server, player: &Player) {
         let _ = server.set_playback_status(status(&s)).await;
         let _ = server.set_volume(f64::from(s.volume)).await;
         server.set_position(time(s.position));
-        if last.is_some_and(|(at, pos, rate, count)| {
-            count != s.completed_seeks || (pos + at.elapsed().as_secs_f32() * rate - s.position).abs() > 2.0
-        }) {
+        let clock = MediaClock::new(&s, Instant::now());
+        if last.is_some_and(|previous| previous.discontinuity(&clock, 2.0)) {
             let _ = server.seeked(time(s.position)).await;
         }
-        last = Some((Instant::now(), s.position, if s.playing { s.speed } else { 0.0 }, s.completed_seeks));
+        last = Some(clock);
     }
 }
 

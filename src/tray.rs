@@ -114,11 +114,17 @@ pub fn install(on_event: impl Fn(Event) + 'static, state: impl Fn() -> MenuState
     }
 }
 
-pub fn register_media_keys() {
+pub fn fallback_media_keys(enabled: bool) {
     TRAY.with(|tray| {
         if let Some(tray) = tray.borrow().as_ref() {
             for (id, vk) in MEDIA_KEYS {
-                unsafe { RegisterHotKey(tray.hwnd, id, 0, vk as u32) };
+                unsafe {
+                    if enabled {
+                        RegisterHotKey(tray.hwnd, id, 0, vk as u32);
+                    } else {
+                        UnregisterHotKey(tray.hwnd, id);
+                    }
+                }
             }
         }
     });

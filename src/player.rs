@@ -127,6 +127,65 @@ impl Shared {
     }
 }
 
+pub(crate) struct MediaClock {
+    pub position: f32,
+    pub rate: f32,
+    seeks: u64,
+    at: Instant,
+}
+
+impl MediaClock {
+    pub fn new(state: &Shared, at: Instant) -> Self {
+        Self {
+            position: state.position.max(0.0),
+            rate: if state.playing { state.speed } else { 0.0 },
+            seeks: state.completed_seeks,
+            at,
+        }
+    }
+
+    pub fn discontinuity(&self, next: &Self, tolerance: f32) -> bool {
+        let expected = self.position + next.at.saturating_duration_since(self.at).as_secs_f32() * self.rate;
+        self.seeks != next.seeks || (next.position - expected).abs() > tolerance
+    }
+
+    #[cfg(any(windows, target_os = "macos", test))]
+    pub fn should_sync(&self, next: &Self, interval: Option<Duration>) -> bool {
+        self.rate != next.rate || self.discontinuity(next, 0.6)
+            || (next.rate > 0.0 && interval.is_some_and(|delay| next.at.saturating_duration_since(self.at) >= delay))
+    }
+}
+
+#[test]
+fn media_clock_tracks_the_audible_speed_and_resyncs_small_seeks_without_idle_polling() {
+    let at = Instant::now();
+    for speed in SPEEDS {
+        let mut state = Shared { playing: true, speed, ..Default::default() };
+        let mut sent = MediaClock::new(&state, at);
+        let interval = Some(Duration::from_secs(5));
+        let mut updates = 0;
+        for tick in 1..=240 {
+            state.position = tick as f32 * speed / 4.0;
+            let next = MediaClock::new(&state, at + Duration::from_millis(tick * 250));
+            if sent.should_sync(&next, interval) {
+                sent = next;
+                updates += 1;
+            }
+        }
+        assert_eq!(updates, 12);
+        state.playing = false;
+        let paused = MediaClock::new(&state, at + Duration::from_secs(60));
+        assert!(sent.should_sync(&paused, interval));
+        let later = at + Duration::from_secs(65);
+        assert!(!paused.should_sync(&MediaClock::new(&state, later), interval));
+        state.completed_seeks += 1;
+        state.position += 0.125;
+        let moved = MediaClock::new(&state, later);
+        assert!(paused.should_sync(&moved, interval));
+        assert!(paused.discontinuity(&moved, 2.0));
+    }
+}
+
 pub const SPEEDS: [f32; 5] = [0.75, 1.0, 1.25, 1.5, 2.0];
 
 pub enum Cmd {

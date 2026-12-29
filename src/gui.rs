@@ -199,7 +199,7 @@ struct Ctx {
     wave_visual: Rc<wave_visual::WaveVisual>,
     #[cfg(target_os = "macos")]
     window_occluded: Cell<bool>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     media: RefCell<Option<crate::media::Session>>,
     tracks: Rc<TrackRows>,
     st: RefCell<State>,
@@ -313,9 +313,12 @@ impl Ctx {
         let ui = self.ui();
         let app = ui.global::<App>();
         if !s.uid.is_empty() && s.uid != self.st.borrow().uid { return; }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(media) = self.media.borrow_mut().as_mut() {
+            #[cfg(target_os = "macos")]
             media.sync(&s, &self.images);
+            #[cfg(windows)]
+            media.sync(&s);
         }
 
         if app.get_page() == Page::Settings {
@@ -2221,7 +2224,7 @@ fn context(
         wave_visual: wave_visual::WaveVisual::attach(ui, player.eq.spectrum.clone()),
         #[cfg(target_os = "macos")]
         window_occluded: Cell::new(false),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         media: RefCell::default(),
         tracks,
         st: RefCell::new(State {
@@ -2638,7 +2641,7 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
         }
     });
     #[cfg(windows)]
-    let media = {
+    {
         bind_windows_close(&ui, crate::tray::ensure_icon, |ui, action| match action {
             CloseAction::Quit => quit(),
             CloseAction::Hide => {
@@ -2647,13 +2650,10 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
             }
             CloseAction::Minimize => ui.window().set_minimized(true),
         });
-        let hwnd = install_tray(&ui, &player);
-        let media = hwnd.and_then(|hwnd| crate::media::install(&ui, &player, Some(hwnd)));
-        if media.is_none() {
-            crate::tray::register_media_keys();
+        if let Some(hwnd) = install_tray(&ui, &player) {
+            ctx.media.replace(Some(crate::media::Session::new(hwnd, &player)));
         }
-        media
-    };
+    }
     #[cfg(not(windows))]
     {
         app.on_close(quit);
@@ -2805,9 +2805,7 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
     if !crate::config::flush_on_exit(Duration::from_secs(5)) {
         eprintln!("Не удалось дождаться записи настроек при выходе");
     }
-    #[cfg(windows)]
-    drop(media);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     drop(ctx.media.take());
     sys::cleanup();
     result?;
