@@ -107,6 +107,7 @@ pub struct Shared {
     pub playing: bool,
     pub loading: bool,
     pub position: f32,
+    pub completed_seeks: u64,
     pub duration: f32,
     pub volume: f32,
     pub speed: f32,
@@ -114,6 +115,16 @@ pub struct Shared {
     pub shuffle: bool,
     pub mix_transition: String,
     pub error: Option<(String, Instant)>,
+}
+
+impl Shared {
+    pub fn media_duration(&self) -> f32 {
+        if self.duration.is_finite() && self.duration > 0.0 {
+            self.duration
+        } else {
+            self.track.as_ref().map_or(0.0, |t| t.duration_ms as f32 / 1000.0)
+        }
+    }
 }
 
 pub const SPEEDS: [f32; 5] = [0.75, 1.0, 1.25, 1.5, 2.0];
@@ -128,7 +139,6 @@ pub enum Cmd {
     Next,
     Prev,
     Seek(f32),
-    #[cfg(any(target_os = "linux", test))]
     SeekTrack { id: String, seconds: f32 },
     SeekBy(f32),
     Volume(f32),
@@ -1215,6 +1225,11 @@ impl Engine {
             self.cancel_overlap(OverlapExit::KeepNext);
         }
         let at = self.pos();
+        {
+            let mut s = self.sh();
+            s.completed_seeks = s.completed_seeks.wrapping_add(1);
+            s.position = at;
+        }
         if let Some(probe) = self.mix_probe.as_ref().filter(|p| p.advanced) {
             let rendered = probe.prepared.as_ref().filter(|m| m.style.is_some());
             let rewind = at < probe.clock.read().position;
@@ -1912,7 +1927,6 @@ impl Engine {
                 }
             }
             Cmd::Prev => self.prev(),
-            #[cfg(any(target_os = "linux", test))]
             Cmd::SeekTrack { id, seconds } => {
                 if self.current.as_ref().is_some_and(|t| t.id == id) && seconds >= 0.0
                     && (self.media_seconds <= 0.0 || seconds <= self.media_seconds) {
@@ -4363,8 +4377,11 @@ mod tests {
             e.cmd(Cmd::SeekTrack { id: id.into(), seconds });
             assert!(e.pos() < 0.3);
         }
+        assert_eq!(e.sh().completed_seeks, 0);
         e.cmd(Cmd::SeekTrack { id: "1".into(), seconds: 0.8 });
         assert!((e.pos()-0.8).abs()<0.03);
+        assert_eq!(e.sh().completed_seeks, 1);
+        assert!((e.sh().position - 0.8).abs() < 0.03);
         e.cmd(Cmd::Resume);
         e.cmd(Cmd::Resume);
         assert!(!e.paused && !e.sink().unwrap().is_paused());

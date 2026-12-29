@@ -1,3 +1,4 @@
+use crate::api::Track;
 use crate::gui::{App, AppWindow};
 use crate::player::{Cmd, Player};
 use slint::{ComponentHandle, Timer, TimerMode};
@@ -6,6 +7,7 @@ use souvlaki::{
     SeekDirection,
 };
 use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn relative_time(direction: SeekDirection, duration: Duration) -> f32 {
@@ -17,7 +19,8 @@ fn relative_time(direction: SeekDirection, duration: Duration) -> f32 {
 
 struct Session {
     controls: MediaControls,
-    track: Option<String>,
+    track: Option<Track>,
+    completed_seeks: u64,
     duration: f32,
     last_playback: MediaPlayback,
 }
@@ -26,8 +29,6 @@ impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.controls.set_playback(MediaPlayback::Stopped);
         let _ = self.controls.set_metadata(MediaMetadata::default());
-        #[cfg(windows)]
-        let _ = self.controls.detach();
     }
 }
 
@@ -54,8 +55,11 @@ pub fn install(
     .ok()?;
     let weak = ui.as_weak();
     let remote_player = player.clone();
+    let displayed = Arc::new(Mutex::new(None::<String>));
+    let remote = displayed.clone();
     if let Err(error) = controls.attach(move |event| {
         let player = remote_player.clone();
+        let current = remote.lock().ok().and_then(|id| id.clone());
         let _ = weak.upgrade_in_event_loop(move |ui| {
             let app = ui.global::<App>();
             match event {
@@ -74,13 +78,15 @@ pub fn install(
                 MediaControlEvent::SeekBy(direction, duration) => {
                     player.send(Cmd::SeekBy(relative_time(direction, duration)))
                 }
-                MediaControlEvent::SetPosition(pos) => player.send(Cmd::Seek(pos.0.as_secs_f32())),
+                MediaControlEvent::SetPosition(pos) => {
+                    if let Some(id) = current {
+                        player.send(Cmd::SeekTrack { id, seconds: pos.0.as_secs_f32() });
+                    }
+                }
                 _ => {}
             }
         });
     }) {
-        #[cfg(windows)]
-        let _ = controls.detach();
         control_error("События медиаклавиш", &error);
         return None;
     }
@@ -88,6 +94,7 @@ pub fn install(
     let session = RefCell::new(Session {
         controls,
         track: None,
+        completed_seeks: 0,
         duration: 0.0,
         last_playback: MediaPlayback::Stopped,
     });
@@ -97,28 +104,44 @@ pub fn install(
         let state = player.state();
         let mut session = session.borrow_mut();
         let track_id = state.track.as_ref().map(|track| track.id.as_str());
-        let duration = state.track.as_ref().map_or(0.0, |track| {
-            if state.duration > 0.0 {
-                state.duration
-            } else {
-                track.duration_ms as f32 / 1000.0
-            }
-        });
-        if session.track.as_deref() != track_id || session.duration != duration {
-            if let Some(track) = &state.track {
+        let duration = state.media_duration();
+        let same = match (&session.track, &state.track) {
+            (Some(old), Some(new)) => old.same_media(new),
+            (None, None) => true,
+            _ => false,
+        };
+        let changed = !same || session.duration != duration;
+        if changed {
+            let result = if let Some(track) = &state.track {
                 let cover = track.cover_url(400);
-                let _ = session.controls.set_metadata(MediaMetadata {
-                    title: Some(&track.title),
+                let title = track.media_title();
+                let mut metadata = MediaMetadata {
+                    title: Some(&title),
                     artist: Some(&track.artists),
                     album: Some(&track.album_title),
                     duration: Duration::try_from_secs_f32(duration).ok(),
                     cover_url: cover.as_deref(),
-                });
+                };
+                match session.controls.set_metadata(metadata.clone()) {
+                    Err(_) if cover.is_some() => {
+                        metadata.cover_url = None;
+                        session.controls.set_metadata(metadata)
+                    }
+                    result => result,
+                }
             } else {
-                let _ = session.controls.set_metadata(MediaMetadata::default());
+                session.controls.set_metadata(MediaMetadata {
+                    title: Some(""),
+                    artist: Some(""),
+                    album: Some(""),
+                    ..Default::default()
+                })
+            };
+            if result.is_ok() {
+                if let Ok(mut id) = displayed.lock() { *id = track_id.map(str::to_owned); }
+                session.track = state.track.clone();
+                session.duration = duration;
             }
-            session.track = track_id.map(str::to_owned);
-            session.duration = duration;
         }
         let progress = Duration::try_from_secs_f32(state.position)
             .ok()
@@ -128,9 +151,11 @@ pub fn install(
             (Some(_), true) => MediaPlayback::Playing { progress },
             (Some(_), false) => MediaPlayback::Paused { progress },
         };
-        if session.last_playback != playback {
-            let _ = session.controls.set_playback(playback.clone());
+        if (changed || session.last_playback != playback || session.completed_seeks != state.completed_seeks)
+            && session.controls.set_playback(playback.clone()).is_ok()
+        {
             session.last_playback = playback;
+            session.completed_seeks = state.completed_seeks;
         }
     });
     Some(timer)

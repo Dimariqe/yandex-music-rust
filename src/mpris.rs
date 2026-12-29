@@ -83,7 +83,9 @@ async fn run(player: Player, on_event: impl Fn(Event) + 'static) -> mpris_server
         }
     });
     let f = on_event.clone();
-    server.connect_set_volume(move |_, v| f(Event::Volume(v.clamp(0.0, 1.0) as f32)));
+    server.connect_set_volume(move |_, v| {
+        if v.is_finite() { f(Event::Volume(v.clamp(0.0, 1.0) as f32)); }
+    });
 
     futures_lite::future::or(server.run(), follow(&server, &player)).await;
     Ok(())
@@ -101,35 +103,46 @@ fn seek_for(state: &Shared, id: &TrackId, pos: Time) -> Option<Event> {
 /// Раз в полсекунды переносит состояние плеера в свойства MPRIS. Сигналы об изменениях
 /// сервер шлёт сам, но только когда значение действительно поменялось.
 async fn follow(server: &Server, player: &Player) {
-    let mut track = None;
+    let mut track: Option<Track> = None;
     let mut length = 0.0;
     // Где была позиция при прошлой проверке: скачок больше пары секунд — это перемотка,
     // о ней клиентам нужно сообщить сигналом Seeked.
-    let mut last: Option<(Instant, f32)> = None;
+    let mut last: Option<(Instant, f32, f32, u64)> = None;
     loop {
         Timer::after(Duration::from_millis(500)).await;
         let s = player.state();
-        let id = s.track.as_ref().map(|t| t.id.as_str());
-        if id != track.as_deref() || length != s.duration {
-            let metadata = s.track.as_ref().map_or_else(Metadata::new, |t| metadata(t, s.duration));
+        let duration = s.media_duration();
+        if !same_track(track.as_ref(), s.track.as_ref()) || length != duration {
+            let metadata = s.track.as_ref().map_or_else(Metadata::new, |t| metadata(t, duration));
             let has = s.track.is_some();
-            let _ = server.set_metadata(metadata).await;
-            let _ = server.set_can_go_next(has).await;
-            let _ = server.set_can_go_previous(has).await;
-            track = id.map(str::to_owned);
-            length = s.duration;
-            last = None;
+            if server.set_metadata(metadata).await.is_ok()
+                && server.set_can_go_next(has).await.is_ok()
+                && server.set_can_go_previous(has).await.is_ok()
+            {
+                if track.as_ref().map(|t| &t.id) != s.track.as_ref().map(|t| &t.id) { last = None; }
+                track = s.track.clone();
+                length = duration;
+            }
         }
         let _ = server.set_can_seek(s.track.is_some() && !s.loading && s.duration > 0.0).await;
         let _ = server.set_rate(f64::from(s.speed)).await;
         let _ = server.set_playback_status(status(&s)).await;
         let _ = server.set_volume(f64::from(s.volume)).await;
         server.set_position(time(s.position));
-        let expected = last.map(|(at, pos)| if s.playing { pos + at.elapsed().as_secs_f32() * s.speed } else { pos });
-        if expected.is_some_and(|e| (e - s.position).abs() > 2.0) {
+        if last.is_some_and(|(at, pos, rate, count)| {
+            count != s.completed_seeks || (pos + at.elapsed().as_secs_f32() * rate - s.position).abs() > 2.0
+        }) {
             let _ = server.seeked(time(s.position)).await;
         }
-        last = Some((Instant::now(), s.position));
+        last = Some((Instant::now(), s.position, if s.playing { s.speed } else { 0.0 }, s.completed_seeks));
+    }
+}
+
+fn same_track(a: Option<&Track>, b: Option<&Track>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.same_media(b),
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -142,15 +155,13 @@ fn status(s: &Shared) -> PlaybackStatus {
 }
 
 fn metadata(t: &Track, duration: f32) -> Metadata {
-    let title = if t.version.is_empty() { t.title.clone() } else { format!("{} ({})", t.title, t.version) };
+    let title = t.media_title();
     let mut b = Metadata::builder().trackid(track_id(&t.id)).title(title).artist([t.artists.clone()]);
     if !t.album_title.is_empty() {
         b = b.album(t.album_title.clone());
     }
     if duration > 0.0 {
         b = b.length(time(duration));
-    } else if t.duration_ms > 0 {
-        b = b.length(Time::from_millis(t.duration_ms as i64));
     }
     if let Some(url) = t.cover_url(400) {
         b = b.art_url(url);
@@ -160,12 +171,20 @@ fn metadata(t: &Track, duration: f32) -> Metadata {
 
 /// Путь объекта D-Bus для трека: в нём допустимы только буквы, цифры и `_`.
 fn track_id(id: &str) -> TrackId {
-    let safe: String = id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    use std::fmt::Write;
+    let mut safe = String::with_capacity(id.len());
+    for byte in id.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            safe.push(byte as char);
+        } else {
+            let _ = write!(safe, "_{byte:02x}");
+        }
+    }
     TrackId::try_from(format!("/local/music_rust/track/t{safe}")).unwrap_or(TrackId::NO_TRACK)
 }
 
 fn time(secs: f32) -> Time {
-    Time::from_micros((secs.max(0.0) * 1_000_000.0) as i64)
+    Time::from_micros((f64::from(secs.max(0.0)) * 1_000_000.0).round() as i64)
 }
 
 fn secs(t: Time) -> f32 {
@@ -197,5 +216,12 @@ mod tests {
         assert!(ok("12345"));
         assert!(ok("12345:678"));
         assert!(ok(""));
+        let ids = ["1:23", "1_23", "1-23", "1_3a23", "1а23", "1б23"];
+        for (i, id) in ids.iter().enumerate() {
+            assert!(ok(id));
+            for other in &ids[..i] {
+                assert_ne!(super::track_id(id), super::track_id(other));
+            }
+        }
     }
 }

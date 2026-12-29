@@ -404,7 +404,7 @@ fn activity(t: &Track, start: i64, end: Option<i64>, with_display_type: bool) ->
     let mut a = json!({
         "type": 2, // «Слушает»
         "name": env!("APP_NAME"),
-        "details": fit(&t.title, "Без названия"),
+        "details": fit(&t.media_title(), "Без названия"),
         "details_url": url,
         "state": fit(&t.artists, "Моя волна"),
         "timestamps": { "start": start },
@@ -436,7 +436,7 @@ fn activity(t: &Track, start: i64, end: Option<i64>, with_display_type: bool) ->
 
 struct Presence {
     client: Conn,
-    shown: Option<(String, i64, Option<i64>)>,
+    shown: Option<(Track, i64, Option<i64>)>,
     display_type: bool,
     retry: Option<(Option<String>, Instant)>,
 }
@@ -509,8 +509,8 @@ impl Presence {
         }) {
             return Ok(None);
         }
-        if self.shown.as_ref().is_some_and(|(id, at, until)| {
-            id == &track.id
+        if self.shown.as_ref().is_some_and(|(previous, at, until)| {
+            previous.same_media(track)
                 && at.abs_diff(start) <= 3000
                 && match (*until, end) {
                     (None, None) => true,
@@ -529,7 +529,7 @@ impl Presence {
             }
             return Err(error);
         }
-        self.shown = Some((track.id.clone(), start, end));
+        self.shown = Some((track.clone(), start, end));
         Ok(Some("Статус отправлен в Discord"))
     }
 }
@@ -826,7 +826,7 @@ mod tests {
                 .update(Some((track, 1000, Some(9000))))
                 .unwrap()
                 .is_some());
-            assert_eq!(presence.shown.as_ref().unwrap().0, track.id);
+            assert_eq!(presence.shown.as_ref().unwrap().0.id, track.id);
         }
         peer.join().unwrap();
     }
@@ -900,7 +900,7 @@ mod tests {
                 assert!(presence.update(current(&s, 1500)).unwrap().is_none());
             } else {
                 assert!(update.unwrap().is_some());
-                assert_eq!(presence.shown.as_ref().unwrap().0, title);
+                assert_eq!(presence.shown.as_ref().unwrap().0.id, title);
             }
         }
         s.track = Some(Track::on_device(
@@ -1030,6 +1030,46 @@ mod tests {
         }
         drop(discord);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn updated_release_details_reach_discord_without_reposting_queue_changes() {
+        let (client, mut server) = pipe_pair();
+        let peer = thread::spawn(move || {
+            receive(&mut server, 0);
+            server.write_all(&frame(1, br#"{"evt":"READY"}"#)).unwrap();
+            for (title, album, link) in [
+                ("Track", "Original", "11"),
+                ("Track (Live)", "Concert", "22"),
+                ("Track (Live)", "Concert", "33"),
+            ] {
+                let request: Value = serde_json::from_slice(&receive(&mut server, 1)).unwrap();
+                let a = &request["args"]["activity"];
+                assert_eq!(a["details"], title);
+                assert_eq!(a["assets"]["large_text"], album);
+                assert_eq!(a["details_url"], format!("https://music.yandex.ru/album/{link}/track/42"));
+                let ack = json!({"nonce":request["nonce"]});
+                server.write_all(&frame(1, ack.to_string().as_bytes())).unwrap();
+            }
+        });
+        let mut presence = Presence::new(Conn::handshake(client, APP_ID).unwrap());
+        let mut track = playing_track().track.unwrap();
+        track.album_title = "Original".into();
+        track.album_id = Some("11".into());
+        let mut update = |t: &Track| presence.update(Some((t, 5000, Some(65000)))).unwrap();
+        assert!(update(&track).is_some());
+        track.batch_id = "other".into();
+        track.queue_index = Some(4);
+        assert!(update(&track).is_none());
+        track.version = "Live".into();
+        track.album_title = "Concert".into();
+        track.album_id = Some("22".into());
+        assert!(update(&track).is_some());
+        track.album_id = Some("33".into());
+        assert!(update(&track).is_some());
+        peer.join().unwrap();
+        track.title = track.media_title();
+        assert_eq!(track.media_title(), "Track (Live)");
     }
 
     #[test]

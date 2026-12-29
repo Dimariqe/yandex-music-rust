@@ -101,6 +101,26 @@ impl Track {
         }
     }
 
+    pub(crate) fn same_media(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.title == other.title
+            && self.version == other.version
+            && self.artists == other.artists
+            && self.album_id == other.album_id
+            && self.album_title == other.album_title
+            && self.cover == other.cover
+            && self.local == other.local
+    }
+
+    pub(crate) fn media_title(&self) -> String {
+        let version = self.version.trim();
+        if version.is_empty() || self.title.trim_end().ends_with(&format!("({version})")) {
+            self.title.clone()
+        } else {
+            format!("{} ({version})", self.title)
+        }
+    }
+
     pub fn cover_url(&self, size: u32) -> Option<String> {
         self.cover.as_deref().map(|c| pic(c, size))
     }
