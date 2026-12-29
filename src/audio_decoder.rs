@@ -56,7 +56,7 @@ impl Decoder {
     pub fn new(input: impl MediaSource + 'static) -> Result<Self> {
         let mut stream = MediaSourceStream::new(Box::new(input), Default::default());
         let (frames, duration) = if flac32::detected(&mut stream)? {
-            let wide = WideFlac::new(stream)?;
+            let wide = WideFlac::new(stream, false)?;
             let duration = wide.duration();
             (Frames::Wide(Box::new(wide)), duration)
         } else {
@@ -332,6 +332,21 @@ mod tests {
         let mut decoder = Decoder::new(std::io::Cursor::new(damaged.to_vec())).unwrap();
         assert!(decoder.by_ref().count() < expected.len());
         assert!(decoder.failed());
+    }
+
+    #[test]
+    fn wide_flac_keeps_predictor_wider_than_the_final_sample() {
+        let data = vec![
+            102, 76, 97, 67, 128, 0, 0, 34, 0, 16, 0, 16, 0, 0, 0, 0, 0, 0, 3, 232,
+            1, 240, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            255, 248, 101, 14, 0, 15, 165, 20, 127, 255, 255, 8, 127, 255, 255, 188,
+            2, 22, 120, 12, 6, 3, 1, 128, 192, 96, 48, 24, 12, 6, 3, 1, 128, 128, 70, 126,
+        ];
+        let mut decoder = Decoder::new(std::io::Cursor::new(data)).unwrap();
+        let samples = [2_147_483_400, 2_147_483_580].into_iter()
+            .chain((0..14).map(|i| 2_147_483_580 - i * (i + 1) / 2));
+        assert!(decoder.by_ref().eq(samples.map(|s| s as f32 / 2147483648.0)));
+        assert!(!decoder.failed());
     }
 
     #[test]

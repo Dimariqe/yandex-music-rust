@@ -66,7 +66,7 @@ fn probe(path: &Path) -> Option<Probe> {
     };
     let mut stream = MediaSourceStream::new(Box::new(source), Default::default());
     if flac32::detected(&mut stream).ok()? {
-        let mut flac = WideFlac::new(stream).ok()?;
+        let mut flac = WideFlac::new(stream, true).ok()?;
         flac.fill().ok()?;
         return Some(Probe::Wide(Box::new(flac)));
     }
