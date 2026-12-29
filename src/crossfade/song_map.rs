@@ -57,17 +57,27 @@ pub(super) fn read(buffer: &Arc<Buf>, duration: f32, active: &impl Fn() -> bool)
     let mut samples = decoder.take_samples(chunk);
     let mut at = 0.0;
     let detector = super::articulation::Articulation::new();
+    let resampler = spectral::Resampler::new(rate, 16_000);
+    let mut channel = Vec::new();
     let mut windows = Vec::new();
     loop {
         if !models::ready() || !active() { return Err("Расширенный автомикс выключен".into()); }
         if samples.len() < channels * rate as usize / 2 { break; }
-        let mut energies = [0.0; 2];
-        for frame in samples.chunks_exact(channels) {
-            for (ch, sample) in frame.iter().enumerate() { energies[ch] += sample * sample; }
-        }
-        let ch = usize::from(channels == 2 && energies[1] > energies[0]);
-        let mono: Vec<_> = samples.chunks_exact(channels).map(|p| p[ch]).collect();
-        let mono = spectral::resample(&mono, 1, rate, 16_000);
+        let source = if channels == 1 {
+            samples.as_slice()
+        } else {
+            let frames = samples.as_chunks::<2>().0;
+            let mut energies = [0.0; 2];
+            for &[left, right] in frames {
+                energies[0] += left * left;
+                energies[1] += right * right;
+            }
+            let ch = usize::from(energies[1] > energies[0]);
+            channel.clear();
+            channel.extend(frames.iter().map(|frame| frame[ch]));
+            channel.as_slice()
+        };
+        let mono = resampler.convert(source, 1);
         let tags = models::events(&mono)?;
         let attacks = if at + 50.0 >= duration { detector.measure(&mono) } else { [0.0; 5] };
         let valid = ((mono.len() as f32 / 16_000.0 / 0.48).ceil() as usize).min(5);

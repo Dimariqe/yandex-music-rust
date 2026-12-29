@@ -8,7 +8,7 @@ const HOP: usize = 1024;
 const BINS: usize = SIZE / 2 + 1;
 
 mod rate;
-pub(super) use rate::resample;
+pub(super) use rate::{resample, Resampler};
 
 fn reflect(index: isize, length: usize) -> usize {
     if length <= 1 { return 0; }
@@ -268,8 +268,13 @@ pub(super) fn stems(pcm: &[f32], rate: u32, channels: usize, active: &impl Fn() 
             }
         }
     }
-    let [voice,bass,other]=layers.map(|track| {
-        let mut result = if rate == 44_100 { track } else { resample(&track, 2, 44_100, rate) };
+    let restore_rate = Resampler::new(44_100, rate);
+    let [voice, bass, other] = layers.map(|track| {
+        let mut result = if rate == 44_100 {
+            track
+        } else {
+            restore_rate.convert(&track, 2)
+        };
         result.resize(pcm.len() * 2 / channels, 0.0);
         if channels == 1 {
             result.as_chunks::<2>().0.iter().map(|p| (p[0] + p[1]) * 0.5).collect()
