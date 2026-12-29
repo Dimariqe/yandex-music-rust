@@ -659,6 +659,7 @@ enum End {
 }
 
 struct ListPlay {
+    cursor: usize,
     deferred: VecDeque<Track>,
     all: TrackSequence,
     after: After,
@@ -1654,7 +1655,7 @@ impl Engine {
         self.tail_indices.extend(start..tracks.len());
         if wrap {self.tail_indices.extend(0..start);}
         if self.shuffle {shuffle(&mut self.tail_indices.make_contiguous()[1..]);}
-        self.list = Some(ListPlay { deferred: VecDeque::new(), all: tracks, after });
+        self.list = Some(ListPlay { cursor: 0, deferred: VecDeque::new(), all: tracks, after });
         self.fill_window(1,true);
         self.queue[0].user_requested = selected;
         self.set_source(source);
@@ -1905,7 +1906,13 @@ impl Engine {
                         }
                     }
                     automatic.extend(self.tail_indices.drain(..));
-                    if on {shuffle(&mut automatic);} else {automatic.sort_unstable();}
+                    if on {
+                        shuffle(&mut automatic);
+                    } else if let Some(list) = &self.list {
+                        automatic.sort_unstable();
+                        let offset = automatic.partition_point(|&i| i < list.cursor);
+                        automatic.rotate_left(offset);
+                    }
                     self.tail_indices=automatic.into();
                     for (at,track) in manual {
                         self.fill_window(at,false);
@@ -2149,14 +2156,33 @@ impl Engine {
     }
 
     /// Список закончился: по кругу (исполнитель) или волна по нему (плейлист, альбом).
+    fn restart_list(&mut self) {
+        let Some(list) = &self.list else { return };
+        self.tail_indices.extend(list.cursor..list.all.len());
+        self.tail_indices.extend(0..list.cursor);
+        if self.shuffle {
+            shuffle(self.tail_indices.make_contiguous());
+            let last = list.cursor.checked_sub(1).map(|i| list.all[i].id.clone());
+            self.fill_window(128, false);
+            if let Some(id) = last.filter(|id| self.queue.front().is_some_and(|t| t.id == *id)) {
+                if let Some(other) = self.queue.iter().position(|t| t.id != id) {
+                    self.queue.swap(0, other);
+                }
+            }
+        }
+    }
+
     fn list_finished(&mut self) {
+        if self.repeat == Repeat::All {
+            self.restart_list();
+            return;
+        }
         if self.rules.stop_at_end { return; }
         let Some(l) = self.list.take() else { return };
         match l.after {
             After::Loop => {
-                self.tail_indices.extend(0..l.all.len());
-                if self.shuffle {shuffle(self.tail_indices.make_contiguous());}
                 self.list = Some(l);
+                self.restart_list();
             }
             After::Wave(src) => {
                 self.flush_feedback();
@@ -2244,10 +2270,10 @@ impl Engine {
 
     fn resume(&mut self) {
         if self.current.is_none() && self.empty_batches >= 4 { self.empty_batches = 0; }
-        if self.paused && self.current.is_none() && self.queue.is_empty() && self.rules.stop_at_end {
-            if let Some(list) = &self.list {
-                if list.deferred.is_empty() && self.tail_indices.is_empty() { self.tail_indices.extend(0..list.all.len()); }
-            }
+        if self.paused && self.current.is_none() && self.queue.is_empty() && self.rules.stop_at_end
+            && self.tail_indices.is_empty() && self.list.as_ref().is_some_and(|l| l.deferred.is_empty())
+        {
+            self.restart_list();
         }
         self.paused = false;
         if self.retry_current && self.current.is_some() {
@@ -2330,12 +2356,7 @@ impl Engine {
         }
         if !blocked_list {self.fill_window(128,false);}
         if self.queue.is_empty() && self.list.is_some() && !blocked_list {
-            match (&self.list, self.repeat) {
-                (Some(l), Repeat::All) => {
-                    self.tail_indices.extend(0..l.all.len());
-                }
-                _ => self.list_finished(),
-            }
+            self.list_finished();
             self.fill_window(128,false);
         }
         if !crate::api::allow_explicit() {
@@ -2348,6 +2369,7 @@ impl Engine {
                     let after = After::Wave(self.source.clone());
                     self.queue.retain(|next| next.user_requested);
                     self.list = Some(ListPlay {
+                        cursor: 0,
                         all: std::iter::once(t.clone()).chain(self.queue.iter().cloned()).collect(),
                         deferred: VecDeque::new(),
                         after,
@@ -2358,6 +2380,11 @@ impl Engine {
                     self.flush_feedback();
                     self.session.clear();
                     self.set_source(Source::List { kind: ListKind::Tracks, id: "queue".into(), title: "Очередь".into() });
+                }
+                if let (Some(list), Some(index)) = (&mut self.list, t.queue_index) {
+                    if list.all.get(index).is_some_and(|item| item.id == t.id) {
+                        list.cursor = index + 1;
+                    }
                 }
                 self.current = Some(t);
                 self.start_current();
@@ -3320,7 +3347,7 @@ mod tests {
         engine.paused = false;
         engine.volume = 0.0;
         engine.source = Source::List { kind:ListKind::Album, id:"test".into(), title:String::new() };
-        engine.list = Some(ListPlay { all:vec![track(1), track(2)].into(), deferred:Default::default(), after:After::Loop });
+        engine.list = Some(ListPlay { cursor: 0, all:vec![track(1), track(2)].into(), deferred:Default::default(), after:After::Loop });
         engine.current = Some(track(1));
         engine.queue.push_back(track(2));
         engine.start_current();
@@ -3650,6 +3677,70 @@ mod tests {
 
     pub(super) fn test_song(id: u32) -> Track {
         crate::api::parse_track(&serde_json::json!({"id":id,"title":"Песня","artists":[{"id":id,"name":"Артист"}]})).unwrap()
+    }
+
+    #[test]
+    fn wrapped_downloads_restart_at_the_selected_song_on_each_lap() {
+        for repeat in [false, true] {
+            let mut e = test_engine();
+            e.rules.stop_at_end = repeat;
+            if repeat {
+                e.cmd(Cmd::Repeat(Repeat::All));
+            }
+            e.cmd(Cmd::PlayDownloads { tracks: (1..=7).map(test_song).collect(), start: 3 });
+            for expected in [4, 5, 6, 7, 1, 2, 3].into_iter().cycle().take(21) {
+                assert_eq!(e.current.as_ref().unwrap().id, expected.to_string());
+                e.advance(End::Finished);
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_downloads_restore_the_tail_after_a_manual_track_and_shuffle() {
+        let mut e = test_engine();
+        e.cmd(Cmd::Repeat(Repeat::All));
+        e.cmd(Cmd::PlayDownloads { tracks: (1..=260).map(test_song).collect(), start: 179 });
+        e.cmd(Cmd::Enqueue { track: test_song(300), next: true });
+        e.cmd(Cmd::Enqueue { track: test_song(301), next: false });
+        e.cmd(Cmd::Shuffle(true));
+        e.advance(End::Skip);
+        assert_eq!(e.current.as_ref().unwrap().id, "300");
+        e.rules.blocked.insert("210".into(), "Артист".into());
+        e.cmd(Cmd::Shuffle(false));
+        for expected in (181..=260).chain(1..=179).filter(|i| *i != 210).chain([301, 180]) {
+            e.advance(End::Finished);
+            assert_eq!(e.current.as_ref().unwrap().id, expected.to_string());
+        }
+    }
+
+    #[test]
+    fn shuffled_repeat_avoids_the_last_playable_song_at_the_boundary() {
+        let mut e = test_engine();
+        e.rules.blocked.insert("2".into(), "Артист".into());
+        e.cmd(Cmd::Repeat(Repeat::All));
+        e.cmd(Cmd::Shuffle(true));
+        e.cmd(Cmd::PlayDownloads { tracks: (1..=3).map(test_song).collect(), start: 2 });
+        for expected in [3, 1].into_iter().cycle().take(40) {
+            assert_eq!(e.current.as_ref().unwrap().id, expected.to_string());
+            e.advance(End::Finished);
+        }
+    }
+
+    #[test]
+    fn single_song_and_stopped_lists_still_restart() {
+        let mut e = test_engine();
+        e.cmd(Cmd::PlayDownloads { tracks: (1..=4).map(test_song).collect(), start: 3 });
+        e.advance(End::Finished);
+        assert!(e.current.is_none() && e.paused);
+        e.resume();
+        assert_eq!(e.current.as_ref().unwrap().id, "1");
+        e.cmd(Cmd::Repeat(Repeat::All));
+        e.cmd(Cmd::Shuffle(true));
+        e.cmd(Cmd::PlayDownloads { tracks: [test_song(5)].into_iter().collect(), start: 0 });
+        for _ in 0..5 {
+            e.advance(End::Finished);
+            assert_eq!(e.current.as_ref().unwrap().id, "5");
+        }
     }
 
     #[test]
@@ -4006,7 +4097,7 @@ fn explicit_filter_survives_repeat_and_previous() {
     let blocked = crate::api::parse_track(&serde_json::json!({"id":1,"title":"E","explicit":true})).unwrap();
     let allowed = crate::api::parse_track(&serde_json::json!({"id":2,"title":"A"})).unwrap();
     let previous = crate::api::ALLOW_EXPLICIT.swap(false, std::sync::atomic::Ordering::Relaxed);
-    engine.list = Some(ListPlay { deferred: VecDeque::new(), all: vec![blocked.clone(), allowed.clone()].into(), after: After::Loop });
+    engine.list = Some(ListPlay { cursor: 0, deferred: VecDeque::new(), all: vec![blocked.clone(), allowed.clone()].into(), after: After::Loop });
     engine.repeat = Repeat::All;
     engine.play_from_queue();
     let repeated = engine.current.take().map(|t| t.id);
