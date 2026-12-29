@@ -94,7 +94,7 @@ version = "0.59"
 features = ["Win32_Storage_FileSystem", "Win32_System_IO"]
 
 [dev-dependencies]
-i-slint-backend-testing = "=1.18.1"
+i-slint-backend-testing = { version = "=1.18.1", features = ["renderer-skia"] }
 
 [build-dependencies]
 slint-build = "1.18"

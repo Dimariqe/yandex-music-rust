@@ -2197,6 +2197,7 @@ fn set_speed(app: &App<'_>, player: &Player, index: usize) {
 
 fn show_speed(app: &App<'_>, index: usize, speed: f32) {
     app.set_speed_index(index as i32);
+    app.set_playback_speed(speed);
     app.set_rate_label(format!("{speed}×").into());
 }
 

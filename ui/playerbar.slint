@@ -39,10 +39,12 @@ component BarButton inherits Rectangle {
 // Нижний плеер. Фон — цвет обложки (hsl с яркостью 20%), прогресс закрашивает фон слева направо.
 export component PlayerBar inherits Rectangle {
     in property <bool> compact;
+    property <bool> animate-fill: App.animate-progress && !App.fullscreen &&
+        (show-progress || self.width * App.playback-speed > App.duration * 6px);
     property <float> progress: App.track-progress;
-    animate progress { duration: App.animate-progress ? 250ms : 0ms; easing: linear; }
+    animate progress { duration: animate-fill ? 250ms : 0ms; easing: linear; }
     property <float> drag-progress: -1;
-    property <float> shown: drag-progress >= 0 ? drag-progress : App.animate-progress ? progress : App.track-progress;
+    property <float> shown: drag-progress >= 0 ? drag-progress : animate-fill ? progress : App.track-progress;
     property <bool> on: App.has-track;
     property <length> side-gap: compact ? Theme.spacer-size-l : Theme.spacer-size-xxxl;
     property <bool> tight: self.width < 880px;

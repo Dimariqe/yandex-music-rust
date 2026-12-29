@@ -2,6 +2,52 @@ use super::*;
 use slint::platform::{PointerEventButton, WindowEvent};
 
 #[test]
+fn the_player_bar_animates_visible_motion_and_pointer_interaction() {
+    use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
+    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
+        mock_time: true,
+        threading: false,
+        renderer_name: Some("skia".into()),
+    }))).unwrap();
+    let ui = AppWindow::new().unwrap();
+    let app = ui.global::<App>();
+    register_extra(&app);
+    app.set_page(Page::Search);
+    app.set_logged_out(false);
+    app.set_has_track(true);
+    app.set_playing(true);
+    app.set_motion(true);
+    app.set_smooth_progress(true);
+    ui.window().set_size(slint::LogicalSize::new(1200.0, 760.0));
+    ui.show().unwrap();
+    let draw = |ms| {
+        view_time(ms);
+        ui.window().take_snapshot().unwrap();
+        ui.window().has_active_animations()
+    };
+    for (duration, speed, hover, animated) in [
+        (240.0, 1, false, false),
+        (240.0, 1, true, true),
+        (240.0, 1, false, false),
+        (240.0, 4, false, true),
+        (45.0, 1, false, true),
+        (900.0, 1, false, false),
+    ] {
+        let position = slint::LogicalPosition::new(635.0, if hover { 716.0 } else { 200.0 });
+        ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+        show_speed(&app, speed, crate::player::SPEEDS[speed]);
+        app.set_duration(duration);
+        app.set_position(20.0);
+        draw(16);
+        draw(600);
+        app.set_position(20.0 + 0.25 * app.get_playback_speed());
+        draw(16);
+        assert_eq!(draw(50), animated, "{duration} {speed} {hover}");
+    }
+    ui.hide().unwrap();
+}
+
+#[test]
 fn offline_controls_are_visible_before_any_network_or_login() {
     i_slint_backend_testing::init_no_event_loop();
     let ui = AppWindow::new().unwrap();
