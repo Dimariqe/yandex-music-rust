@@ -60,6 +60,7 @@ export component FolderDialog inherits Rectangle {
 
 component DownloadRow inherits Rectangle {
     in property <TrackItem> item;
+    callback pick(string);
     in property <int> index;
     in property <bool> current: App.has-track && item.id == App.track-id;
     property <bool> hot: area.has-hover || folder.has-hover || next.has-hover;
@@ -71,10 +72,10 @@ component DownloadRow inherits Rectangle {
     background: hot || current ? Theme.controls-color-secondary-default-disabled : transparent;
     accessible-role: button;
     accessible-label: item.artists + " — " + item.title + " " + item.version + " " + item.local-format;
-    accessible-action-default => { App.download-pick(index, "play"); }
+    accessible-action-default => { root.pick("play"); }
     area := TouchArea {
         mouse-cursor: pointer;
-        clicked => { App.download-pick(root.index, "play"); }
+        clicked => { root.pick("play"); }
         pointer-event(e) => {
             if e.button == PointerEventButton.right && e.kind == PointerEventKind.up {
                 App.download-menu(root.index, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
@@ -151,9 +152,9 @@ component DownloadRow inherits Rectangle {
         accessible-role: button;
         accessible-enabled: self.enabled;
         accessible-label: T.t("Играть следующим");
-        accessible-action-default => { if self.enabled { App.download-pick(root.index, "next"); } }
+        accessible-action-default => { if self.enabled { root.pick("next"); } }
         mouse-cursor: pointer;
-        clicked => { App.download-pick(root.index, "next"); }
+        clicked => { root.pick("next"); }
         if root.hot && next.enabled: Rectangle {
             border-radius: 18px;
             background: next.has-hover ? Theme.controls-color-secondary-default-hovered : Theme.controls-color-secondary-default-enabled;
@@ -170,8 +171,8 @@ component DownloadRow inherits Rectangle {
         mouse-cursor: pointer;
         accessible-role: button;
         accessible-label: T.t("Открыть папку трека");
-        accessible-action-default => { App.download-pick(root.index, "folder"); }
-        clicked => { App.download-pick(root.index, "folder"); }
+        accessible-action-default => { root.pick("folder"); }
+        clicked => { root.pick("folder"); }
         if root.hot: Rectangle {
             border-radius: 18px;
             background: folder.has-hover ? Theme.controls-color-secondary-default-hovered : Theme.controls-color-secondary-default-enabled;
@@ -239,7 +240,7 @@ export component DownloadsPage inherits Rectangle {
         if !root.empty: PillButton {
             primary: true; icon: Icons.play-small; has-icon: true;
             text: T.t("Слушать");
-            clicked => { App.download-pick(0, "all"); }
+            clicked => { input.clear-focus(); App.download-pick(0, "all"); }
         }
         if !root.empty || App.download-query != "": PillButton {
             text: App.download-order == 0 ? T.t("Сначала новые") : App.download-order == 1 ? T.t("По исполнителю") : T.t("По папкам");
@@ -267,8 +268,8 @@ export component DownloadsPage inherits Rectangle {
                 font-size: Theme.font-size-label-m;
                 vertical-alignment: center;
                 edited => { App.download-action("filter"); }
-                accepted => { App.download-action("search"); }
-                escape => { App.download-query = ""; App.download-action("search"); }
+                accepted => { self.clear-focus(); App.download-action("search"); }
+                escape => { self.clear-focus(); App.download-query = ""; App.download-action("search"); }
             }
             if App.download-query != "": clear := TouchArea {
                 x: parent.width - 38px; width: 38px;
@@ -280,7 +281,7 @@ export component DownloadsPage inherits Rectangle {
                 clicked => { App.download-query = ""; App.download-action("search"); input.focus(); }
             }
         }
-        PillButton { text: T.t("Найти"); clicked => { App.download-action("search"); } }
+        PillButton { text: T.t("Найти"); clicked => { input.clear-focus(); App.download-action("search"); } }
     }
     if root.status: HorizontalLayout {
         x: root.pad; y: 150px; height: 40px; width: parent.width - 2 * root.pad; spacing: 8px;
@@ -340,18 +341,56 @@ export component DownloadsPage inherits Rectangle {
         content-y <=> App.download-offset;
         content-height: max(self.height, App.downloads.length * 56px);
         changed content-height => { self.content-y = clamp(self.content-y, self.height - self.content-height, 0px); }
-        changed height => { self.content-y = clamp(self.content-y, self.height - self.content-height, 0px); }
+        changed height => {
+            App.download-viewport = self.height;
+            self.content-y = clamp(self.content-y, self.height - self.content-height, 0px);
+        }
         property <int> first: max(0, floor(-self.content-y / 56px));
         property <int> count: max(0, min(App.downloads.length - first, ceil(self.height / 56px) + 2));
+        property <int> version: root.revision;
+        function update-range() {
+            App.visible-downloads(self.first, self.first + self.count);
+        }
+        init => { App.download-viewport = self.height; self.update-range(); }
+        changed first => { self.update-range(); }
+        changed count => { self.update-range(); }
+        changed version => { self.update-range(); }
         for k in count: DownloadRow {
             index: rows.first + k;
             width: rows.width;
             y: self.index * 56px;
             item: App.downloads[self.index];
-            property <int> version: root.revision;
-            init => { App.download-cover(self.index); }
-            changed index => { App.download-cover(self.index); }
-            changed version => { App.download-cover(self.index); }
+            pick(action) => { input.clear-focus(); App.download-pick(self.index, action); }
+        }
+    }
+    if rows.height > 32px && rows.content-height > rows.height: scroll := TouchArea {
+        width: 16px; height: rows.height;
+        x: parent.width - self.width; y: rows.y;
+        property <length> thumb: max(32px, self.height * (rows.height / rows.content-height));
+        property <length> travel: self.height - self.thumb;
+        property <length> offset: self.travel * clamp(-rows.content-y / max(1px, rows.content-height - rows.height), 0, 1);
+        property <length> grab;
+        function slide() {
+            if self.travel > 0px {
+                rows.content-y = (rows.height - rows.content-height) * clamp((self.mouse-y - self.grab) / self.travel, 0, 1);
+            }
+        }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                input.clear-focus();
+                self.grab = self.mouse-y >= self.offset && self.mouse-y <= self.offset + self.thumb
+                    ? self.mouse-y - self.offset : self.thumb / 2;
+                self.slide();
+            }
+        }
+        moved => { if self.pressed { self.slide(); } }
+        Rectangle {
+            width: parent.has-hover || parent.pressed ? 8px : 5px;
+            height: parent.thumb;
+            y: parent.offset;
+            border-radius: 4px;
+            background: parent.has-hover || parent.pressed
+                ? Theme.controls-color-primary-text-enabled : Theme.controls-color-secondary-on-default-disabled;
         }
     }
 }

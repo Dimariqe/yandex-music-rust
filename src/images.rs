@@ -26,7 +26,20 @@ struct Request {
 }
 
 type Queue = Arc<(Mutex<Vec<Request>>, Condvar)>;
-type Waiter = (bool, Box<dyn FnOnce(&Image)>);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Recipient {
+    Persistent,
+    Page,
+    Download(usize),
+}
+
+impl Recipient {
+    fn for_page(cancellable: bool) -> Self {
+        if cancellable { Self::Page } else { Self::Persistent }
+    }
+}
+
+type Waiter = (Recipient, Box<dyn FnOnce(&Image)>);
 
 #[derive(Default)]
 struct Group {
@@ -218,6 +231,14 @@ impl Images {
     }
 
     pub fn track(&self, track: &crate::api::Track, px: u32, cancellable: bool, f: impl FnOnce(&Image) + 'static) {
+        self.track_for(track, px, Recipient::for_page(cancellable), f);
+    }
+
+    pub fn download_row(&self, track: &crate::api::Track, px: u32, row: usize, f: impl FnOnce(&Image) + 'static) {
+        self.track_for(track, px, Recipient::Download(row), f);
+    }
+
+    fn track_for(&self, track: &crate::api::Track, px: u32, recipient: Recipient, f: impl FnOnce(&Image) + 'static) {
         if let Some(path) = track.local.as_ref() {
             let files = self.inner.borrow().files;
             let Some(file) = self.inner.borrow().covers.for_track(track) else { return };
@@ -227,18 +248,18 @@ impl Images {
                 format!("disk:{files}:{}", track.id)
             };
             if !self.inner.borrow().missing.contains(&key) {
-                self.enqueue(&key, px, cancellable, Some(file), f);
+                self.enqueue(&key, px, recipient, Some(file), f);
             }
         } else if let Some(url) = track.cover_url(px) {
-            self.request(&url, px, cancellable, f);
+            self.enqueue(&url, px, recipient, None, f);
         }
     }
 
     fn request(&self, url: &str, px: u32, cancellable: bool, f: impl FnOnce(&Image) + 'static) {
-        self.enqueue(url, px, cancellable, None, f);
+        self.enqueue(url, px, Recipient::for_page(cancellable), None, f);
     }
 
-    fn enqueue(&self, url: &str, px: u32, cancellable: bool, file: Option<Artwork>, f: impl FnOnce(&Image) + 'static) {
+    fn enqueue(&self, url: &str, px: u32, recipient: Recipient, file: Option<Artwork>, f: impl FnOnce(&Image) + 'static) {
         if url.trim_start_matches("https://").is_empty() {
             return;
         }
@@ -257,7 +278,8 @@ impl Images {
         }
         let group = inner.waiting.entry(key.clone()).or_default();
         let first = group.callbacks.is_empty();
-        group.callbacks.push((cancellable, Box::new(f)));
+        let cancellable = recipient != Recipient::Persistent;
+        group.callbacks.push((recipient, Box::new(f)));
         let load = group.load.clone();
         drop(inner);
         let (lock,cv)=&*self.queue;
@@ -280,8 +302,19 @@ impl Images {
     }
 
     pub fn cancel_pending(&self) {
+        self.retain(|recipient| recipient == Recipient::Persistent);
+    }
+
+    pub fn keep_downloads(&self, visible: std::ops::Range<usize>) {
+        self.retain(|recipient| match recipient {
+            Recipient::Download(row) => visible.contains(&row),
+            _ => true,
+        });
+    }
+
+    fn retain(&self, keep: impl Fn(Recipient) -> bool) {
         self.inner.borrow_mut().waiting.retain(|_, group| {
-            group.callbacks.retain(|(cancel, _)| !cancel);
+            group.callbacks.retain(|&(recipient, _)| keep(recipient));
             if group.callbacks.is_empty() {
                 group.load.cancel();
                 return false;
@@ -442,6 +475,33 @@ fn simultaneous_sizes_share_only_live_decoded_pixels() {
     assert!(released.upgrade().is_none());
     assert!(Pixels::reserve(MAX_PIXELS + 1).is_none());
     assert!(Pixels::reserve(0).is_none());
+}
+
+#[test]
+fn scrolling_keeps_only_visible_download_rows_without_interrupting_the_player() {
+    let images = Images { inner: Default::default(), queue: Default::default(), lite: Default::default() };
+    let track = |i| crate::api::Track::on_device(format!("library/{i}.mp3").into(), format!("Track {i}"), "Artist".into());
+    let pending = Rc::new(RefCell::new(Vec::new()));
+    let player = pending.clone();
+    images.track(&track(0), 40, false, move |_| player.borrow_mut().push(0));
+    for first in (0..4000).step_by(8) {
+        for row in first..first + 8 {
+            let out = pending.clone();
+            images.download_row(&track(row % 10), 40, row, move |_| out.borrow_mut().push(row));
+        }
+        images.keep_downloads(first..first + 8);
+        let inner = images.inner.borrow();
+        assert_eq!(inner.waiting.values().map(|g| g.callbacks.len()).sum::<usize>(), 9);
+        assert!(images.queue.0.lock().unwrap().len() <= 9);
+    }
+    let queue = std::mem::take(&mut *images.queue.0.lock().unwrap());
+    for r in queue {
+        r.finish(&images, Some(SharedPixelBuffer::new(40, 40)));
+    }
+    let mut seen = pending.take();
+    seen.sort_unstable();
+    assert_eq!(seen, std::iter::once(0).chain(3992..4000).collect::<Vec<_>>());
+    assert!(images.inner.borrow().waiting.is_empty());
 }
 
 #[test]

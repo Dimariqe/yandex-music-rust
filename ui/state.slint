@@ -207,6 +207,7 @@ export global App {
     in property <int> download-order;
     in property <int> download-revision;
     in-out property <length> download-offset;
+    in-out property <length> download-viewport;
     in-out property <bool> folder-open;
     in-out property <string> folder-path;
     in-out property <string> folder-error;
@@ -215,7 +216,7 @@ export global App {
     callback download-action(string);
     callback download-pick(int, string);
     callback download-menu(int, length, length);
-    callback download-cover(int);
+    callback visible-downloads(int, int);
     in property <bool> transfer-active;
     in property <float> transfer-progress;
     in property <string> transfer-retry;

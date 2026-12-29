@@ -62,6 +62,7 @@ impl Shortcuts {
                 KeyN | KeyP => 350,
                 KeyL | KeyJ | ArrowRight | ArrowLeft => 120,
                 ArrowUp | ArrowDown => 65,
+                PageUp | PageDown => 100,
                 _ => return true,
             };
             if now.duration_since(at) < Duration::from_millis(interval) {
@@ -71,6 +72,25 @@ impl Shortcuts {
         let track = app.get_has_track();
         let remote = track && !app.get_local_track() && !app.get_logged_out();
         match code {
+            Home | End | PageUp | PageDown
+                if app.get_page() == Page::Downloads && !app.get_mini() && !app.get_fullscreen() =>
+            {
+                use slint::Model;
+                let visible = app.get_download_viewport();
+                let bottom = visible - app.get_downloads().row_count() as f32 * 56.0;
+                if visible <= 0.0 || bottom >= 0.0 {
+                    self.last.set(None);
+                    return false;
+                }
+                let step = (visible / 56.0).floor().max(1.0) * 56.0;
+                let offset = match code {
+                    Home => 0.0,
+                    End => bottom,
+                    PageUp => app.get_download_offset() + step,
+                    _ => app.get_download_offset() - step,
+                };
+                app.set_download_offset(offset.clamp(bottom, 0.0));
+            }
             KeyK => app.invoke_play_pause(),
             KeyN if track => app.invoke_next(),
             KeyP if track && app.get_can_prev() => app.invoke_prev(),

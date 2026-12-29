@@ -506,6 +506,135 @@ fn offline_folder_editor_selects_the_old_path_and_cancels_without_changes() {
 }
 
 #[test]
+fn download_scrollbar_and_navigation_keys_reach_the_last_row_without_triggering_playback() {
+    use winit::keyboard::{KeyCode::*, PhysicalKey};
+    i_slint_backend_testing::init_no_event_loop();
+    for (mac, win, offline) in [(true, false, false), (false, true, true), (false, false, false)] {
+        let ui = AppWindow::new().unwrap();
+        let app = ui.global::<App>();
+        app.set_motion(false);
+        app.set_macos(mac);
+        app.set_windows(win);
+        app.set_logged_out(offline);
+        app.set_page(Page::Downloads);
+        app.set_downloads(ModelRc::from(Rc::new(VecModel::from(vec![TrackItem::default(); 720]))));
+        let clicked = Rc::new(RefCell::new(Vec::new()));
+        let target = clicked.clone();
+        app.on_download_pick(move |i, action| target.borrow_mut().push((i, action.to_string())));
+        let rows = Rc::new(std::cell::Cell::new((0, 0)));
+        let visible = rows.clone();
+        app.on_visible_downloads(move |first, last| visible.set((first, last)));
+        ui.window().set_size(slint::LogicalSize::new(960.0, 640.0));
+        ui.show().unwrap();
+        let frame = || {
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(150));
+            slint::platform::update_timers_and_animations();
+        };
+        frame();
+        let keys = shortcuts::Shortcuts::default();
+        let key = |k| keys.pressed(&ui, PhysicalKey::Code(k), false);
+        assert!(key(PageDown));
+        frame();
+        assert!(app.get_download_offset() <= -56.0 && rows.get().0 > 0);
+        assert!(key(PageUp));
+        frame();
+        assert_eq!(app.get_download_offset(), 0.0);
+        assert!(key(End));
+        frame();
+        let bottom = app.get_download_offset();
+        assert!(bottom < -39000.0 && rows.get().1 == 720);
+        assert!(key(Home));
+        frame();
+        let top = if mac { 166.0 } else { 186.0 };
+        let button = PointerEventButton::Left;
+        let point = |y| slint::LogicalPosition::new(940.0, y);
+        let drag = |from, to| {
+            let position = point(from);
+            ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+            ui.window().dispatch_event(WindowEvent::PointerPressed { button, position });
+            let position = point(to);
+            ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+            ui.window().dispatch_event(WindowEvent::PointerReleased { button, position });
+            frame();
+        };
+        drag(top + 6.0, 550.0);
+        assert_eq!(app.get_download_offset(), bottom);
+        assert_eq!(rows.get().1, 720);
+        assert!(clicked.take().is_empty());
+        let position = slint::LogicalPosition::new(421.0, top + app.get_download_viewport() - 13.0);
+        ui.window().dispatch_event(WindowEvent::PointerPressed { button, position });
+        ui.window().dispatch_event(WindowEvent::PointerReleased { button, position });
+        assert_eq!(clicked.take(), [(719, "play".into())]);
+        drag(top + 165.0, top + 165.0);
+        assert!(bottom + 56.0 < app.get_download_offset() && app.get_download_offset() < -56.0);
+        app.set_fullscreen(true);
+        assert!(!key(Home));
+        app.set_fullscreen(false);
+        app.set_mini(true);
+        assert!(!key(End));
+        app.set_mini(false);
+        app.set_downloads(ModelRc::from(Rc::new(VecModel::from(vec![TrackItem::default()]))));
+        frame();
+        assert_eq!(app.get_download_offset(), 0.0);
+        assert!(!key(PageDown));
+        ui.hide().unwrap();
+    }
+}
+
+#[test]
+fn download_search_releases_playback_shortcuts_after_selection_or_escape() {
+    use slint::platform::Key;
+    use winit::keyboard::{KeyCode, PhysicalKey};
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = AppWindow::new().unwrap();
+    let app = ui.global::<App>();
+    app.set_macos(false);
+    app.set_windows(true);
+    app.set_motion(false);
+    app.set_logged_out(true);
+    app.set_page(Page::Downloads);
+    app.set_downloads(ModelRc::from(Rc::new(VecModel::from(vec![TrackItem::default(); 20]))));
+    let plays = Rc::new(std::cell::Cell::new(0));
+    let count = plays.clone();
+    app.on_download_pick(move |_, a| if a == "play" || a == "all" { count.set(count.get() + 1); });
+    ui.window().set_size(slint::LogicalSize::new(960.0, 640.0));
+    ui.show().unwrap();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(1));
+    slint::platform::update_timers_and_animations();
+    let keys = shortcuts::Shortcuts::default();
+    let pause = || keys.pressed(&ui, PhysicalKey::Code(KeyCode::KeyK), false);
+    let click = |x, y| {
+        let position = slint::LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+        ui.window().dispatch_event(WindowEvent::PointerPressed { button, position });
+        ui.window().dispatch_event(WindowEvent::PointerReleased { button, position });
+        slint::platform::update_timers_and_animations();
+    };
+    let mut available = Vec::new();
+    for target in [0, 1, 2, 3] {
+        click(490.0, 150.0);
+        assert!(ui.get_editing_text() && !pause());
+        let send = |text: SharedString| {
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+        };
+        send("л".into());
+        match target {
+            0 => click(405.0, 214.0),
+            1 => click(72.0, 152.0),
+            2 => send(Key::Escape.into()),
+            _ => send(Key::Return.into()),
+        }
+        slint::platform::update_timers_and_animations();
+        available.push(pause());
+    }
+    assert_eq!(plays.get(), 2);
+    assert_eq!(available, [true; 4]);
+    ui.hide().unwrap();
+}
+
+#[test]
 fn offline_library_accepts_clicks_above_login_on_desktop() {
     i_slint_backend_testing::init_no_event_loop();
     for (mac, win) in [(true, false), (false, true), (false, false)] {

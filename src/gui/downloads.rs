@@ -7,6 +7,7 @@ use std::path::PathBuf;
 pub(super) struct State {
     catalog: Arc<Catalog>,
     view: TrackSequence,
+    visible: std::ops::Range<usize>,
     stop: Arc<AtomicBool>,
     revision: Arc<std::sync::atomic::AtomicU64>,
     requested: Option<u64>,
@@ -41,6 +42,7 @@ impl State {
         };
         self.filters = Some(filters);
         self.view = tracks.clone();
+        self.visible = 0..0;
         let play = self.requested.take().filter(|_| !tracks.is_empty());
         Some((offset, play))
     }
@@ -136,7 +138,7 @@ pub(super) fn bind(app: &App<'_>) {
     app.on_accept_folder(|| with_ctx(|c| c.accept_folder()));
     app.on_download_action(|action| with_ctx(|c| c.download_action(&action)));
     app.on_download_pick(|i, action| with_ctx(|c| c.download_pick(i, &action)));
-    app.on_download_cover(|i| with_ctx(|c| c.download_cover(i)));
+    app.on_visible_downloads(|first, last| with_ctx(|c| c.visible_downloads(first, last)));
     app.on_download_menu(|i, x, y| {
         with_ctx(|c| {
             let Some(track) = c.st.borrow().downloads.view.get(i as usize).cloned() else { return };
@@ -203,6 +205,8 @@ impl Ctx {
             d.catalog = Default::default();
         }
         d.view = Default::default();
+        d.visible = 0..0;
+        self.images.keep_downloads(0..0);
         d.filters = None;
         d.next_check = None;
         drop(st);
@@ -380,6 +384,7 @@ impl Ctx {
         };
         let label = summary(&d.catalog, tracks.len());
         drop(st);
+        self.images.keep_downloads(0..0);
         let rows = Rc::new(TrackRows::new(self.player.clone()));
         rows.replace_sequence(tracks);
         app.set_download_summary(label.into());
@@ -391,8 +396,25 @@ impl Ctx {
         }
     }
 
-    fn download_cover(&self, i: i32) {
-        let Ok(i) = usize::try_from(i) else { return };
+    fn visible_downloads(&self, first: i32, last: i32) {
+        let (old, visible) = {
+            let mut st = self.st.borrow_mut();
+            let d = &mut st.downloads;
+            let start = (first.max(0) as usize).min(d.view.len());
+            let end = (last.max(0) as usize).clamp(start, d.view.len());
+            let range = start..end;
+            if d.visible == range {
+                return;
+            }
+            (std::mem::replace(&mut d.visible, range.clone()), range)
+        };
+        for i in visible.clone().filter(|i| !old.contains(i)) {
+            self.download_cover(i);
+        }
+        self.images.keep_downloads(visible);
+    }
+
+    fn download_cover(&self, i: usize) {
         let track = self.st.borrow().downloads.view.get(i).cloned();
         let Some(t) = track else { return };
         let ui = self.ui();
@@ -406,7 +428,7 @@ impl Ctx {
         let id = t.id.clone();
         let version = ui.global::<App>().get_download_revision();
         self.images
-            .track(&t, self.size_for(40.0), true, move |img| {
+            .download_row(&t, self.size_for(40.0), i, move |img| {
                 with_ctx(|c| {
                     let ui = c.ui();
                     let app = ui.global::<App>();
