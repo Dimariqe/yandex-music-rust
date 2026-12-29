@@ -443,6 +443,7 @@ export global App {
     in property <[CardItem]> search-history;
     in property <bool> searching;
     in property <bool> results-loading;
+    in property <bool> results-failed;
     in property <[TrackItem]> sr-tracks;
     in property <[CardItem]> sr-artists;
     in property <[CardItem]> sr-albums;
@@ -606,6 +607,7 @@ export global App {
     callback seek-lyric(int);
 
     callback search-edited(string);
+    callback search-submitted(string);
     callback open-suggest(int);
     callback concert-search(string);
     callback concert-select(string);

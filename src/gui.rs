@@ -70,6 +70,11 @@ fn sync_rows<T: Clone + 'static>(model: &ModelRc<T>, likes: &std::collections::H
     }
 }
 
+struct GridPage {
+    title: String,
+    cards: Option<Rc<[Card]>>,
+}
+
 struct State {
     cfg: Config,
     dark: bool,
@@ -81,7 +86,7 @@ struct State {
     liked_playlists: std::collections::HashSet<String>,
     /// «Смотреть всё»: ключ страницы, её вкладки и выбранная вкладка.
     grid_key: Option<String>,
-    grid_titles: HashMap<String, String>,
+    grids: HashMap<String, GridPage>,
     grid: Vec<(String, Rc<[Card]>)>,
     tiles: Option<Rc<card_tiles::Tiles>>,
     grid_tab: usize,
@@ -708,8 +713,9 @@ impl Ctx {
         let ui = self.ui();
         let app = ui.global::<App>();
         let from = app.get_page();
+        let key = key.or_else(|| (page == Page::Search).then(|| app.get_search_text().to_string()));
         if let Some(net) = self.st.borrow().net.clone() {
-            if let Some(k) = key.as_deref() { net.retry_failed(k); }
+            if let Some(k) = key.as_deref().filter(|_| matches!(page, Page::List | Page::Artist)) { net.retry_failed(k); }
             match page {
                 Page::Collection => net.retry_failed("collection"),
                 Page::Search => net.retry_failed("search-landing"),
@@ -726,6 +732,11 @@ impl Ctx {
                 }
             }
             st.forward.clear();
+            let State { grids, history, .. } = &mut *st;
+            grids.retain(|name, _| {
+                (page == Page::Grid && key.as_ref() == Some(name))
+                    || history.iter().any(|(page, key)| *page == Page::Grid && key.as_ref() == Some(name))
+            });
         }
         if page != Page::List {
             self.images.cancel_pending();
@@ -769,8 +780,8 @@ impl Ctx {
             Page::Downloads => self.refresh_downloads(),
             Page::Settings => app.set_catalog_count(crate::anticensor::count() as i32),
             Page::Search => {
-                self.refresh_search();
-                self.refresh_results();
+                if let Some(text) = key { app.set_search_text(text.into()); }
+                self.search(&app.get_search_text(), false);
             }
             Page::Artist => {
                 if let Some(k) = key {
@@ -812,7 +823,8 @@ impl Ctx {
         let ui = self.ui();
         let app = ui.global::<App>();
         let Some(key) = self.st.borrow().grid_key.clone() else { return };
-        let title = self.st.borrow().grid_titles.get(&key).cloned().unwrap_or_default();
+        let (title, preview) = self.st.borrow().grids.get(&key)
+            .map(|page| (page.title.clone(), page.cards.clone())).unwrap_or_default();
         app.set_grid_title(title.into());
         app.set_grid_tabs(ModelRc::default());
         app.set_grid_cards(ModelRc::default());
@@ -823,8 +835,12 @@ impl Ctx {
             st.tiles = None;
             st.grid_tab = 0;
         }
+        if let Some(cards) = preview {
+            self.st.borrow_mut().grid.push((String::new(), cards));
+            self.show_grid_tab();
+            return;
+        }
         let Some(net) = self.st.borrow().net.clone() else { return };
-        let cached = self.st.borrow().cards.get(key.split(':').next().unwrap_or("")).cloned().unwrap_or_default();
         crate::net::background(move || {
             let (block, arg) = key.split_once(':').unwrap_or((key.as_str(), ""));
             let one = |r: Result<Vec<Card>, String>| r.map(|c| vec![(String::new(), c)]);
@@ -835,7 +851,7 @@ impl Ctx {
                 "ar-albums" => one(net.api.artist_albums(arg, "direct-albums", "rating")),
                 "ar-compilations" => one(net.api.artist_albums(arg, "also-albums", "rating")),
                 "ar-similar" => one(net.api.similar_artists(arg)),
-                _ => Ok(vec![(String::new(), cached)]),
+                _ => return,
             };
             let _ = slint::invoke_from_event_loop(move || {
                 with_ctx(|c| {
@@ -977,7 +993,7 @@ impl Ctx {
         let Some(uri) = uri else { return };
         let size = self.size_for(css);
         let weak = Rc::downgrade(model);
-        self.images.get(&crate::api::pic(uri, size), size, move |img| {
+        self.images.for_model(model, &crate::api::pic(uri, size), size, move |img| {
             let Some(m) = weak.upgrade() else { return };
             if let Some(mut row) = m.row_data(i) {
                 set(&mut row, img.clone());
@@ -2064,97 +2080,28 @@ fn show_speed(app: &App<'_>, index: usize, speed: f32) {
     app.set_rate_label(format!("{speed}×").into());
 }
 
-pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformError> {
-    let saved_login = cfg.has_saved_login().then(|| cfg.clone());
-    crate::api::set_lang(&cfg.lang);
-    crate::i18n::set_lang(&cfg.lang);
-    let dark = match cfg.theme.as_str() {
-        "dark" => true,
-        "light" => false,
-        _ => system_dark(),
-    };
-    #[cfg(windows)]
-    crate::assets::ensure_windows_fallback();
-    let ui = AppWindow::new()?;
-    if cfg.start_star_prompt(crate::config::now_secs()) {
-        cfg.save();
-    }
-    ui.global::<Theme>().set_macos(cfg!(target_os = "macos"));
-    ui.global::<Theme>().set_dark(true);
-    let lite = cfg.mode == "lite";
-    apply_mode(&ui, lite);
-    load_assets(&ui);
-    load_id_icons(&ui);
-    crate::update::ENABLED.store(cfg.check_updates, Ordering::Relaxed);
-    start_updates(&ui);
-
-    crate::api::ALLOW_EXPLICIT.store(cfg.allow_explicit, Ordering::Relaxed);
-    let player = Player::spawn(notifier());
-    player.send(Cmd::Volume(cfg.volume));
-
+fn context(
+    ui: &AppWindow,
+    player: &Player,
+    images: Images,
+    discord: Arc<crate::discord::Discord>,
+    cfg: Config,
+    dark: bool,
+    lite: bool,
+) -> Rc<Ctx> {
     let tracks = Rc::new(TrackRows::new(player.clone()));
-    let app = ui.global::<App>();
-    app.set_tracks(ModelRc::from(tracks.clone()));
-    app.set_version(env!("CARGO_PKG_VERSION").into());
-    app.set_app_name(env!("APP_NAME").into());
-    app.set_theme_mode(cfg.theme.clone().into());
-    app.set_lang(cfg.lang.clone().into());
-    ui.global::<T>().set_lang(cfg.lang.clone().into());
-    ui.global::<T>().on_tr(|s: SharedString| SharedString::from(crate::i18n::tr(s.as_str())));
-    app.set_nav_collapsed(cfg.navbar_collapsed);
-    app.set_logged_out(true);
-    app.set_restoring_login(saved_login.is_some());
-
-    let discord = crate::discord::Discord::spawn(
-        player.clone(),
-        crate::discord::DiscordCfg { enabled: cfg.discord_enabled, app_id: cfg.discord_app_id.clone() },
-    );
-    app.set_discord_on(cfg.discord_enabled);
-    app.set_autostart(sys::autostart_enabled());
-    app.set_close_to_tray(cfg.close_to_tray);
-    show_update_settings(&app, &cfg);
-    app.set_allow_explicit(cfg.allow_explicit);
-    show_playback_rules(&app, &cfg.playback_rules);
-    player.send(Cmd::Rules(cfg.playback_rules.clone()));
-    app.set_crossfade(cfg.crossfade);
-    app.set_advanced_automix(cfg.advanced_automix);
-    crate::crossfade::models::restore(cfg.crossfade && cfg.advanced_automix);
-    crate::anticensor::set_enabled(cfg.anticensor);
-    app.set_anticensor(cfg.anticensor);
-    player.send(Cmd::Anticensor(cfg.anticensor));
-    app.set_crossfade_seconds(cfg.crossfade_seconds.clamp(1, 24) as i32);
-    player.send(Cmd::Crossfade(if cfg.crossfade { cfg.crossfade_seconds.clamp(1, 24) } else { 0 }));
-    app.set_windows(cfg!(windows));
-    app.set_macos(cfg!(target_os = "macos"));
-    app.set_translations(crate::i18n::available());
-    app.set_download_dir(music_dir(&cfg).display().to_string().into());
-    app.set_download_flac(cfg.download_flac);
-    app.set_hidden_blocks(landing_ui::hidden_titles(&cfg).into());
-    let places = Rc::new(Places::default());
-    places.mini.set(cfg.mini_pos.map(|[x, y]| slint::PhysicalPosition::new(x, y)));
-    if let Some([w, h]) = cfg.window_size {
-        let size = slint::PhysicalSize::new(w, h);
-        places.restored.set(Some(size));
-        ui.window().set_size(size);
-    }
-    if let Some([x, y]) = cfg.window_pos {
-        ui.window().set_position(slint::PhysicalPosition::new(x, y));
-    }
-    if cfg.window_maximized {
-        ui.window().set_maximized(true);
-        app.set_maximized(true);
-    }
+    ui.global::<App>().set_tracks(ModelRc::from(tracks.clone()));
     let ctx = Rc::new(Ctx {
         ui: ui.as_weak(),
         lite: Cell::new(lite),
         player: player.clone(),
         discord,
-        images: Images::new(lite),
+        images,
         lyric_tick: Timer::default(),
         volume_save: Timer::default(),
         eq_save: Timer::default(),
         #[cfg(any(windows, target_os = "macos"))]
-        wave_visual: wave_visual::WaveVisual::attach(&ui, player.eq.spectrum.clone()),
+        wave_visual: wave_visual::WaveVisual::attach(ui, player.eq.spectrum.clone()),
         #[cfg(target_os = "macos")]
         window_occluded: Cell::new(false),
         tracks,
@@ -2167,7 +2114,7 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
             liked_albums: Default::default(),
             liked_playlists: Default::default(),
             grid_key: None,
-            grid_titles: HashMap::new(),
+            grids: HashMap::new(),
             grid: Vec::new(),
             tiles: None,
             grid_tab: 0,
@@ -2230,6 +2177,88 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
         }),
     });
     CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
+    ctx
+}
+
+pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformError> {
+    let saved_login = cfg.has_saved_login().then(|| cfg.clone());
+    crate::api::set_lang(&cfg.lang);
+    crate::i18n::set_lang(&cfg.lang);
+    let dark = match cfg.theme.as_str() {
+        "dark" => true,
+        "light" => false,
+        _ => system_dark(),
+    };
+    #[cfg(windows)]
+    crate::assets::ensure_windows_fallback();
+    let ui = AppWindow::new()?;
+    if cfg.start_star_prompt(crate::config::now_secs()) {
+        cfg.save();
+    }
+    ui.global::<Theme>().set_macos(cfg!(target_os = "macos"));
+    ui.global::<Theme>().set_dark(true);
+    let lite = cfg.mode == "lite";
+    apply_mode(&ui, lite);
+    load_assets(&ui);
+    load_id_icons(&ui);
+    crate::update::ENABLED.store(cfg.check_updates, Ordering::Relaxed);
+    start_updates(&ui);
+
+    crate::api::ALLOW_EXPLICIT.store(cfg.allow_explicit, Ordering::Relaxed);
+    let player = Player::spawn(notifier());
+    player.send(Cmd::Volume(cfg.volume));
+
+    let app = ui.global::<App>();
+    app.set_version(env!("CARGO_PKG_VERSION").into());
+    app.set_app_name(env!("APP_NAME").into());
+    app.set_theme_mode(cfg.theme.clone().into());
+    app.set_lang(cfg.lang.clone().into());
+    ui.global::<T>().set_lang(cfg.lang.clone().into());
+    ui.global::<T>().on_tr(|s: SharedString| SharedString::from(crate::i18n::tr(s.as_str())));
+    app.set_nav_collapsed(cfg.navbar_collapsed);
+    app.set_logged_out(true);
+    app.set_restoring_login(saved_login.is_some());
+
+    let discord = crate::discord::Discord::spawn(
+        player.clone(),
+        crate::discord::DiscordCfg { enabled: cfg.discord_enabled, app_id: cfg.discord_app_id.clone() },
+    );
+    app.set_discord_on(cfg.discord_enabled);
+    app.set_autostart(sys::autostart_enabled());
+    app.set_close_to_tray(cfg.close_to_tray);
+    show_update_settings(&app, &cfg);
+    app.set_allow_explicit(cfg.allow_explicit);
+    show_playback_rules(&app, &cfg.playback_rules);
+    player.send(Cmd::Rules(cfg.playback_rules.clone()));
+    app.set_crossfade(cfg.crossfade);
+    app.set_advanced_automix(cfg.advanced_automix);
+    crate::crossfade::models::restore(cfg.crossfade && cfg.advanced_automix);
+    crate::anticensor::set_enabled(cfg.anticensor);
+    app.set_anticensor(cfg.anticensor);
+    player.send(Cmd::Anticensor(cfg.anticensor));
+    app.set_crossfade_seconds(cfg.crossfade_seconds.clamp(1, 24) as i32);
+    player.send(Cmd::Crossfade(if cfg.crossfade { cfg.crossfade_seconds.clamp(1, 24) } else { 0 }));
+    app.set_windows(cfg!(windows));
+    app.set_macos(cfg!(target_os = "macos"));
+    app.set_translations(crate::i18n::available());
+    app.set_download_dir(music_dir(&cfg).display().to_string().into());
+    app.set_download_flac(cfg.download_flac);
+    app.set_hidden_blocks(landing_ui::hidden_titles(&cfg).into());
+    let places = Rc::new(Places::default());
+    places.mini.set(cfg.mini_pos.map(|[x, y]| slint::PhysicalPosition::new(x, y)));
+    if let Some([w, h]) = cfg.window_size {
+        let size = slint::PhysicalSize::new(w, h);
+        places.restored.set(Some(size));
+        ui.window().set_size(size);
+    }
+    if let Some([x, y]) = cfg.window_pos {
+        ui.window().set_position(slint::PhysicalPosition::new(x, y));
+    }
+    if cfg.window_maximized {
+        ui.window().set_maximized(true);
+        app.set_maximized(true);
+    }
+    let ctx = context(&ui, &player, Images::new(lite), discord, cfg, dark, lite);
 
     app.on_play_pause(|| play_from_controls(true));
     let p = player.clone();
@@ -3177,7 +3206,7 @@ impl Ctx {
                     Err(e) => log(format!("выход: токен не отозван: {e}")),
                 });
             }
-            st.net = None;
+            if let Some(net) = st.net.take() { net.retain_searches(None, None); }
             st.pending_list = None;
             st.liked_artists.clear();
             st.liked_albums.clear();
@@ -3186,6 +3215,8 @@ impl Ctx {
             st.entity_changes.clear();
             st.wheel.clear();
             st.cards.clear();
+            st.grids.clear();
+            st.grid_key = None;
             st.tiles = None;
             st.grid.clear();
             st.coll_shown = None;
@@ -3219,6 +3250,7 @@ impl Ctx {
         app.set_login(SharedString::new());
         app.set_wheel(ModelRc::default());
         app.set_search_text(SharedString::new());
+        app.set_searching(false);
         app.set_menu_open(false);
         app.set_less_ai(false);
         AI_REVISION.fetch_add(1,Ordering::AcqRel);
@@ -3259,7 +3291,7 @@ impl Ctx {
         let px = self.size_for(40.0);
         for (i, t) in tracks.iter().enumerate() {
             let weak = Rc::downgrade(&model);
-            self.images.track(t, px, false, move |image| {
+            self.images.track_in(&model, t, px, move |image| {
                 let Some(rows) = weak.upgrade() else { return };
                 if let Some(mut item) = rows.row_data(i) {
                     item.cover = image.clone();
@@ -3275,13 +3307,7 @@ impl Ctx {
         match kind {
             "album" | "playlist" => self.navigate(Page::List, Some(target.to_string()), true),
             "artist" => self.navigate(Page::Artist, Some(target.to_string()), true),
-            "tag" => {
-                let ui = self.ui();
-                let app = ui.global::<App>();
-                app.set_search_text(title.into());
-                self.navigate(Page::Search, None, true);
-                self.search_now(title.to_string());
-            }
+            "tag" => self.navigate(Page::Search, Some(title.to_owned()), true),
             _ => {}
         }
     }
@@ -3318,6 +3344,7 @@ impl Ctx {
     fn refresh_search(self: &Rc<Self>) {
         let ui = self.ui();
         let app = ui.global::<App>();
+        if app.get_searching() { return; }
         let Some(net) = self.st.borrow().net.clone() else { return };
         self.refresh_search_suggestions(&net);
         match net.get("search-landing") {
@@ -3356,8 +3383,9 @@ impl Ctx {
                 for (i, t) in tracks.iter().enumerate() {
                     let Some(uri) = t.cover.as_deref() else { continue };
                     let size = self.size_for(40.0);
-                    let m = rows.clone();
-                    self.images.get(&crate::api::pic(uri, size), size, move |img| {
+                    let weak = Rc::downgrade(&rows);
+                    self.images.for_model(&rows, &crate::api::pic(uri, size), size, move |img| {
+                        let Some(m) = weak.upgrade() else { return };
                         if let Some(mut r) = m.row_data(i) {
                             r.item.cover = img.clone();
                             m.set_row_data(i, r);
@@ -3417,21 +3445,60 @@ impl Ctx {
         self.refresh_search_suggestions(&net);
     }
 
-    fn search_now(self: &Rc<Self>, text: String) {
+    fn clear_results(&self, app: &App) {
+        {
+            let mut st = self.st.borrow_mut();
+            st.search_timer = None;
+            st.results_key = None;
+            st.results_shown = None;
+            st.results.clear();
+            for block in ["sr-artists", "sr-albums", "sr-playlists"] {
+                st.cards.remove(block);
+            }
+        }
+        self.images.release_models(&[
+            app.get_sr_tracks().as_any(), app.get_sr_artists().as_any(),
+            app.get_sr_albums().as_any(), app.get_sr_playlists().as_any(),
+        ]);
+        app.set_sr_tracks(ModelRc::default());
+        app.set_sr_artists(ModelRc::default());
+        app.set_sr_albums(ModelRc::default());
+        app.set_sr_playlists(ModelRc::default());
+        app.set_results_failed(false);
+        app.set_results_loading(false);
+    }
+
+    fn search(self: &Rc<Self>, text: &str, delayed: bool) {
         let ui = self.ui();
         let app = ui.global::<App>();
-        self.st.borrow_mut().search_timer = None;
-        let text = text.trim().to_string();
+        let text = text.trim();
         app.set_searching(!text.is_empty());
-        if text.is_empty() {
-            self.st.borrow_mut().results_key = None;
+        if text.is_empty() || app.get_page() != Page::Search {
+            self.clear_results(&app);
+            self.retain_searches();
+            if app.get_page() == Page::Search { self.refresh_search(); }
             return;
         }
         let key = format!("search:all:{text}");
+        let same = self.st.borrow().results_key.as_ref() == Some(&key);
+        if same && !app.get_results_failed() && (delayed || self.st.borrow().search_timer.is_none()) {
+            return;
+        }
+        self.clear_results(&app);
+        app.set_results_loading(true);
         if let Some(net) = self.st.borrow().net.as_ref() { net.retry_failed(&key); }
         self.st.borrow_mut().results_key = Some(key);
-        self.st.borrow_mut().results_shown = None;
-        self.refresh_results();
+        self.retain_searches();
+        if delayed {
+            let timer = Timer::default();
+            timer.start(TimerMode::SingleShot, Duration::from_millis(350), || with_ctx(|ctx| {
+                ctx.st.borrow_mut().search_timer = None;
+                ctx.refresh_results();
+            }));
+            self.st.borrow_mut().search_timer = Some(timer);
+        } else {
+            self.refresh_results();
+        }
     }
 
     fn refresh_results(self: &Rc<Self>) {
@@ -3439,30 +3506,33 @@ impl Ctx {
         let app = ui.global::<App>();
         let (net, key) = {
             let st = self.st.borrow();
+            if app.get_page() != Page::Search || st.search_timer.is_some() { return; }
             (st.net.clone(), st.results_key.clone())
         };
         let (Some(net), Some(key)) = (net, key) else { return };
         match net.get(&key) {
             None => app.set_results_loading(true),
-            Some(Err(e)) => {
+            Some(Err(_)) => {
                 app.set_results_loading(false);
-                self.toast(format!("Поиск не удался: {e}"));
+                app.set_results_failed(true);
             }
             Some(Ok(data)) => {
                 app.set_results_loading(false);
+                app.set_results_failed(false);
                 if self.st.borrow().results_shown.as_ref().is_some_and(|d| Arc::ptr_eq(d, &data)) {
                     return;
                 }
                 self.st.borrow_mut().results_shown = Some(data.clone());
                 let Data::Search(s) = &*data else { return };
-                app.set_sr_tracks(self.track_model(&s.tracks));
+                let tracks = &s.tracks[..s.tracks.len().min(8)];
+                app.set_sr_tracks(self.track_model(tracks));
                 let artists: Vec<Card> = s.artists.iter().map(card_from_artist).collect();
                 let albums: Vec<Card> = s.albums.iter().map(card_from_album).collect();
                 let pls: Vec<Card> = s.playlists.iter().map(card_from_playlist).collect();
                 app.set_sr_artists(self.card_model("sr-artists", &artists, 186.0));
                 app.set_sr_albums(self.card_model("sr-albums", &albums, 186.0));
                 app.set_sr_playlists(self.card_model("sr-playlists", &pls, 186.0));
-                self.st.borrow_mut().results = s.tracks.clone();
+                self.st.borrow_mut().results = tracks.to_vec();
             }
         }
     }
@@ -4575,7 +4645,9 @@ impl Ctx {
         self.st.borrow_mut().queue_snapshot = Some((s.upcoming.clone(), s.source.clone()));
         let ui = self.ui();
         let app = ui.global::<App>();
+        let previous = app.get_queue();
         app.set_queue(self.track_model(&s.upcoming));
+        self.images.release_models(&[previous.as_any()]);
         let (header, title) = match &s.source {
             Source::Wave => (String::new(), "Моя волна".to_string()),
             Source::Seed { header, title, .. } => (header.clone(), title.clone()),
@@ -4678,6 +4750,7 @@ impl Ctx {
     fn here(&self) -> (Page, Option<String>) {
         let st = self.st.borrow();
         match self.ui().global::<App>().get_page() {
+            Page::Search => (Page::Search, Some(self.ui().global::<App>().get_search_text().to_string())),
             Page::Artist => (Page::Artist, st.artist_key.clone()),
             Page::List => (Page::List, st.list_key.clone()),
             Page::Grid => (Page::Grid, st.grid_key.clone()),
@@ -4729,13 +4802,13 @@ impl Ctx {
             }
             Page::Search => {
                 st.search_shown = None;
-                st.results_shown = None;
                 drop(st);
-                for f in [App::set_search_mixes, App::set_search_missed, App::set_search_newpl, App::set_search_history, App::set_sr_artists, App::set_sr_albums, App::set_sr_playlists] {
+                self.clear_results(&app);
+                self.retain_searches();
+                for f in [App::set_search_mixes, App::set_search_missed, App::set_search_newpl, App::set_search_history] {
                     f(&app, ModelRc::default());
                 }
                 app.set_search_chart(ModelRc::default());
-                app.set_sr_tracks(ModelRc::default());
             }
             Page::Collection => {
                 st.coll_shown = None;
@@ -4971,9 +5044,17 @@ fn register_extra(app: &App) {
             // Полки исполнителя запоминают его id: страница должна открываться и из истории.
             let key = match c.current_artist() {
                 Some((id, _)) if block.starts_with("ar-") => format!("{block}:{id}"),
+                _ if block.starts_with("sr-") => format!("{block}:{}", c.ui().global::<App>().get_search_text()),
                 _ => block.to_string(),
             };
-            c.st.borrow_mut().grid_titles.insert(key.clone(), title.to_string());
+            let cards = match block.as_str() {
+                "playlists" | "albums" | "ar-studio" | "ar-albums" | "ar-compilations" | "ar-similar" => None,
+                _ => {
+                    let Some(cards) = c.st.borrow().cards.get(block.as_str()).cloned() else { return };
+                    Some(cards.into())
+                }
+            };
+            c.st.borrow_mut().grids.insert(key.clone(), GridPage { title: title.to_string(), cards });
             c.navigate(Page::Grid, Some(key), true);
         })
     });
@@ -5108,18 +5189,8 @@ fn register_extra(app: &App) {
     app.on_lyrics_wheel(|| with_ctx(|c| c.lyrics_wheel()));
     app.on_lyrics_mouse(|| with_ctx(|c| c.lyrics_mouse()));
 
-    app.on_search_edited(|text| {
-        with_ctx(|c| {
-            let text = text.to_string();
-            if text.trim().is_empty() {
-                c.search_now(String::new());
-                return;
-            }
-            let t = Timer::default();
-            t.start(TimerMode::SingleShot, Duration::from_millis(350), move || with_ctx(|c| c.search_now(text.clone())));
-            c.st.borrow_mut().search_timer = Some(t);
-        })
-    });
+    app.on_search_edited(|text| with_ctx(|ctx| ctx.search(&text, true)));
+    app.on_search_submitted(|text| with_ctx(|ctx| ctx.search(&text, false)));
     app.on_reload_search_suggest(|| with_ctx(|c| c.reload_search_suggestions()));
     app.on_open_suggest(|i| {
         with_ctx(|c| {
@@ -5127,7 +5198,7 @@ fn register_extra(app: &App) {
             let app = ui.global::<App>();
             if let Some(s) = app.get_search_suggest().row_data(i.max(0) as usize) {
                 app.set_search_text(s.clone());
-                c.search_now(s.to_string());
+                c.search(&s, false);
             }
         })
     });

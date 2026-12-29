@@ -347,6 +347,8 @@ pub struct Account {
 
 #[derive(Clone)]
 pub struct Api {
+    #[cfg(test)]
+    server: Option<std::net::SocketAddr>,
     http: Client,
     token: String,
 }
@@ -1524,7 +1526,17 @@ impl Api {
             .gzip(true)
             .build()
             .expect("http client");
-        Api { http, token: token.trim().to_string() }
+        Api {
+            #[cfg(test)]
+            server: None,
+            http, token: token.trim().to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local(server: std::net::SocketAddr) -> Self {
+        assert!(server.ip().is_loopback());
+        Self { server: Some(server), ..Self::new("") }
     }
 
     /// Настройки аккаунта: `aiContentReductionEnabled` и прочее.
@@ -1555,6 +1567,13 @@ impl Api {
             path_or_url.to_string()
         } else {
             format!("{BASE}{path_or_url}")
+        };
+        #[cfg(test)]
+        let url = if let Some(server) = self.server {
+            assert!(path_or_url.starts_with('/'));
+            format!("http://{server}{path_or_url}")
+        } else {
+            url
         };
         let trusted = reqwest::Url::parse(&url).is_ok_and(|u| token_allowed(&u));
         let mut rb = self
@@ -2142,7 +2161,17 @@ impl Api {
     // ---------- каталог ----------
 
     pub fn search(&self, text: &str, kind: &str) -> Res<Search> {
-        let v = self.get("/search", &[("text", text), ("type", kind), ("page", "0"), ("nocorrect", "false")])?;
+        self.search_with(text, kind, None)
+    }
+
+    pub(crate) fn search_with(&self, text: &str, kind: &str, load: Option<&Load>) -> Res<Search> {
+        let request = self.req(Method::GET, "/search").query(&[("text", text), ("type", kind), ("page", "0"), ("nocorrect", "false")]);
+        let v = if let Some(load) = load {
+            let (status, body) = load.response_text(request, 12 << 20)?;
+            Self::parse_result(status, &body)?
+        } else {
+            self.send(request)?
+        };
         Ok(Search {
             tracks: results(&v, "tracks", parse_track),
             artists: results(&v, "artists", parse_artist),

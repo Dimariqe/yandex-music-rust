@@ -705,3 +705,192 @@ fn offline_library_accepts_clicks_above_login_on_desktop() {
         }
     }
 }
+
+fn test_view(api: Api) -> (Rc<Ctx>, AppWindow, Net, impl Fn() -> Vec<Cmd>) {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = AppWindow::new().unwrap();
+    let (player, commands) = Player::recording();
+    let ctx = context(&ui, &player, Images::isolated(), Default::default(), Config::default(), true, false);
+    let app = ui.global::<App>();
+    register_extra(&app);
+    let net = Net::new(api, "42".into(), Arc::new(|| {}));
+    net.seed("search-landing", Some(Ok(Data::SearchLanding(Default::default()))));
+    net.seed("search-suggestions", Some(Ok(Data::SearchSuggestions(Vec::new()))));
+    {
+        let mut st = ctx.st.borrow_mut();
+        st.net = Some(net.clone());
+        st.uid = net.uid.clone();
+        st.started = true;
+    }
+    app.set_page(Page::Search);
+    app.set_logged_out(false);
+    (ctx, ui, net, commands)
+}
+
+fn view_time(ms: u64) {
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(ms));
+    slint::platform::update_timers_and_animations();
+}
+
+fn view_track(id: usize) -> Track {
+    crate::api::parse_track(&serde_json::json!({"id": id, "title": format!("Трек {id}")})).unwrap()
+}
+
+#[test]
+fn search_replaces_actions_immediately_and_allows_retrying_the_same_query() {
+    let (ctx, ui, net, commands) = test_view(Api::new(""));
+    let app = ui.global::<App>();
+    let edit = |s: &str| {
+        app.set_search_text(s.into());
+        app.invoke_search_edited(s.into());
+    };
+    let ready = |start| Some(Ok(Data::Search(crate::api::Search {
+        tracks: (start..start + 18).map(view_track).collect(),
+        artists: vec![crate::api::Artist {
+            id: "4".into(), name: "Артист".into(), cover: None, color: None,
+        }],
+        ..Default::default()
+    })));
+    net.seed("search:all:a", ready(100));
+    edit("a");
+    view_time(351);
+    assert_eq!(app.get_sr_tracks().row_count(), 8);
+    app.invoke_play_result(2);
+    assert!(matches!(commands().first(), Some(Cmd::TrackWave(track)) if track.id == "102"));
+    net.seed("search:all:b", None);
+    edit("b");
+    for ms in [0, 301, 100] {
+        view_time(ms);
+        ctx.refresh();
+        assert!(app.get_results_loading());
+        assert_eq!(app.get_sr_tracks().row_count(), 0);
+        assert_eq!(app.get_sr_artists().row_count(), 0);
+        assert!(!ctx.st.borrow().cards.contains_key("sr-artists"));
+        app.invoke_play_result(0);
+        app.invoke_like_result(0);
+        assert!(commands().is_empty());
+    }
+    net.seed("search:all:b", Some(Err("offline".into())));
+    ctx.refresh();
+    assert!(app.get_results_failed());
+    assert!(!app.get_results_loading());
+    app.invoke_play_result(0);
+    assert!(commands().is_empty());
+    net.seed("search:all:b", ready(200));
+    app.invoke_search_submitted("b".into());
+    assert!(!app.get_results_failed());
+    app.invoke_play_result(0);
+    assert!(matches!(commands().first(), Some(Cmd::TrackWave(track)) if track.id == "200"));
+    edit(" ");
+    assert!(!app.get_searching());
+    assert_eq!(app.get_sr_tracks().row_count(), 0);
+    edit("a");
+    ctx.navigate(Page::Wave, None, true);
+    view_time(400);
+    assert!(ctx.st.borrow().results_key.is_none());
+    assert!(ctx.st.borrow().results.is_empty());
+    ctx.go_back();
+    assert_eq!(ctx.st.borrow().results[0].id, "100");
+}
+
+#[test]
+fn normal_and_quick_search_release_the_socket_only_after_both_leave_the_query() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (ctx, ui, net, _) = test_view(Api::local(server.local_addr().unwrap()));
+    let app = ui.global::<App>();
+    let (sent, received) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        for name in ["first", "last"] {
+            let (mut client, _) = server.accept().unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(&client);
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            assert!(first.starts_with(&format!("GET /search?text={name}&type=all&")));
+            for h in reader.lines() {
+                let h = h.unwrap();
+                if h.is_empty() { break; }
+                assert!(!h.to_ascii_lowercase().starts_with("authorization:"));
+            }
+            if name == "first" {
+                client.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8192\r\nConnection: close\r\n\r\n{}").unwrap();
+                sent.send("started").unwrap();
+                let mut byte = [0];
+                assert!(match client.read(&mut byte) {
+                    Ok(n) => n == 0,
+                    Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
+                });
+                sent.send("closed").unwrap();
+            } else {
+                let body = r#"{"result":{"tracks":{"results":[{"id":7,"title":"Seven"}]}}}"#;
+                write!(client, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                sent.send("finished").unwrap();
+            }
+        }
+    });
+    app.set_search_text("first".into());
+    app.invoke_search_submitted("first".into());
+    assert_eq!(received.recv_timeout(Duration::from_secs(3)).unwrap(), "started");
+    app.invoke_quick_toggle();
+    app.invoke_quick_edited("first".into());
+    view_time(230);
+    app.set_search_text("".into());
+    app.invoke_search_edited("".into());
+    assert!(net.is_loading("search:all:first"));
+    app.invoke_quick_edited("last".into());
+    assert_eq!(received.recv_timeout(Duration::from_secs(3)).unwrap(), "closed");
+    assert!(net.peek("search:all:first").is_none());
+    view_time(230);
+    assert_eq!(received.recv_timeout(Duration::from_secs(3)).unwrap(), "finished");
+    worker.join().unwrap();
+    let start = Instant::now();
+    while net.is_loading("search:all:last") {
+        assert!(start.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    ctx.refresh();
+    assert_eq!(app.get_quick_items().row_count(), 1);
+    app.invoke_quick_toggle();
+    app.set_search_text("last".into());
+    app.invoke_search_submitted("last".into());
+    assert_eq!(ctx.st.borrow().results[0].id, "7");
+}
+
+#[test]
+fn separate_searches_keep_their_own_cards_and_query_in_navigation_history() {
+    let (ctx, ui, net, _) = test_view(Api::new(""));
+    let app = ui.global::<App>();
+    let open = |name: &str, id: &str| {
+        net.seed(&format!("search:all:{name}"), Some(Ok(Data::Search(crate::api::Search {
+            artists: vec![crate::api::Artist {
+                id: id.into(), name: name.into(), cover: None, color: None,
+            }],
+            ..Default::default()
+        }))));
+        ctx.open_target("tag:genre", name);
+        app.invoke_open_grid("sr-artists".into(), "Исполнители".into());
+        assert_eq!(app.get_page(), Page::Grid);
+        assert_eq!(app.get_grid_cards().row_count(), 1);
+        assert_eq!(app.get_grid_cards().row_data(0).unwrap().title, name);
+    };
+    open("A:1", "501");
+    open("B:2", "502");
+    ctx.go_back();
+    assert_eq!(app.get_search_text(), "B:2");
+    ctx.go_back();
+    assert_eq!(app.get_grid_cards().row_data(0).unwrap().title, "A:1");
+    ctx.go_back();
+    assert_eq!(app.get_search_text(), "A:1");
+    ctx.go_forward();
+    assert_eq!(ctx.st.borrow().tiles.as_ref().unwrap().get("grid", 0).unwrap().target, "artist:501");
+    ctx.navigate(Page::Wave, None, true);
+    assert_eq!(ctx.st.borrow().grids.len(), 1);
+    ctx.go_back();
+    ctx.go_back();
+    ctx.navigate(Page::Wave, None, true);
+    assert!(ctx.st.borrow().grids.is_empty());
+}

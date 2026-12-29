@@ -116,7 +116,7 @@ component SearchSuggestions inherits Rectangle {
 // Строка чарта: место и стрелка слева, дальше обычная строка трека.
 export component SearchPage inherits Rectangle {
     property <length> pad: App.macos ? 24px : 25px;
-    property <bool> typing: App.search-text != "";
+    property <bool> typing: App.searching;
     property <bool> show-suggest: !typing && App.search-suggest.length > 0;
     property <length> header-h: typing ? 92px : show-suggest ? 252px : 172px;
     property <length> col-w: (self.width - 2 * pad - 24px) / 2;
@@ -192,8 +192,8 @@ export component SearchPage inherits Rectangle {
                         border-radius: Theme.radius-size-s;
                     }
                 }
-                if !App.results-loading && App.sr-tracks.length == 0 && App.sr-artists.length == 0 && App.sr-albums.length == 0: Text {
-                    text: T.t("Ничего не нашлось");
+                if !App.results-loading && App.sr-tracks.length == 0 && App.sr-artists.length == 0 && App.sr-albums.length == 0 && App.sr-playlists.length == 0: Text {
+                    text: App.results-failed ? T.t("Не удалось загрузить результаты. Нажмите Enter, чтобы повторить") : T.t("Ничего не нашлось");
                     font-family: "YS Music Headline";
                     font-size: Theme.font-size-headline-s;
                     font-weight: 700;
@@ -206,7 +206,6 @@ export component SearchPage inherits Rectangle {
                         x: floor(i / 4) * (col-w + 24px);
                         y: 44px + mod(i, 4) * 56px;
                         width: col-w;
-                        visible: i < 8;
                         item: t;
                         block: "results";
                         index: i;
@@ -266,6 +265,7 @@ export component SearchPage inherits Rectangle {
                 color: Theme.controls-color-primary-text-enabled-variant;
                 vertical-alignment: center;
                 edited => { App.search-edited(self.text); }
+                accepted => { App.search-submitted(self.text); }
             }
             if App.search-text != "": Rectangle {
                 x: parent.width - 40px;

@@ -587,8 +587,9 @@ impl Ctx {
             .map(|c| Card { title: c.title, subtitle: c.subtitle, year: c.sub2, likes: c.likes, covers: c.covers, round: c.round, explicit: c.explicit, target: c.target })
             .collect();
         let key = format!("landing-{}", def.id);
-        self.st.borrow_mut().cards.insert(key.clone(), cards);
-        self.st.borrow_mut().grid_titles.insert(key.clone(), def.title.clone());
+        self.st.borrow_mut().grids.insert(key.clone(), GridPage {
+            title: def.title.clone(), cards: Some(cards.into()),
+        });
         self.navigate(Page::Grid, Some(key), true);
     }
 

@@ -19,12 +19,21 @@ pub(super) struct QuickState {
 }
 
 impl Ctx {
+    pub(super) fn retain_searches(&self) {
+        let st = self.st.borrow();
+        if let Some(net) = &st.net {
+            let quick = (!st.quick.query.is_empty()).then(|| format!("search:all:{}", st.quick.query));
+            net.retain_searches(st.results_key.as_deref(), quick.as_deref());
+        }
+    }
+
     pub(super) fn quick_toggle(self: &Rc<Self>) {
         let ui = self.ui();
         let app = ui.global::<App>();
         if app.get_quick_open() {
             app.set_quick_open(false);
             self.st.borrow_mut().quick = QuickState::default();
+            self.retain_searches();
             app.set_quick_items(ModelRc::default());
             return;
         }
@@ -51,11 +60,13 @@ impl Ctx {
         st.quick.finished = false;
         st.quick.actions.clear();
         if !st.quick.query.is_empty() {
+            if let Some(net) = &st.net { net.retry_failed(&format!("search:all:{}", st.quick.query)); }
             st.quick.timer.start(TimerMode::SingleShot, Duration::from_millis(220), || with_ctx(|ctx| ctx.refresh_quick()));
-        } else {
-            drop(st);
-            self.refresh_quick();
         }
+        let empty = st.quick.query.is_empty();
+        drop(st);
+        self.retain_searches();
+        if empty { self.refresh_quick(); }
     }
 
     pub(super) fn refresh_quick(&self) {

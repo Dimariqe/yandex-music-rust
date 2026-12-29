@@ -26,14 +26,23 @@ struct Request {
 }
 
 type Queue = Arc<(Mutex<Vec<Request>>, Condvar)>;
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Recipient {
+    Model(std::rc::Weak<dyn std::any::Any>),
     Persistent,
     Page,
     Download(usize),
 }
 
 impl Recipient {
+    fn model<T: 'static>(model: &Rc<T>) -> Self {
+        let weak = Rc::downgrade(model);
+        Self::Model(weak)
+    }
+
+    fn alive(&self) -> bool {
+        !matches!(self, Self::Model(model) if model.strong_count() == 0)
+    }
+
     fn for_page(cancellable: bool) -> Self {
         if cancellable { Self::Page } else { Self::Persistent }
     }
@@ -209,6 +218,11 @@ fn worker(queue: Queue) {
 }
 
 impl Images {
+    #[cfg(test)]
+    pub(crate) fn isolated() -> Self {
+        Self { inner: Default::default(), queue: Default::default(), lite: Default::default() }
+    }
+
     pub fn new(lite: bool) -> Images {
         let queue: Queue = Default::default();
         for i in 0..WORKERS {
@@ -232,6 +246,14 @@ impl Images {
 
     pub fn track(&self, track: &crate::api::Track, px: u32, cancellable: bool, f: impl FnOnce(&Image) + 'static) {
         self.track_for(track, px, Recipient::for_page(cancellable), f);
+    }
+
+    pub fn for_model<T: 'static>(&self, model: &Rc<T>, url: &str, px: u32, f: impl FnOnce(&Image) + 'static) {
+        self.enqueue(url, px, Recipient::model(model), None, f);
+    }
+
+    pub fn track_in<T: 'static>(&self, model: &Rc<T>, track: &crate::api::Track, px: u32, f: impl FnOnce(&Image) + 'static) {
+        self.track_for(track, px, Recipient::model(model), f);
     }
 
     pub fn download_row(&self, track: &crate::api::Track, px: u32, row: usize, f: impl FnOnce(&Image) + 'static) {
@@ -278,7 +300,7 @@ impl Images {
         }
         let group = inner.waiting.entry(key.clone()).or_default();
         let first = group.callbacks.is_empty();
-        let cancellable = recipient != Recipient::Persistent;
+        let cancellable = !matches!(recipient, Recipient::Persistent);
         group.callbacks.push((recipient, Box::new(f)));
         let load = group.load.clone();
         drop(inner);
@@ -302,19 +324,26 @@ impl Images {
     }
 
     pub fn cancel_pending(&self) {
-        self.retain(|recipient| recipient == Recipient::Persistent);
+        self.retain(|recipient| matches!(recipient, Recipient::Persistent | Recipient::Model(_)));
     }
 
     pub fn keep_downloads(&self, visible: std::ops::Range<usize>) {
         self.retain(|recipient| match recipient {
-            Recipient::Download(row) => visible.contains(&row),
+            Recipient::Download(row) => visible.contains(row),
             _ => true,
         });
     }
 
-    fn retain(&self, keep: impl Fn(Recipient) -> bool) {
+    pub fn release_models(&self, removed: &[&dyn std::any::Any]) {
+        self.retain(|recipient| match recipient {
+            Recipient::Model(owner) => !removed.iter().any(|&model| std::ptr::addr_eq(owner.as_ptr(), model)),
+            _ => true,
+        });
+    }
+
+    fn retain(&self, keep: impl Fn(&Recipient) -> bool) {
         self.inner.borrow_mut().waiting.retain(|_, group| {
-            group.callbacks.retain(|&(recipient, _)| keep(recipient));
+            group.callbacks.retain(|(recipient, _)| recipient.alive() && keep(recipient));
             if group.callbacks.is_empty() {
                 group.load.cancel();
                 return false;
@@ -356,6 +385,7 @@ impl Images {
 
     /// Ушли со страницы: выкинуть самые старые обложки сверх `TRIMMED`.
     pub fn trim(&self) {
+        self.release_models(&[]);
         let mut inner = self.inner.borrow_mut();
         Self::evict(&mut inner, TRIMMED[self.lite.get() as usize]);
     }
@@ -399,8 +429,8 @@ impl Images {
         }
         Self::evict(&mut inner, BUDGET[self.lite.get() as usize]);
         drop(inner);
-        for (_,w) in waiters {
-            w(&image);
+        for (recipient, w) in waiters {
+            if recipient.alive() { w(&image); }
         }
     }
 }
@@ -622,4 +652,29 @@ fn shared_cover_keeps_persistent_subscribers_in_either_order(){
         assert_eq!(a.inner.borrow().waiting["cover#80"].callbacks.len(),1);
         assert!(!a.inner.borrow().waiting.contains_key("old#80"));
     }
+}
+
+#[test]
+fn replacing_search_models_keeps_shared_artwork_for_the_player() {
+    let images = Images::isolated();
+    let first = Rc::new(1usize);
+    let next = Rc::new(2usize);
+    for url in ["a", "b", "shared"] {
+        images.for_model(&first, url, 40, |_| panic!());
+    }
+    images.for_model(&next, "b", 40, |_| {});
+    images.get("shared", 40, |_| {});
+    images.release_models(&[first.as_ref()]);
+    let pending = || {
+        let inner = images.inner.borrow();
+        let mut keys = inner.waiting.iter().map(|(k, group)| (k.clone(), group.callbacks.len())).collect::<Vec<_>>();
+        keys.sort();
+        keys
+    };
+    assert_eq!(pending(), vec![("b#40".into(), 1), ("shared#40".into(), 1)]);
+    assert_eq!(images.queue.0.lock().unwrap().len(), 2);
+    drop(next);
+    images.trim();
+    assert_eq!(pending(), vec![("shared#40".into(), 1)]);
+    assert_eq!(images.queue.0.lock().unwrap().len(), 1);
 }

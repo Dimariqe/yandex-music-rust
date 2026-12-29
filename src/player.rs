@@ -180,6 +180,18 @@ pub struct Player {
 }
 
 impl Player {
+    #[cfg(test)]
+    pub(crate) fn recording() -> (Self, impl Fn() -> Vec<Cmd>) {
+        let (tx, rx) = mpsc::channel();
+        let player = Self {
+            tx, shared: Default::default(), likes: Default::default(), eq: Default::default(), selection: Default::default(),
+        };
+        (player, move || rx.try_iter().filter_map(|msg| match msg {
+            Msg::Cmd(cmd) => Some(cmd),
+            _ => None,
+        }).collect())
+    }
+
     pub fn spawn(notify: Notify) -> Player {
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Mutex::new(Shared { volume: 0.6, speed: 1.0, ..Default::default() }));

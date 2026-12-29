@@ -113,9 +113,17 @@ impl Load {
         &self,
         request: reqwest::blocking::RequestBuilder,
     ) -> Result<(reqwest::StatusCode, String), String> {
+        self.response_text(request, 2 << 20)
+    }
+
+    pub(crate) fn response_text(
+        &self,
+        request: reqwest::blocking::RequestBuilder,
+        limit: usize,
+    ) -> Result<(reqwest::StatusCode, String), String> {
         let mut req = request.build().map_err(network_error)?;
         if req.method() != reqwest::Method::GET || req.body().is_some() {
-            return Err("Для загрузки сведений о треке нужен GET".into());
+            return Err("Ожидался запрос GET без тела".into());
         }
         let query = Self::client()?
             .get(req.url().clone())
@@ -125,8 +133,8 @@ impl Load {
             let mut response = query.send().await.map_err(network_error)?;
             let mut text = Vec::new();
             while let Some(chunk) = response.chunk().await.map_err(network_error)? {
-                if text.len().saturating_add(chunk.len()) > 2 << 20 {
-                    return Err("Слишком большой ответ со сведениями о треке".into());
+                if text.len().saturating_add(chunk.len()) > limit {
+                    return Err("Слишком большой ответ сервиса".into());
                 }
                 text.extend_from_slice(&chunk);
             }
