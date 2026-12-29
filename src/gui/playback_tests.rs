@@ -889,6 +889,43 @@ fn search_replaces_actions_immediately_and_allows_retrying_the_same_query() {
 }
 
 #[test]
+fn replacing_a_grid_or_artist_page_cancels_the_old_request() {
+    let server = crate::test_server::Server::new();
+    let (ctx, _ui, net, _) = test_view(server.api());
+    net.seed("collection", Some(Err("offline".into())));
+    for (key, path) in [
+        ("ar-albums:42", "/artists/42/direct-albums?"),
+        ("ar-studio:42", "/artists/42/direct-albums?"),
+        ("ar-compilations:42", "/artists/42/also-albums?"),
+        ("ar-similar:42", "/artists/42/similar"),
+        ("albums", "/landing-blocks/collection/albums-"),
+        ("playlists", "/landing-blocks/collection/playlists-"),
+    ] {
+        ctx.navigate(Page::Grid, Some(key.into()), true);
+        let first = server.request();
+        assert!(first.path.starts_with(path));
+        ctx.navigate(Page::Grid, Some(key.into()), true);
+        first.expect_closed();
+        let second = server.request();
+        assert!(second.path.starts_with(path));
+        ctx.navigate(Page::Search, None, true);
+        second.expect_closed();
+    }
+    ctx.navigate(Page::Artists, None, true);
+    let list = server.request();
+    assert!(list.path.starts_with("/users/42/likes/artists/page?"));
+    let artists: Vec<_> = (0..100)
+        .map(|i| serde_json::json!({"id":i+1, "name":format!("Имя {i}")}))
+        .collect();
+    list.respond(200, &serde_json::json!({"artists":artists}).to_string());
+    let next = server.request();
+    assert!(next.path.contains("page=1"));
+    ctx.navigate(Page::Search, None, true);
+    next.expect_closed();
+    server.assert_idle();
+}
+
+#[test]
 fn closing_shared_wave_cancels_the_pending_room_list_before_a_new_request() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;

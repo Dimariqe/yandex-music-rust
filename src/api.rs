@@ -2151,8 +2151,8 @@ impl Api {
     }
 
     /// Вкладки «Смотреть всё» коллекции: block — playlists-liked-and-playlists-created или albums-liked-and-albums-presaved.
-    pub fn collection_tabs(&self, block: &str) -> Res<Vec<(String, Vec<Card>)>> {
-        let v = self.get_raw(&format!("/landing-blocks/collection/{block}?count=500"))?;
+    pub fn collection_tabs(&self, block: &str, load: &Load) -> Res<Vec<(String, Vec<Card>)>> {
+        let v = self.landing_data(&format!("/landing-blocks/collection/{block}?count=500"), load)?;
         Ok(if block.starts_with("albums") {
             tabs(&v, "album", parse_album_fields).into_iter().map(|(t, a)| (t, a.iter().map(album_card).collect())).collect()
         } else {
@@ -2161,13 +2161,13 @@ impl Api {
     }
 
     /// Все альбомы исполнителя: path — direct-albums или also-albums, sort — year или rating.
-    pub fn artist_albums(&self, id: &str, path: &str, sort: &str) -> Res<Vec<Card>> {
-        let v = self.get_raw(&format!("/artists/{id}/{path}?page=0&page-size=200&sort-by={sort}"))?;
+    pub fn artist_albums(&self, id: &str, path: &str, sort: &str, load: &Load) -> Res<Vec<Card>> {
+        let v = self.landing_data(&format!("/artists/{id}/{path}?page=0&page-size=200&sort-by={sort}"), load)?;
         Ok(v.get("albums").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(parse_album).map(|a| album_card(&a)).collect()).unwrap_or_default())
     }
 
-    pub fn similar_artists(&self, id: &str) -> Res<Vec<Card>> {
-        let v = self.get_raw(&format!("/artists/{id}/similar"))?;
+    pub fn similar_artists(&self, id: &str, load: &Load) -> Res<Vec<Card>> {
+        let v = self.landing_data(&format!("/artists/{id}/similar"), load)?;
         Ok(v.get("similarArtists")
             .and_then(|a| a.as_array())
             .map(|a| a.iter().filter_map(parse_artist).map(|a| artist_card(&a)).collect())
@@ -2175,10 +2175,10 @@ impl Api {
     }
 
     /// Понравившиеся исполнители, как на странице «Исполнители» коллекции.
-    pub fn liked_artists(&self, uid: &str) -> Res<Vec<Artist>> {
+    pub fn liked_artists(&self, uid: &str, load: &Load) -> Res<Vec<Artist>> {
         let mut out = Vec::new();
         for page in 0..10 {
-            let v = self.get_raw(&format!("/users/{uid}/likes/artists/page?page={page}&pageSize=100"))?;
+            let v = self.landing_data(&format!("/users/{uid}/likes/artists/page?page={page}&pageSize=100"), load)?;
             let batch: Vec<Artist> = v.get("artists").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(parse_artist).collect()).unwrap_or_default();
             let n = batch.len();
             out.extend(batch);

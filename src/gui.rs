@@ -118,6 +118,7 @@ struct State {
     liked_playlists: std::collections::HashSet<String>,
     /// «Смотреть всё»: ключ страницы, её вкладки и выбранная вкладка.
     grid_key: Option<String>,
+    tile_request: crate::stream::Pending,
     grids: HashMap<String, GridPage>,
     grid: Vec<(String, Rc<[Card]>)>,
     tiles: Option<Rc<card_tiles::Tiles>>,
@@ -680,7 +681,7 @@ impl Ctx {
         let uid = uid.to_string();
         let library = net.clone();
         crate::net::background(move || {
-            let artists = library.api.liked_artists(&library.uid);
+            let artists = library.api.liked_artists(&library.uid, &crate::stream::Load::default());
             let albums = library.api.liked_album_ids(&library.uid);
             let playlists = library.api.liked_playlist_keys(&library.uid);
             let _ = slint::invoke_from_event_loop(move || with_ctx(|c| {
@@ -795,6 +796,7 @@ impl Ctx {
         let app = ui.global::<App>();
         {
             let mut st = self.st.borrow_mut();
+            st.tile_request.cancel();
             st.playlist_edits.navigation += 1;
             st.menu_origin = None;
             st.menu_track = None;
@@ -935,21 +937,23 @@ impl Ctx {
             return;
         }
         let Some(net) = self.st.borrow().net.clone() else { return };
+        let load = self.st.borrow_mut().tile_request.begin();
         crate::net::background(move || {
             let (block, arg) = key.split_once(':').unwrap_or((key.as_str(), ""));
             let one = |r: Result<Vec<Card>, String>| r.map(|c| vec![(String::new(), c)]);
             let res = match block {
-                "playlists" => net.api.collection_tabs("playlists-liked-and-playlists-created"),
-                "albums" => net.api.collection_tabs("albums-liked-and-albums-presaved"),
-                "ar-studio" => one(net.api.artist_albums(arg, "direct-albums", "year")),
-                "ar-albums" => one(net.api.artist_albums(arg, "direct-albums", "rating")),
-                "ar-compilations" => one(net.api.artist_albums(arg, "also-albums", "rating")),
-                "ar-similar" => one(net.api.similar_artists(arg)),
+                "playlists" => net.api.collection_tabs("playlists-liked-and-playlists-created", &load),
+                "albums" => net.api.collection_tabs("albums-liked-and-albums-presaved", &load),
+                "ar-studio" => one(net.api.artist_albums(arg, "direct-albums", "year", &load)),
+                "ar-albums" => one(net.api.artist_albums(arg, "direct-albums", "rating", &load)),
+                "ar-compilations" => one(net.api.artist_albums(arg, "also-albums", "rating", &load)),
+                "ar-similar" => one(net.api.similar_artists(arg, &load)),
                 _ => return,
             };
+            if load.cancelled() { return; }
             let _ = slint::invoke_from_event_loop(move || {
                 with_ctx(|c| {
-                    if !c.current_session(&net) || c.ui().global::<App>().get_page() != Page::Grid || c.st.borrow().grid_key.as_deref() != Some(key.as_str()) {
+                    if load.cancelled() || !c.current_session(&net) || c.ui().global::<App>().get_page() != Page::Grid || c.st.borrow().grid_key.as_deref() != Some(key.as_str()) {
                         return;
                     }
                     match res {
@@ -990,32 +994,30 @@ impl Ctx {
     fn refresh_my_artists(self: &Rc<Self>) {
         self.show_my_top();
         let Some(net) = self.st.borrow().net.clone() else { return };
-        let uid = self.st.borrow().uid.clone();
-        crate::net::background(move || match net.api.liked_artists(&uid) {
-            Ok(list) => {
-                let _ = slint::invoke_from_event_loop(move || {
-                    with_ctx(|c| {
-                        if !c.current_session(&net) || c.ui().global::<App>().get_page() != Page::Artists {
-                            return;
-                        }
-                        let cards: Rc<[Card]> = list
-                            .iter()
-                            .map(|a| Card {
-                                title: a.name.clone(),
-                                subtitle: String::new(),
-                                year: String::new(),
-                                likes: None,
-                                covers: a.cover.iter().cloned().collect(),
-                                round: true,
-                                explicit: false,
-                                target: format!("artist:{}", a.id),
-                            })
-                            .collect();
-                        c.set_tiles("my-artists", cards);
-                    })
-                });
-            }
-            Err(e) => net.say(format!("Не удалось загрузить исполнителей: {e}")),
+        let load = self.st.borrow_mut().tile_request.begin();
+        crate::net::background(move || {
+            let cards = net.api.liked_artists(&net.uid, &load).map(|list| {
+                list.into_iter().map(|artist| Card {
+                    title: artist.name,
+                    subtitle: String::new(),
+                    year: String::new(),
+                    likes: None,
+                    covers: artist.cover.into_iter().collect(),
+                    round: true,
+                    explicit: false,
+                    target: format!("artist:{}", artist.id),
+                }).collect::<Vec<_>>()
+            });
+            if load.cancelled() { return; }
+            let _ = slint::invoke_from_event_loop(move || with_ctx(|c| {
+                if load.cancelled() || !c.current_session(&net) || c.ui().global::<App>().get_page() != Page::Artists {
+                    return;
+                }
+                match cards {
+                    Ok(list) => c.set_tiles("my-artists", list.into()),
+                    Err(e) => c.toast(format!("Не удалось загрузить исполнителей: {e}")),
+                }
+            }));
         });
     }
 
@@ -2237,6 +2239,7 @@ fn context(
             liked_albums: Default::default(),
             liked_playlists: Default::default(),
             grid_key: None,
+            tile_request: Default::default(),
             grids: HashMap::new(),
             grid: Vec::new(),
             tiles: None,
@@ -3329,6 +3332,7 @@ impl Ctx {
             st.cards.clear();
             st.grids.clear();
             st.grid_key = None;
+            st.tile_request.cancel();
             st.tiles = None;
             st.grid.clear();
             st.coll_shown = None;
