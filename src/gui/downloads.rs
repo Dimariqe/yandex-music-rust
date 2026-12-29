@@ -8,10 +8,66 @@ pub(super) struct State {
     catalog: Arc<Catalog>,
     view: TrackSequence,
     stop: Arc<AtomicBool>,
-    revision: u64,
+    revision: Arc<std::sync::atomic::AtomicU64>,
+    requested: Option<u64>,
     filters: Option<(SharedString, i32)>,
     timer: Option<Timer>,
     next_check: Option<Instant>,
+}
+
+impl State {
+    fn wait_for_filter(&mut self, filters: (SharedString, i32), select: impl FnOnce() -> u64) -> bool {
+        if self.filters.as_ref() == Some(&filters) {
+            return false;
+        }
+        self.requested = Some(select());
+        true
+    }
+
+    fn apply(
+        &mut self,
+        revision: u64,
+        filters: (SharedString, i32),
+        tracks: &TrackSequence,
+        offset: f32,
+    ) -> Option<(f32, Option<u64>)> {
+        if self.revision.load(Ordering::Acquire) != revision {
+            return None;
+        }
+        let offset = if self.filters.as_ref() == Some(&filters) {
+            anchored_offset(offset, &self.view, tracks)
+        } else {
+            0.0
+        };
+        self.filters = Some(filters);
+        self.view = tracks.clone();
+        let play = self.requested.take().filter(|_| !tracks.is_empty());
+        Some((offset, play))
+    }
+}
+
+#[test]
+fn play_all_follows_the_latest_download_filter_once_and_ignores_empty_results() {
+    let mut state = State::default();
+    let all: TrackSequence = (1..=4).map(|i| {
+        Track::on_device(format!("{i}.wav").into(), format!("Трек {i}"), "Артист".into())
+    }).collect();
+    let old = (SharedString::new(), 0);
+    let search = (SharedString::from("трек 3"), 1);
+    let only: TrackSequence = std::iter::once(all[2].clone()).collect();
+    state.apply(0, old.clone(), &all, 0.0).unwrap();
+    assert!(!state.wait_for_filter(old.clone(), || unreachable!()));
+    assert!(state.wait_for_filter(search.clone(), || 9));
+    state.revision.fetch_add(1, Ordering::Release);
+    assert!(state.apply(0, old, &all, 0.0).is_none());
+    assert_eq!(state.apply(1, search.clone(), &only, -56.0), Some((0.0, Some(9))));
+    assert_eq!(state.view.len(), 1);
+    assert_eq!(state.view[0].id, all[2].id);
+    assert_eq!(state.apply(1, search, &only, 0.0), Some((0.0, None)));
+    let missing = (SharedString::from("нет"), 1);
+    assert!(state.wait_for_filter(missing.clone(), || 12));
+    assert_eq!(state.apply(1, missing, &TrackSequence::default(), 0.0), Some((0.0, None)));
+    assert!(state.requested.is_none());
 }
 
 #[test]
@@ -141,7 +197,8 @@ impl Ctx {
         let d = &mut st.downloads;
         d.stop.store(true, Ordering::Release);
         d.timer = None;
-        d.revision = d.revision.wrapping_add(1);
+        d.revision.fetch_add(1, Ordering::Release);
+        d.requested = None;
         if !d.catalog.cacheable(lite) {
             d.catalog = Default::default();
         }
@@ -285,7 +342,7 @@ impl Ctx {
             let mut st = self.st.borrow_mut();
             let d = &mut st.downloads;
             d.timer = None;
-            d.revision = d.revision.wrapping_add(1);
+            let revision = d.revision.fetch_add(1, Ordering::Release).wrapping_add(1);
             if debounce {
                 let timer = Timer::default();
                 timer.start(TimerMode::SingleShot, Duration::from_millis(130), || {
@@ -294,45 +351,34 @@ impl Ctx {
                 d.timer = Some(timer);
                 return;
             }
-            (d.catalog.clone(), d.revision)
+            (d.catalog.clone(), revision)
         };
         if catalog.tracks.len() < 512 || (query.is_empty() && order == 0) {
             self.show_downloads(revision, catalog.select(&query, order));
         } else {
-            let stop = self.st.borrow().downloads.stop.clone();
-            crate::net::background(move || {
-                if stop.load(Ordering::Acquire) {
+            let current = self.st.borrow().downloads.revision.clone();
+            crate::net::library(move || {
+                if revision != current.load(Ordering::Acquire) {
                     return;
                 }
                 let tracks = catalog.select(&query, order);
                 let _ = slint::invoke_from_event_loop(move || {
-                    with_ctx(|c| {
-                        if !stop.load(Ordering::Acquire) {
-                            c.show_downloads(revision, tracks);
-                        }
-                    })
+                    with_ctx(|c| c.show_downloads(revision, tracks));
                 });
             });
         }
     }
 
-    fn show_downloads(&self, revision: u64, tracks: TrackSequence) {
+    fn show_downloads(self: &Rc<Self>, revision: u64, tracks: TrackSequence) {
         let mut st = self.st.borrow_mut();
         let d = &mut st.downloads;
-        if d.revision != revision {
-            return;
-        }
         let ui = self.ui();
         let app = ui.global::<App>();
         let filters = (app.get_download_query(), app.get_download_order());
-        let offset = if d.filters.as_ref() == Some(&filters) {
-            anchored_offset(app.get_download_offset(), &d.view, &tracks)
-        } else {
-            0.0
+        let Some((offset, requested)) = d.apply(revision, filters, &tracks, app.get_download_offset()) else {
+            return;
         };
-        d.filters = Some(filters);
         let label = summary(&d.catalog, tracks.len());
-        d.view = tracks.clone();
         drop(st);
         let rows = Rc::new(TrackRows::new(self.player.clone()));
         rows.replace_sequence(tracks);
@@ -340,6 +386,9 @@ impl Ctx {
         app.set_downloads(ModelRc::from(rows));
         app.set_download_offset(offset);
         app.set_download_revision(app.get_download_revision().wrapping_add(1));
+        if requested.is_some_and(|id| self.player.selected(id)) {
+            self.download_pick(0, "all");
+        }
     }
 
     fn download_cover(&self, i: i32) {
@@ -379,7 +428,19 @@ impl Ctx {
         if app.get_page() != Page::Downloads {
             return;
         }
-        let tracks = self.st.borrow().downloads.view.clone();
+        let tracks = {
+            let mut st = self.st.borrow_mut();
+            let d = &mut st.downloads;
+            if action == "all" && d.wait_for_filter(
+                (app.get_download_query(), app.get_download_order()),
+                || self.player.select(),
+            ) {
+                drop(st);
+                self.download_filter(false);
+                return;
+            }
+            d.view.clone()
+        };
         let Some(t) = tracks.get(i) else { return };
         match action {
             "folder" => self.open_track_folder(t),
@@ -409,7 +470,7 @@ impl Ctx {
     }
 
     fn open_download_dir(&self, path: PathBuf) {
-        crate::net::background(move || {
+        crate::net::library(move || {
             let message = if !path.is_absolute() || !path.is_dir() {
                 "Папка недоступна. Выберите другую папку"
             } else if !sys::open_folder(&path) {
@@ -503,11 +564,12 @@ impl Ctx {
             "refresh" if app.get_download_scan().is_empty() => {
                 self.scan_downloads(true);
             }
-            "search" => self.download_filter(false),
-            "filter" => self.download_filter(true),
-            "sort" => {
-                app.set_download_order((app.get_download_order() + 1) % 3);
-                self.download_filter(false);
+            "search" | "filter" | "sort" => {
+                self.st.borrow_mut().downloads.requested = None;
+                if action == "sort" {
+                    app.set_download_order((app.get_download_order() + 1) % 3);
+                }
+                self.download_filter(action == "filter");
             }
             _ => {}
         }
