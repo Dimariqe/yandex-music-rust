@@ -1,3 +1,4 @@
+pub(crate) mod adts;
 pub(crate) mod flac32;
 use flac32::WideFlac;
 use rodio::source::SeekError;
@@ -59,7 +60,7 @@ impl Decoder {
             let duration = wide.duration();
             (Frames::Wide(Box::new(wide)), duration)
         } else {
-            let format = symphonia::default::get_probe().format(&Hint::new(), stream, &Default::default(), &Default::default())?.format;
+            let format = adts::probe().format(&Hint::new(), stream, &Default::default(), &Default::default())?.format;
             let (track, codec) = format.tracks().iter().find_map(|track| {
                 let codec = symphonia::default::get_codecs().make(&track.codec_params, &Default::default()).ok()?;
                 Some((track, codec))
@@ -75,9 +76,45 @@ impl Decoder {
         Ok(source)
     }
 
-    pub(crate) fn use_duration_hint(&mut self, millis: u32) {
+    pub(crate) fn streaming(mut reader: crate::stream::Reader) -> Result<Self> {
+        use std::io::{Read, Seek};
+        if let Some(mut linear) = reader.sequential() {
+            let mut header = [0; 8];
+            linear.read_exact(&mut header)?;
+            linear.rewind()?;
+            if matches!(&header[..4], b"OggS" | b"fLaC") {
+                return Self::new(linear);
+            }
+            if &header[4..] == b"ftyp" {
+                match Self::new(linear) {
+                    Err(Error::Unsupported(_)) => reader.ensure_length()?,
+                    result => return result,
+                }
+            }
+        }
+        Self::new(reader)
+    }
+
+    pub(crate) fn seek_from_start(&mut self, time: Duration) -> std::result::Result<(), SeekError> {
+        debug_assert!(self.offset == 0 && self.intro.is_none());
+        let frames = (time.as_secs_f64() * f64::from(self.rate)).round() as usize;
+        let channels = usize::from(self.channels);
+        let first = self.frames.samples().len() / channels;
+        if frames >= first + self.rate as usize / 5 {
+            return self.try_seek(time);
+        }
+        let mut skip = frames * channels;
+        while skip >= self.frames.samples().len() {
+            skip -= self.frames.samples().len();
+            self.fill(None).map_err(|e| SeekError::Other(Box::new(e)))?;
+        }
+        self.offset = skip;
+        Ok(())
+    }
+
+    pub(crate) fn use_duration_hint(&mut self, millis: u64) {
         if self.duration.is_none() && millis > 0 {
-            self.duration = Some(Duration::from_millis(u64::from(millis)));
+            self.duration = Some(Duration::from_millis(millis));
         }
     }
 
@@ -194,7 +231,8 @@ impl Source for Decoder {
     fn try_seek(&mut self, position: Duration) -> std::result::Result<(), SeekError> {
         let channels = usize::from(self.channels);
         let channel = self.intro.as_ref().map_or(self.offset % channels, |intro| intro.offset % channels);
-        let position = self.duration.map_or(position, |d| position.min(d.saturating_sub(Duration::from_millis(1))));
+        let frame = Duration::from_secs_f64(1.0 / f64::from(self.rate));
+        let position = self.duration.map_or(position, |d| position.min(d.saturating_sub(frame)));
         let map_err = |err| SeekError::Other(Box::new(err));
         let target = match &mut self.frames {
             Frames::Wide(audio) => {
@@ -202,7 +240,11 @@ impl Source for Decoder {
                 None
             }
             Frames::Packets { format, codec, track_id, time_base, .. } => {
-                let target = time_base.map(|base| base.calc_timestamp(position.into()));
+                let target = time_base.filter(|t| t.numer > 0 && t.denom > 0).map(|base| {
+                    let unit = u128::from(base.numer) * 1_000_000_000;
+                    let ticks = position.as_nanos() * u128::from(base.denom);
+                    ((ticks + unit / 2) / unit).min(u128::from(u64::MAX)) as u64
+                });
                 let from = if target.is_some() { position.saturating_sub(Duration::from_millis(200)) } else { position };
                 let to = SeekTo::Time { time: from.into(), track_id: Some(*track_id) };
                 let seek = format.seek(SeekMode::Accurate, to).map_err(map_err)?;
@@ -292,6 +334,36 @@ mod tests {
         header.truncate(42);
         header.extend_from_slice(&[0x84, 0xff, 0xff, 0xff]);
         assert!(Decoder::new(std::io::Cursor::new(header)).is_err());
+    }
+
+    #[test]
+    fn wav_seeks_round_to_a_frame_and_keep_the_pending_channel() {
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend(4132_u32.to_le_bytes());
+        bytes.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+        bytes.extend(44100_u32.to_le_bytes());
+        bytes.extend(176400_u32.to_le_bytes());
+        bytes.extend(b"\x04\0\x10\0data");
+        bytes.extend(4096_u32.to_le_bytes());
+        for i in 0..1024_i16 {
+            bytes.extend(i.to_le_bytes());
+            bytes.extend((-i).to_le_bytes());
+        }
+        let buf = crate::stream::Buf::receiving(bytes.clone(), bytes.len() as u64);
+        let mut start = Decoder::streaming(buf.reader().sequential().unwrap()).unwrap();
+        start.seek_from_start(Duration::from_millis(11)).unwrap();
+        assert_eq!(start.next(), Some(485.0 / 32768.0));
+        assert_eq!(start.next(), Some(-485.0 / 32768.0));
+        let mut audio = Decoder::new(std::io::Cursor::new(bytes)).unwrap();
+        for index in [10_i16, 15, 409, 1022, 1023, 0] {
+            let at = Duration::from_secs_f64(f64::from(index) / 44100.0);
+            audio.try_seek(at).unwrap();
+            assert_eq!(audio.next(), Some(f32::from(index) / 32768.0));
+            audio.try_seek(at).unwrap();
+            assert_eq!(audio.next(), Some(-f32::from(index) / 32768.0));
+        }
+        audio.try_seek(Duration::from_secs(3)).unwrap();
+        assert_eq!(audio.count(), 2);
     }
 
     #[test]

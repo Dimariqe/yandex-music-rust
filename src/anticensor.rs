@@ -297,9 +297,9 @@ fn open(recording: &Recording, deadline: Instant, wanted: Weak<()>) -> Option<(A
         return None;
     }
     let buf = Buf::download(response, Some(deadline)).ok()?;
-    let mut decoder = Decoder::new(buf.reader()).ok()?;
+    let mut decoder = Decoder::streaming(buf.reader()).ok()?;
     buf.finish_probe();
-    decoder.use_duration_hint(recording.duration_ms);
+    decoder.use_duration_hint(u64::from(recording.duration_ms));
     Some((buf, decoder))
 }
 

@@ -205,12 +205,17 @@ impl Buf {
     }
 
     pub fn reader(self: &Arc<Self>) -> Reader {
-        Reader { buf: self.clone(), pos: 0, cancelled: None }
+        Reader {
+            buf: self.clone(),
+            pos: 0,
+            cancelled: None,
+            seekable: self.finished.get().is_some() || self.state.lock().unwrap().len.is_some(),
+        }
     }
 
     pub(crate) fn interruptible(self: &Arc<Self>) -> (Reader, ReadCancel) {
         let cancelled = Arc::new(AtomicBool::new(false));
-        let reader = Reader { buf: self.clone(), pos: 0, cancelled: Some(cancelled.clone()) };
+        let reader = Reader { cancelled: Some(cancelled.clone()), ..self.reader() };
         (reader, ReadCancel { buf: Arc::downgrade(self), cancelled })
     }
 
@@ -258,14 +263,33 @@ fn check_read(cancelled: Option<&AtomicBool>) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 pub struct Reader {
     buf: Arc<Buf>,
+    seekable: bool,
     pos: u64,
     cancelled: Option<Arc<AtomicBool>>,
 }
 
+impl Reader {
+    pub(crate) fn sequential(&self) -> Option<Self> {
+        self.buf.finished.get().is_none().then(|| Self { seekable: false, ..self.clone() })
+    }
+
+    pub(crate) fn ensure_length(&mut self) -> io::Result<()> {
+        if !self.seekable {
+            let state = self.buf.wait_past(u64::MAX, self.cancelled.as_deref())?;
+            if let Some(err) = &state.err {
+                return Err(io::Error::other(err.clone()));
+            }
+            self.seekable = true;
+        }
+        Ok(())
+    }
+}
+
 impl symphonia::core::io::MediaSource for Reader {
-    fn is_seekable(&self) -> bool { self.byte_len().is_some() }
+    fn is_seekable(&self) -> bool { self.seekable }
 
     fn byte_len(&self) -> Option<u64> {
         if let Some(data)=self.buf.finished.get() { return Some(data.len()); }
@@ -375,6 +399,29 @@ mod tests {
         playing.read_exact(&mut data).unwrap();
         assert_eq!(data, *b"ok");
         assert!(!buf.failed());
+    }
+
+    #[test]
+    fn decoder_seek_mode_is_stable_across_download_completion() {
+        use symphonia::core::io::MediaSource;
+        let buf = Arc::new(Buf::default());
+        let mut reader = buf.reader();
+        let sequential = reader.sequential().unwrap();
+        assert!(!reader.is_seekable());
+        {
+            let mut state = buf.state.lock().unwrap();
+            state.done = true;
+            state.len = Some(8);
+            assert!(buf.finished.set(Storage::Memory(b"12345678".to_vec())).is_ok());
+        }
+        assert_eq!(reader.byte_len(), Some(8));
+        assert!(!reader.is_seekable());
+        assert!(!sequential.is_seekable());
+        reader.ensure_length().unwrap();
+        assert!(reader.is_seekable());
+        let new_reader = buf.reader();
+        assert!(new_reader.is_seekable());
+        assert!(new_reader.sequential().is_none());
     }
 
     #[test]

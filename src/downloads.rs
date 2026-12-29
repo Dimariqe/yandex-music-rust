@@ -49,7 +49,7 @@ impl Seek for ProbeFile {
 }
 
 enum Probe {
-    Standard(ProbeResult),
+    Standard(ProbeResult, u64),
     Wide(Box<WideFlac>),
 }
 
@@ -78,10 +78,10 @@ fn probe(path: &Path) -> Option<Probe> {
         limit_metadata_bytes: Limit::Maximum(MAX_PROBE),
         limit_visual_bytes: Limit::Maximum(MAX_ART),
     };
-    symphonia::default::get_probe()
+    crate::audio_decoder::adts::probe()
         .format(&hint, stream, &Default::default(), &options)
         .ok()
-        .map(Probe::Standard)
+        .map(|input| Probe::Standard(input, meta.len()))
 }
 
 fn embedded(meta: &MetadataRevision) -> Option<Vec<u8>> {
@@ -94,7 +94,7 @@ fn embedded(meta: &MetadataRevision) -> Option<Vec<u8>> {
 
 pub(crate) fn artwork(path: &Path) -> Option<Vec<u8>> {
     let bytes = match probe(path)? {
-        Probe::Standard(mut input) => input
+        Probe::Standard(mut input, _) => input
             .metadata
             .get()
             .and_then(|m| m.current().and_then(embedded))
@@ -191,10 +191,28 @@ fn file_label(stem: &str) -> (&str, &str, bool) {
     (artist, title, base != stem)
 }
 
+fn adts_frames(input: &mut ProbeResult, bytes: u64) -> Option<u64> {
+    let mut frames = 0;
+    let mut payload = 0;
+    let estimate = bytes > MAX_PROBE as u64;
+    while let Ok(packet) = input.format.next_packet() {
+        frames = packet.ts().checked_add(packet.dur())?;
+        payload += packet.buf().len() as u64 + 7;
+        if estimate && payload >= 1 << 20 {
+            break;
+        }
+    }
+    if estimate {
+        frames.checked_mul(bytes)?.checked_div(payload)
+    } else {
+        (frames > 0).then_some(frames)
+    }
+}
+
 fn details(mut input: Probe) -> Option<(Tags, u64)> {
     let mut tags = Tags::default();
-    let input = match &mut input {
-        Probe::Standard(input) => input,
+    let (input, size) = match &mut input {
+        Probe::Standard(input, size) => (input, *size),
         Probe::Wide(flac) => {
             if let Some(fields) = flac.metadata().get::<VorbisComment>() {
                 for (key, field) in [
@@ -223,9 +241,17 @@ fn details(mut input: Probe) -> Option<(Tags, u64)> {
                 .is_some()
         })?
         .codec_params;
-    let duration_ms = params
-        .time_base
-        .zip(params.n_frames)
+    let time_base = params.time_base;
+    let frames = if params.codec == symphonia::core::codecs::CODEC_TYPE_AAC
+        && params.extra_data.is_none()
+        && params.n_frames.is_none()
+    {
+        Some(adts_frames(input, size)?)
+    } else {
+        params.n_frames
+    };
+    let duration_ms = time_base
+        .zip(frames)
         .map(|(base, frames)| {
             let time = base.calc_time(frames);
             time.seconds
@@ -558,6 +584,47 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn raw_aac() -> Vec<u8> {
+        let mut data = b"\xff\xf1\x54\x40\x03\x9f\xfc\xde\x02\0Lavc63.24.100\0\0\0\x40\x0e".to_vec();
+        data.extend(b"\xff\xf1\x54\x40\x01\x7f\xfc\0\0\x20\x07".repeat(12));
+        data
+    }
+
+    #[test]
+    fn adts_duration_counts_frames_instead_of_extrapolating_the_bitrate() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Запись.aac");
+        std::fs::write(&path, raw_aac()).unwrap();
+        let t = local_track(path, folder.path()).unwrap();
+        assert_eq!(t.duration_ms, 13 * 32);
+    }
+
+    #[test]
+    fn short_adts_with_large_tags_supports_playback_and_seeking() {
+        use rodio::Source;
+        let mut bytes = crate::tags::id3(&crate::tags::Tags {
+            title: &"Звук".repeat(60),
+            artist: "Группа",
+            album: "",
+            year: None,
+            track: None,
+            cover: None,
+        });
+        bytes.extend(raw_aac());
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Тест.aac");
+        std::fs::write(&path, &bytes).unwrap();
+        let t = local_track(path, folder.path()).unwrap();
+        assert_eq!(t.duration_ms, 416);
+        assert_eq!(t.title, "Звук".repeat(60));
+        let mut audio = crate::audio_decoder::Decoder::new(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(audio.by_ref().count(), 13 * 1024);
+        for at in [390, 40, 0, 200] {
+            audio.try_seek(std::time::Duration::from_millis(at)).unwrap();
+            assert_eq!(audio.by_ref().count(), (416 - at) as usize * 32);
+        }
+    }
 
     fn mp3() -> Vec<u8> {
         let mut frame = vec![0u8; 417];

@@ -603,7 +603,8 @@ fn open_output() -> Result<(OutputStream, rodio::OutputStreamHandle), rodio::Str
 fn load_media(api: Option<&Api>, t: &Track, enabled: bool, budget: Duration) -> Res<Audio> {
     if let Some(path) = &t.local {
         let buf = Buf::local(path).map_err(|e| format!("Файл недоступен: {e}"))?;
-        let dec = Decoder::new(buf.reader()).map_err(|e| format!("Не удалось открыть запись: {e}"))?;
+        let mut dec = Decoder::new(buf.reader()).map_err(|e| format!("Не удалось открыть запись: {e}"))?;
+        dec.use_duration_hint(t.duration_ms);
         return Ok((buf, dec));
     }
     load_track(api.ok_or("Для этого трека нужен вход")?, t, enabled, budget)
@@ -617,7 +618,8 @@ fn load_original(api: &Api, t: &Track) -> Res<Audio> {
     if t.catalog_only { return Err("Запись недоступна в каталоге".into()); }
     let url = api.stream_url(&t.id)?;
     let buf = Buf::download(api.open(&url)?, None).map_err(|e| e.to_string())?;
-    let dec = Decoder::new(buf.reader()).map_err(|e| format!("не удалось декодировать: {e}"))?;
+    let mut dec = Decoder::streaming(buf.reader()).map_err(|e| format!("не удалось декодировать: {e}"))?;
+    dec.use_duration_hint(t.duration_ms);
     Ok((buf, dec))
 }
 
@@ -974,10 +976,10 @@ impl Engine {
     }
 
     fn prepare_seek(reader: crate::stream::Reader, pos: f32) -> Option<(Decoder, f32)> {
-        let mut decoder = Decoder::new(reader).ok()?;
+        let mut decoder = Decoder::streaming(reader).ok()?;
         let mut at=Duration::try_from_secs_f32(pos.max(0.0)).ok()?;
         if let Some(duration)=decoder.total_duration(){at=at.min(duration.saturating_sub(Duration::from_millis(1)));}
-        if !at.is_zero(){decoder.try_seek(at).ok()?;}
+        if !at.is_zero(){decoder.seek_from_start(at).ok()?;}
         Some((decoder,at.as_secs_f32()))
     }
 
@@ -2436,9 +2438,10 @@ impl Engine {
                     if pos > 0.0 {
                         let end = decoder.total_duration().map_or(pos, |d| (d.as_secs_f32() - 0.05).max(0.0));
                         cue = pos.min(end);
-                        if decoder.try_seek(Duration::from_secs_f32(cue)).is_err() {
+                        if decoder.seek_from_start(Duration::from_secs_f32(cue)).is_err() {
                             cue = 0.0;
-                            decoder = Decoder::new(buf.reader()).map_err(|e| e.to_string())?;
+                            decoder = Decoder::streaming(buf.reader()).map_err(|e| e.to_string())?;
+                            decoder.use_duration_hint(t.duration_ms);
                         }
                     }
                     Ok((buf, decoder))
