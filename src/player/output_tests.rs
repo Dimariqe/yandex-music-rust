@@ -18,6 +18,122 @@ fn tone() -> (Arc<Buf>, Vec<f32>) {
     (buf, samples)
 }
 
+fn short_audio(sample: i16) -> Audio {
+    let count = 4_800u32;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((count * 2 + 36).to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wav.extend(48_000u32.to_le_bytes());
+    wav.extend(96_000u32.to_le_bytes());
+    wav.extend(b"\x02\0\x10\0data");
+    wav.extend((count * 2).to_le_bytes());
+    wav.extend(sample.to_le_bytes().repeat(count as usize));
+    let buf = Buf::completed_bytes(wav);
+    let decoder = Decoder::new(buf.reader()).unwrap();
+    prime_next((buf, decoder))
+}
+
+fn short_playlist(album: bool) -> (Engine, rodio::dynamic_mixer::DynamicMixer<f32>) {
+    let (input, mix) = mixer::<f32>(2, 48_000);
+    let mut e = tests::test_engine();
+    e.audio = Some((PlaybackOutput::Mixer(input), Sink::new_idle().0));
+    e.paused = false;
+    e.volume = 1.0;
+    let first = tests::test_song(1);
+    let next = tests::test_song(2);
+    let kind = if album {
+        ListKind::Album
+    } else {
+        ListKind::Tracks
+    };
+    e.source = Source::List {
+        kind,
+        id: "x".into(),
+        title: String::new(),
+    };
+    e.list = Some(ListPlay {
+        cursor: 0,
+        all: vec![first.clone(), next.clone()].into(),
+        deferred: Default::default(),
+        after: After::Loop,
+    });
+    e.cmd(Cmd::Crossfade(if album { 6 } else { 0 }));
+    e.current = Some(first);
+    e.queue.push_back(next);
+    e.start_current();
+    e.play_loaded(short_audio(8192));
+    e.prefetch = Some(("2".into(), short_audio(-8192)));
+    e.tick();
+    (e, mix)
+}
+
+#[test]
+fn ready_track_starts_on_the_next_frame_without_waiting_for_a_player_tick() {
+    for album in [false, true] {
+        let (mut e, mut mix) = short_playlist(album);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !e.health.draining() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        let frames: Vec<_> = mix.by_ref().take(2 * (2 + 4_800 + 960)).collect();
+        assert_eq!(frames.len(), 2 * (2 + 4_800 + 960));
+        assert!(frames[4..9604].iter().all(|v| *v > 0.22));
+        assert!(frames[9604..].iter().all(|v| *v < -0.22));
+        e.tick();
+        assert_eq!(e.current.as_ref().unwrap().id, "2");
+        assert!(!e.paused);
+        assert!(e.pos() >= 0.014 && e.pos() <= 0.021);
+        assert_eq!(e.health.gap(), 0.0);
+    }
+}
+
+#[test]
+fn changing_the_next_track_discards_the_armed_stream() {
+    let (mut e, mut mix) = short_playlist(false);
+    assert!(e.joining());
+    assert_eq!(mix.by_ref().take(1024).count(), 1024);
+    e.cmd(Cmd::Enqueue {
+        track: tests::test_song(3),
+        next: true,
+    });
+    e.tick();
+    assert!(e.overlap.is_none());
+    assert_eq!(e.queue.front().unwrap().id, "3");
+    assert!(mix.by_ref().take(14_400).all(|v| v >= 0.0));
+    drop(e);
+    assert!(mix.take(1024).count() < 1024);
+}
+
+#[test]
+fn user_skip_releases_the_next_stream_even_before_track_end() {
+    let (mut e, mut mix) = short_playlist(false);
+    assert!(e.joining());
+    assert_eq!(mix.by_ref().take(1024).count(), 1024);
+    e.cmd(Cmd::Next);
+    assert_eq!(e.current.as_ref().unwrap().id, "2");
+    let samples: Vec<_> = mix.by_ref().take(4800).collect();
+    assert_eq!(samples.len(), 4800);
+    assert!(samples[512..].iter().all(|s| *s < -0.22));
+}
+
+#[test]
+fn pausing_before_track_end_keeps_the_armed_track_silent() {
+    let (mut e, mut mix) = short_playlist(true);
+    assert!(e.joining());
+    assert_eq!(mix.by_ref().take(1024).count(), 1024);
+    e.cmd(Cmd::Pause);
+    let samples: Vec<_> = mix.by_ref().take(14_400).collect();
+    assert_eq!(samples.len(), 14_400);
+    assert!(samples[512..].iter().all(|s| *s == 0.0));
+    assert_eq!(e.overlap.as_ref().unwrap().elapsed(), 0.0);
+    e.cmd(Cmd::Resume);
+    assert!(mix.by_ref().take(4096).skip(512).all(|s| s > 0.22));
+    e.cmd(Cmd::Repeat(Repeat::One));
+    assert!(e.overlap.is_none());
+    assert!(mix.by_ref().take(14_400).all(|v| v >= 0.0));
+}
+
 #[test]
 fn prefetch_delivers_audio_ahead_of_the_transition_without_repeating_the_entrance() {
     let dir = tempfile::tempdir().unwrap();
@@ -143,6 +259,7 @@ fn exhausted_studio_transition_does_not_freeze_the_player() {
         health: Default::default(),
         control: Default::default(),
         tempo: None,
+        after: None,
         outgoing: None,
         cue: 0.0,
         standby: None,
@@ -372,6 +489,7 @@ fn active_render() -> Engine {
         health: Default::default(),
         control: Default::default(),
         tempo: None,
+        after: None,
         outgoing: Some((2.5, tempo, 0.25)),
         cue: 0.0,
         standby: Some(Decoder::new(buffer.reader()).unwrap()),

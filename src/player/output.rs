@@ -6,18 +6,21 @@ pub(super) struct Stream {
     channels: u16,
     rate: u32,
     priming: u16,
+    gate: Option<Arc<Gate>>,
 }
 
 impl Stream {
     pub(super) fn new(
         queue: rodio::queue::SourcesQueueOutput<f32>,
         format: &impl Source<Item = f32>,
+        after: Option<&StartAfter>,
     ) -> Self {
         Self {
             queue,
             channels: format.channels(),
             rate: format.sample_rate(),
             priming: 2 * format.channels(),
+            gate: after.map(|after| after.0.clone()),
         }
     }
 }
@@ -29,6 +32,20 @@ impl Iterator for Stream {
         if self.priming != 0 {
             self.priming -= 1;
             return Some(0.0);
+        }
+        if let Some(gate) = &self.gate {
+            match gate.command.load(Ordering::Acquire) {
+                CANCELLED => return None,
+                command
+                    if command == PREPARING
+                        || (command == WAITING
+                            && gate.previous.load(Ordering::Acquire) != ENDED) =>
+                {
+                    self.priming = self.channels - 1;
+                    return Some(0.0);
+                }
+                _ => self.gate = None,
+            }
         }
         self.queue.next()
     }
@@ -51,10 +68,45 @@ impl Source for Stream {
 
 use crate::audio_decoder::Decoder;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicU8, Ordering},
     mpsc::{sync_channel, Receiver, TryRecvError},
     Arc,
 };
+
+const DECODING: u8 = 0;
+const DRAINING: u8 = 1;
+const ENDED: u8 = 2;
+const FAILED: u8 = 3;
+
+const PREPARING: u8 = 0;
+const WAITING: u8 = 3;
+const RELEASED: u8 = 1;
+const CANCELLED: u8 = 2;
+
+struct Gate {
+    command: AtomicU8,
+    previous: Arc<AtomicU8>,
+}
+
+pub(super) struct StartAfter(Arc<Gate>);
+
+impl StartAfter {
+    pub(super) fn arm(&self) {
+        self.0.command.store(WAITING, Ordering::Release);
+    }
+
+    pub(super) fn release(self) {
+        self.0.command.store(RELEASED, Ordering::Release);
+    }
+}
+
+impl Drop for StartAfter {
+    fn drop(&mut self) {
+        if self.0.command.load(Ordering::Relaxed) != RELEASED {
+            self.0.command.store(CANCELLED, Ordering::Release);
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Health {
@@ -62,7 +114,7 @@ pub(super) struct Health {
     silence: Arc<AtomicU64>,
     rate: u64,
     pub(super) speed: f32,
-    failed: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
 }
 
 impl Drop for Health {
@@ -82,7 +134,18 @@ impl Health {
         self.silence.load(Ordering::Relaxed) as f32 / self.rate.max(1) as f32
     }
     pub(super) fn failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
+        self.state.load(Ordering::Acquire) == FAILED
+    }
+
+    pub(super) fn draining(&self) -> bool {
+        self.state.load(Ordering::Acquire) == DRAINING
+    }
+
+    pub(super) fn after(&self) -> StartAfter {
+        StartAfter(Arc::new(Gate {
+            command: AtomicU8::new(PREPARING),
+            previous: self.state.clone(),
+        }))
     }
 }
 
@@ -93,6 +156,7 @@ struct Block {
 
 pub(super) struct Buffered {
     head: Option<crate::audio_decoder::Intro>,
+    state: Arc<AtomicU8>,
     queue: Receiver<Block>,
     current: Block,
     offset: usize,
@@ -157,9 +221,9 @@ impl Buffered {
             speed,
             rate: u64::from(rate) * u64::from(channels),
             silence: Default::default(),
-            failed: Default::default(),
+            state: Arc::new(AtomicU8::new(DECODING)),
         };
-        let failed = health.failed.clone();
+        let state = health.state.clone();
         let count = 1024 / usize::from(channels) * usize::from(channels);
         let mut current = Block {
             data: [0.0; 1024],
@@ -192,32 +256,31 @@ impl Buffered {
                     }
                     true
                 });
-                if src.failed() {
-                    failed.store(true, Ordering::Release);
-                }
-                return;
-            }
-            loop {
-                let mut block = Block {
-                    data: [0.0; 1024],
-                    len: 0,
-                };
-                for x in &mut block.data[..count] {
-                    let Some(v) = src.next() else { break };
-                    *x = v;
-                    block.len += 1;
-                }
-                let last = block.len < count;
-                if last && src.failed() {
-                    failed.store(true, Ordering::Release);
-                }
-                if block.len == 0 || send.send(block).is_err() || last {
-                    break;
+            } else {
+                loop {
+                    let mut block = Block {
+                        data: [0.0; 1024],
+                        len: 0,
+                    };
+                    for x in &mut block.data[..count] {
+                        let Some(v) = src.next() else { break };
+                        *x = v;
+                        block.len += 1;
+                    }
+                    let last = block.len < count;
+                    if block.len == 0 || send.send(block).is_err() || last {
+                        break;
+                    }
                 }
             }
+            state.store(
+                if src.failed() { FAILED } else { DRAINING },
+                Ordering::Release,
+            );
         });
         Self {
             head,
+            state: health.state.clone(),
             queue,
             current,
             offset: 0,
@@ -246,10 +309,18 @@ impl Iterator for Buffered {
                     self.current = block;
                     self.offset = 0;
                 }
-                Err(TryRecvError::Disconnected) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    let end = match self.state.load(Ordering::Acquire) {
+                        DRAINING | ENDED => ENDED,
+                        _ => FAILED,
+                    };
+                    self.state.store(end, Ordering::Release);
+                    return None;
+                }
                 Err(TryRecvError::Empty) => {
                     self.silent = usize::from(self.channels) * 32;
-                    self.silence.fetch_add(self.silent as u64, Ordering::Relaxed);
+                    self.silence
+                        .fetch_add(self.silent as u64, Ordering::Relaxed);
                     self.fade = self.silent;
                 }
             }
