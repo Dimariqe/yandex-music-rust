@@ -158,14 +158,33 @@ fn decoder(buffer: &Arc<Buf>, at: f32) -> Result<Decoder> {
     Ok(source)
 }
 
-fn track_grid(buffer:&Arc<Buf>,from:f32)->Result<Arc<super::beats::Beats>>{
-    let source=decoder(buffer,from)?;
-    if !(1..=2).contains(&source.channels()){return Err("Неподдерживаемое число каналов".into());}
-    let rate=source.sample_rate();
-    let channels=usize::from(source.channels());
-    let pcm:Vec<_>=source.take(rate as usize*30*channels).collect();
-    let mono:Vec<_>=pcm.chunks_exact(channels).map(|p|p.iter().sum::<f32>()/channels as f32).collect();
-    let samples=spectral::resample(&mono,1,rate,22050);
+fn track_grid(buffer: &Arc<Buf>, from: f32) -> Result<Arc<super::beats::Beats>> {
+    let mut source = decoder(buffer, from)?;
+    if !(1..=2).contains(&source.channels()) {
+        return Err("Неподдерживаемое число каналов".into());
+    }
+    let rate = source.sample_rate();
+    let channels = usize::from(source.channels());
+    let count = rate as usize * 30;
+    let mono = if channels == 1 {
+        source.take_samples(count)
+    } else {
+        let mut mono = Vec::with_capacity(count.min(131_072));
+        source.read_pcm(count * channels, |block| {
+            mono.extend(
+                block
+                    .chunks_exact(channels)
+                    .map(|p| p.iter().sum::<f32>() / channels as f32),
+            );
+        });
+        mono
+    };
+    drop(source);
+    let samples = if rate == 22050 {
+        mono
+    } else {
+        spectral::resample(&mono, 1, rate, 22050)
+    };
     super::beats::Beats::analyse(&samples).map(Arc::new)
 }
 
@@ -890,7 +909,7 @@ fn render_pair(
     }
     let length = plan.end - plan.start;
     let count = ((length + 0.12) * rate as f32).round() as usize * channels;
-    let input: Vec<_> = intro.by_ref().take(count).collect();
+    let input = intro.take_samples(count);
     if input.len() < count {
         return Err("Недостаточно аудио для перехода".into());
     }
@@ -906,26 +925,31 @@ fn render_pair(
         return Err("Не поддерживается многоканальное сведение".into());
     }
     let out_count = ((length + 0.12) * left_rate as f32).ceil() as usize * left_ch;
-    let left: Vec<_> = source.take(out_count).collect();
-    let left = spectral::resample(&left, left_ch, left_rate, rate);
-    let left: Vec<_> = (0..input.len() / channels)
-        .flat_map(|i| {
-            (0..channels).map({
-                let left = &left;
-                move |ch| {
-                    if channels == 1 && left_ch == 2 {
-                        (left.get(i * 2).copied().unwrap_or(0.0) + left.get(i * 2 + 1).copied().unwrap_or(0.0)) * 0.5
-                    } else {
-                        left.get(i * left_ch + ch.min(left_ch - 1)).copied().unwrap_or(0.0)
-                    }
-                }
-            })
-        })
-        .collect();
+    let mut left = source.take_samples(out_count);
+    drop(source);
+    if left_rate != rate {
+        left = spectral::resample(&left, left_ch, left_rate, rate);
+    }
+    if channels == left_ch {
+        left.resize(input.len(), 0.0);
+    } else if channels == 1 {
+        for i in 0..left.len() / 2 {
+            left[i] = (left[2 * i] + left[2 * i + 1]) * 0.5;
+        }
+        left.truncate(left.len() / 2);
+        left.resize(input.len(), 0.0);
+    } else {
+        left.resize(input.len() / 2, 0.0);
+        left.resize(input.len(), 0.0);
+        for i in (0..left.len() / 2).rev() {
+            left[2 * i + 1] = left[i];
+            left[2 * i] = left[i];
+        }
+    }
     if plan.key_clash {
         style = Style::FilterReverb;
     }
-    let after_intro: Vec<_> = intro.by_ref().take(4 * rate as usize * channels).collect();
+    let after_intro = intro.take_samples(4 * rate as usize * channels);
     let mut context = VocalContext::default();
     struct Preview {
         word: Option<(f32, f32)>,

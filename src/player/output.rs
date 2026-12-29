@@ -169,7 +169,7 @@ pub(super) struct Buffered {
 }
 
 fn stretch_stream(
-    src: &mut impl Iterator<Item = f32>,
+    mut fill: impl FnMut(&mut [f32]) -> usize,
     channels: usize,
     rate: u32,
     speed: f32,
@@ -180,12 +180,7 @@ fn stretch_stream(
     let mut input = vec![0.0; stretch.input_latency() * channels];
     let mut output = vec![0.0; 512 * channels];
     let mut read = |dst: &mut [f32]| {
-        let mut n = 0;
-        for x in dst.iter_mut() {
-            let Some(v) = src.next() else { break };
-            *x = v;
-            n += 1;
-        }
+        let n = fill(dst);
         dst[n..].fill(0.0);
         n / channels
     };
@@ -212,7 +207,7 @@ fn stretch_stream(
 }
 
 fn decode_blocks(
-    src: &mut impl Iterator<Item = f32>,
+    mut fill: impl FnMut(&mut [f32]) -> usize,
     channels: u16,
     rate: u32,
     speed: f32,
@@ -220,7 +215,7 @@ fn decode_blocks(
 ) {
     let count = 1024 / usize::from(channels) * usize::from(channels);
     if speed != 1.0 {
-        stretch_stream(src, usize::from(channels), rate, speed, |samples| {
+        stretch_stream(fill, usize::from(channels), rate, speed, |samples| {
             for chunk in samples.chunks(count) {
                 let mut block = Block {
                     data: [0.0; 1024],
@@ -239,11 +234,7 @@ fn decode_blocks(
                 data: [0.0; 1024],
                 len: 0,
             };
-            for x in &mut block.data[..count] {
-                let Some(v) = src.next() else { break };
-                *x = v;
-                block.len += 1;
-            }
+            block.len = fill(&mut block.data[..count]);
             let last = block.len < count;
             if block.len == 0 || send.send(block).is_err() || last {
                 break;
@@ -301,12 +292,11 @@ impl Buffered {
             };
             let ready = src.current_frame_len().unwrap_or_default().min(count);
             let ready = frames.map_or(ready, |n| ready.min(n * usize::from(channels)));
-            for sample in src.by_ref().take(ready) {
-                current.data[current.len] = match frames {
-                    Some(n) => sample * excerpt_gain(current.len / usize::from(channels), n, rate),
-                    None => sample,
-                };
-                current.len += 1;
+            current.len = src.read_into(&mut current.data[..ready]);
+            if let Some(total) = frames {
+                for (i, sample) in current.data[..current.len].iter_mut().enumerate() {
+                    *sample *= excerpt_gain(i / usize::from(channels), total, rate);
+                }
             }
             head
         } else {
@@ -317,14 +307,19 @@ impl Buffered {
         std::thread::spawn(move || {
             if let Some(frames) = frames {
                 let ch = usize::from(channels);
-                let mut part = src
-                    .by_ref()
-                    .take(frames * ch - filled)
-                    .enumerate()
-                    .map(|(i, x)| x * excerpt_gain((filled + i) / ch, frames, rate));
-                decode_blocks(&mut part, channels, rate, speed, &send);
+                let mut offset = filled;
+                let part = |dst: &mut [f32]| {
+                    let n = (frames * ch - offset).min(dst.len());
+                    let read = src.read_into(&mut dst[..n]);
+                    for (i, x) in dst[..read].iter_mut().enumerate() {
+                        *x *= excerpt_gain((offset + i) / ch, frames, rate);
+                    }
+                    offset += read;
+                    read
+                };
+                decode_blocks(part, channels, rate, speed, &send);
             } else {
-                decode_blocks(&mut src, channels, rate, speed, &send);
+                decode_blocks(|dst| src.read_into(dst), channels, rate, speed, &send);
             }
             state.store(
                 if src.failed() { FAILED } else { DRAINING },
@@ -416,6 +411,17 @@ impl Source for Buffered {
 #[cfg(test)]
 mod speed_tests {
     use super::*;
+    fn read_samples(mut src: impl Iterator<Item = f32>) -> impl FnMut(&mut [f32]) -> usize {
+        move |dst| {
+            let mut n = 0;
+            for (p, sample) in dst.iter_mut().zip(&mut src) {
+                *p = sample;
+                n += 1;
+            }
+            n
+        }
+    }
+
     #[test]
     fn preserves_pitch_stereo_and_track_length() {
         for speed in [0.75, 1.25, 1.5, 2.0] {
@@ -425,7 +431,7 @@ mod speed_tests {
                 [x, x]
             });
             let mut audio = Vec::new();
-            stretch_stream(&mut input, 2, 44100, speed, |block| {
+            stretch_stream(read_samples(&mut input), 2, 44100, speed, |block| {
                 audio.extend_from_slice(block);
                 true
             });
@@ -483,13 +489,19 @@ mod speed_tests {
     #[test]
     fn partial_blocks_drain_and_cancel() {
         let mut len = 0;
-        stretch_stream(&mut [0.1; 99].into_iter(), 1, 48000, 0.75, |data| {
-            len += data.len();
-            true
-        });
+        stretch_stream(
+            read_samples([0.1; 99].into_iter()),
+            1,
+            48000,
+            0.75,
+            |data| {
+                len += data.len();
+                true
+            },
+        );
         assert_eq!(len, 132);
         let mut called = 0;
-        stretch_stream(&mut std::iter::repeat(0.0), 1, 48000, 2.0, |_| {
+        stretch_stream(read_samples(std::iter::repeat(0.0)), 1, 48000, 2.0, |_| {
             called += 1;
             false
         });

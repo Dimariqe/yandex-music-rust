@@ -54,7 +54,7 @@ pub(super) fn read(buffer: &Arc<Buf>, duration: f32, active: &impl Fn() -> bool)
     if !(1..=2).contains(&channels) { return Err("Не поддерживается многоканальный трек".into()); }
     let step = (rate as f32 * 2.4).round() as usize * channels;
     let chunk = rate as usize * 3 * channels;
-    let mut samples: Vec<_> = decoder.by_ref().take(chunk).collect();
+    let mut samples = decoder.take_samples(chunk);
     let mut at = 0.0;
     let detector = super::articulation::Articulation::new();
     let mut windows = Vec::new();
@@ -83,9 +83,13 @@ pub(super) fn read(buffer: &Arc<Buf>, duration: f32, active: &impl Fn() -> bool)
             };
             windows.push(Window { at: at + i as f32 * 0.48, energy, change: 0.0, attack: attacks[i], tags, section: Section::Unknown });
         }
-        if samples.len() < chunk { break; }
-        samples.drain(..step);
-        samples.extend(decoder.by_ref().take(step));
+        if samples.len() < chunk {
+            break;
+        }
+        samples.copy_within(step.., 0);
+        let keep = chunk - step;
+        let got = decoder.read_into(&mut samples[keep..]);
+        samples.truncate(keep + got);
         at += 2.4;
         if at > duration + 1.0 { break; }
     }

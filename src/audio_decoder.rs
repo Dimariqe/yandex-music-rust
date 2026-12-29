@@ -22,11 +22,15 @@ impl Intro {
         Self { end: pcm.len(), pcm: Arc::new(pcm), offset: 0, alignment: None }
     }
 
-    pub(crate) fn sample(&mut self, rate: u32, channels: u16) -> Option<f32> {
+    fn align(&mut self, rate: u32, channels: u16) {
         if let Some(alignment) = self.alignment.take() {
             let channels = usize::from(channels);
             self.offset = alignment.align(rate, self.offset / channels, self.pcm.len() / channels) * channels;
         }
+    }
+
+    pub(crate) fn sample(&mut self, rate: u32, channels: u16) -> Option<f32> {
+        self.align(rate, channels);
         if self.offset >= self.end { return None; }
         let sample = self.pcm[self.offset];
         self.offset += 1;
@@ -193,12 +197,67 @@ impl Decoder {
         }
     }
 
+    pub(crate) fn read_pcm(&mut self, mut count: usize, mut consume: impl FnMut(&[f32])) {
+        if count == 0 {
+            return;
+        }
+        if let Some(intro) = &mut self.intro {
+            intro.align(self.rate, self.channels);
+            let take = count.min(intro.end.saturating_sub(intro.offset));
+            if take > 0 {
+                consume(&intro.pcm[intro.offset..intro.offset + take]);
+                intro.offset += take;
+                count -= take;
+            }
+            if count == 0 {
+                return;
+            }
+            self.intro = None;
+        }
+        while count > 0 && self.ready_samples() {
+            let samples = &self.frames.samples()[self.offset..];
+            let take = count.min(samples.len());
+            consume(&samples[..take]);
+            self.offset += take;
+            count -= take;
+        }
+    }
+
+    pub(crate) fn read_into(&mut self, dst: &mut [f32]) -> usize {
+        let mut n = 0;
+        self.read_pcm(dst.len(), |part| {
+            dst[n..n + part.len()].copy_from_slice(part);
+            n += part.len();
+        });
+        n
+    }
+
+    pub(crate) fn take_samples(&mut self, count: usize) -> Vec<f32> {
+        let mut samples = Vec::with_capacity(count.min(131_072));
+        self.read_pcm(count, |part| samples.extend_from_slice(part));
+        samples
+    }
+
+    fn ready_samples(&mut self) -> bool {
+        while self.offset >= self.frames.samples().len() {
+            if self.ended {
+                return false;
+            }
+            if let Err(err) = self.fill(None) {
+                self.failed =
+                    !matches!(err,Error::IoError(e) if e.kind()==std::io::ErrorKind::UnexpectedEof);
+                self.ended = true;
+                return false;
+            }
+        }
+        true
+    }
+
     pub(crate) fn prime(&mut self) {
         if self.intro.is_some() || self.ended { return; }
         let channels = usize::from(self.channels);
         let count = (self.rate as usize / 4).min(131_072 / channels) * channels;
-        let mut pcm = Vec::with_capacity(count);
-        pcm.extend(self.by_ref().take(count));
+        let pcm = self.take_samples(count);
         if !pcm.is_empty() {
             self.intro = Some(Intro::new(pcm));
         }
@@ -211,7 +270,7 @@ impl Decoder {
         let prefix = frames.checked_mul(channels)?;
         let lookahead = if tempo.ramp_offset.is_some() { self.rate as usize / 6 } else { 0 };
         let count = prefix.checked_add(lookahead * channels)?;
-        let samples: Vec<_> = self.by_ref().take(count).collect();
+        let samples = self.take_samples(count);
         let mut intro = tempo.render_prefix(&samples, self.rate, channels)?;
         intro.extend_from_slice(&samples[prefix..]);
         self.intro = Some(Intro::new(intro));
@@ -313,13 +372,8 @@ impl Iterator for Decoder {
             if let Some(sample) = intro.sample(self.rate, self.channels) { return Some(sample); }
             self.intro = None;
         }
-        if self.offset == self.frames.samples().len() {
-            if self.ended { return None; }
-            if let Err(err)=self.fill(None) {
-                self.failed = !matches!(err,Error::IoError(e) if e.kind()==std::io::ErrorKind::UnexpectedEof);
-                self.ended=true;
-                return None;
-            }
+        if !self.ready_samples() {
+            return None;
         }
         let sample = self.frames.samples()[self.offset];
         self.offset += 1;
@@ -418,6 +472,76 @@ mod tests {
         wav.extend(bytes.to_le_bytes());
         wav.extend(samples.iter().flat_map(|x| x.to_le_bytes()));
         wav
+    }
+
+    #[test]
+    fn block_reads_preserve_channel_order_and_every_sample_across_the_intro_and_end() {
+        let signal: Vec<_> = (0..63_578)
+            .map(|i| (i % 500 - 250) as f32 / 320.0)
+            .collect();
+        for bytes in [
+            floating_wave(&signal),
+            test_flac32().to_vec(),
+            test_aac(),
+            test_flac().to_vec(),
+        ] {
+            let open = || Decoder::new(std::io::Cursor::new(bytes.clone())).unwrap();
+            let original = open().collect::<Vec<_>>();
+            assert!(!original.is_empty());
+            for prefix in [false, true] {
+                let mut decoder = open();
+                let mut expected = Vec::new();
+                if prefix {
+                    decoder.prime();
+                    decoder.replace_intro(vec![0.02, -0.75, 0.1, -0.1]);
+                    expected.extend([0.02, -0.75, 0.1, -0.1]);
+                }
+                expected.extend_from_slice(&original);
+                let mut got = Vec::new();
+                assert_eq!(decoder.read_into(&mut []), 0);
+                assert!(decoder.take_samples(0).is_empty());
+                while let Some(sample) = decoder.next() {
+                    got.push(sample);
+                    let mut block = [f32::NAN; 273];
+                    let n = decoder.read_into(&mut block);
+                    assert!(block[n..].iter().all(|v| v.is_nan()));
+                    got.extend_from_slice(&block[..n]);
+                    got.extend(decoder.take_samples(1913));
+                }
+                assert_eq!(got.len(), expected.len());
+                assert!(got
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+                assert!(!decoder.failed());
+                assert!(decoder.take_samples(11).is_empty());
+                assert_eq!(decoder.read_into(&mut [0.0; 44]), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn block_reads_do_not_replay_a_failed_packet_or_mix_old_samples_after_seeking() {
+        let mut signal = vec![0.1; 96_000];
+        signal[48_000..64_000].fill(-0.2);
+        signal[64_000..].fill(f32::NAN);
+        let open = || Decoder::new(std::io::Cursor::new(floating_wave(&signal))).unwrap();
+        let mut d = open();
+        d.prime();
+        let first = d.take_samples(37);
+        assert!(first.iter().all(|&x| x == 0.1));
+        d.try_seek(Duration::from_millis(512)).unwrap();
+        let mut part = vec![f32::NAN; signal.len()];
+        let n = d.read_into(&mut part);
+        assert!(n > 0 && n <= 64_000 - 49_152);
+        assert!(part[..n].iter().all(|&x| x == -0.2));
+        assert!(part[n..].iter().all(|v| v.is_nan()));
+        assert!(d.failed());
+        assert_eq!(d.read_into(&mut part), 0);
+        assert_eq!(d.next(), None);
+        d.try_seek(Duration::ZERO).unwrap();
+        assert_eq!(d.take_samples(87), vec![0.1; 87]);
+        assert!(!d.failed());
     }
 
     #[test]
