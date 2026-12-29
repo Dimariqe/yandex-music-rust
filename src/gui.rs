@@ -151,10 +151,51 @@ impl WaveRequest {
 }
 
 #[derive(Default)]
+struct ContentPreference {
+    confirmed: Option<bool>,
+    writing: bool,
+    request: crate::stream::Pending,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PreferenceAction {
+    Done,
+    SaveLatest,
+    Restore(bool),
+}
+
+impl ContentPreference {
+    fn begin(&mut self, previous: bool) -> Option<Arc<crate::stream::Load>> {
+        if self.writing {
+            return None;
+        }
+        self.confirmed.get_or_insert(previous);
+        self.writing = true;
+        Some(self.request.begin())
+    }
+
+    fn finish(&mut self, sent: bool, desired: bool, actual: Option<bool>) -> PreferenceAction {
+        self.writing = false;
+        if let Some(value) = actual {
+            self.confirmed = Some(value);
+        }
+        let saved = self.confirmed.unwrap_or(!sent);
+        if sent != desired && actual != Some(desired) {
+            PreferenceAction::SaveLatest
+        } else if saved != desired {
+            PreferenceAction::Restore(saved)
+        } else {
+            PreferenceAction::Done
+        }
+    }
+}
+
+#[derive(Default)]
 struct AccountReads {
     likes: crate::stream::Pending,
     profile: crate::stream::Pending,
     settings: crate::stream::Pending,
+    reduction: ContentPreference,
     wheel: crate::stream::Pending,
     wheel_retry: WaveReadRetry,
     filters: crate::stream::Pending,
@@ -859,7 +900,6 @@ impl Ctx {
                 });
             });
         });
-        let revision = AI_REVISION.load(Ordering::Acquire);
         crate::net::background(move || {
             let settings = net.api.account_settings(&prefs).ok();
             if prefs.cancelled() {
@@ -880,11 +920,10 @@ impl Ctx {
                     }
                     let ui = c.ui();
                     let app = ui.global::<App>();
-                    if let Some(on) =
-                        less_ai.filter(|_| AI_REVISION.load(Ordering::Acquire) == revision)
+                    if let Some(on) = less_ai
+                        .filter(|_| c.st.borrow().account_reads.reduction.confirmed.is_none())
                     {
-                        crate::api::LESS_AI.store(on, std::sync::atomic::Ordering::Relaxed);
-                        app.set_less_ai(on);
+                        Self::show_reduction(&app, on);
                     }
                     if app.get_macos() && !app.get_logged_out() && c.st.borrow().uid == net.uid {
                         let color = collection_hue
@@ -2253,7 +2292,6 @@ impl UpdatePoll {
     }
 }
 
-static AI_REVISION:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 
 fn show_update_settings(app: &App<'_>, cfg: &Config) {
     app.set_check_updates(cfg.check_updates);
@@ -3719,9 +3757,7 @@ impl Ctx {
         app.set_search_text(SharedString::new());
         app.set_searching(false);
         app.set_menu_open(false);
-        app.set_less_ai(false);
-        AI_REVISION.fetch_add(1,Ordering::AcqRel);
-        crate::api::LESS_AI.store(false, Ordering::Relaxed);
+        Self::show_reduction(&app, false);
         app.set_wave_filters_open(false);
         app.set_wave_rooms_open(false);
         app.set_wave_rooms_busy(false);
@@ -4327,6 +4363,60 @@ impl Ctx {
         });
     }
 
+    fn show_reduction(app: &App, on: bool) {
+        app.set_less_ai(on);
+        crate::api::LESS_AI.store(on, Ordering::Relaxed);
+    }
+
+    fn save_reduction(self: &Rc<Self>, net: Net, on: bool) {
+        let Some(load) = self.st.borrow_mut().account_reads.reduction.begin(!on) else {
+            return;
+        };
+        crate::net::background(move || {
+            let actual = match net.api.set_account_setting(
+                "aiContentReductionEnabled",
+                if on { "true" } else { "false" },
+                &load,
+            ) {
+                Ok(()) => Some(on),
+                Err(_) if load.cancelled() => return,
+                Err(e) => {
+                    log(format!("Не удалось сохранить настройку: {e}"));
+                    net.api
+                        .account_settings(&load)
+                        .ok()
+                        .and_then(|v| v.get("aiContentReductionEnabled")?.as_bool())
+                }
+            };
+            if load.cancelled() {
+                return;
+            }
+            let _ = slint::invoke_from_event_loop(move || {
+                with_ctx(|c| {
+                    if !c.current_session(&net) {
+                        return;
+                    }
+                    let ui = c.ui();
+                    let app = ui.global::<App>();
+                    let desired = app.get_less_ai();
+                    let action =
+                        c.st.borrow_mut()
+                            .account_reads
+                            .reduction
+                            .finish(on, desired, actual);
+                    match action {
+                        PreferenceAction::SaveLatest => c.save_reduction(net, desired),
+                        PreferenceAction::Restore(value) => {
+                            Self::show_reduction(&app, value);
+                            c.toast("Не удалось сохранить настройку");
+                        }
+                        PreferenceAction::Done => {}
+                    }
+                })
+            });
+        });
+    }
+
     fn setting(self: &Rc<Self>, id: &str) {
         if id == "speed" {
             let ui = self.ui();
@@ -4416,25 +4506,12 @@ impl Ctx {
                 st.cfg.save();
             }
             "less-ai" => {
-                let Some(net)=self.st.borrow().net.clone() else {return;};
+                let Some(net) = self.st.borrow().net.clone() else {
+                    return;
+                };
                 let on = !app.get_less_ai();
-                let revision=AI_REVISION.fetch_add(1,Ordering::AcqRel)+1;
-                app.set_less_ai(on);
-                crate::api::LESS_AI.store(on,Ordering::Relaxed);
-                crate::net::background(move||{
-                    static SERIAL:std::sync::Mutex<()>=std::sync::Mutex::new(());
-                    let _lock=SERIAL.lock().unwrap();
-                    if AI_REVISION.load(Ordering::Acquire)!=revision{return;}
-                    if let Err(e)=net.api.set_account_setting("aiContentReductionEnabled",if on {"true"}else{"false"}){
-                        let actual=net.api.account_settings(&crate::stream::Load::default()).ok().and_then(|v|v.get("aiContentReductionEnabled")?.as_bool()).unwrap_or(!on);
-                        let _=slint::invoke_from_event_loop(move||with_ctx(|c|{
-                            if revision!=AI_REVISION.load(Ordering::Acquire)||!c.current_session(&net){return;}
-                            c.ui().global::<App>().set_less_ai(actual);
-                            crate::api::LESS_AI.store(actual,Ordering::Relaxed);
-                            c.toast(format!("Не удалось сохранить настройку: {e}"));
-                        }));
-                    }
-                });
+                Self::show_reduction(&app, on);
+                self.save_reduction(net, on);
             }
             "download-dir" => {
                 if self.st.borrow().transfers.running() {

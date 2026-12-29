@@ -1425,7 +1425,7 @@ mod playlist_write_tests {
                     "artist" => api.like_entity("42", "artists", "19", false),
                     "pin" => api.pin("album:19", true),
                     "dislike" => api.dislike("42", "19:5"),
-                    "settings" => api.set_account_setting("value", "true"),
+                    "settings" => api.set_account_setting("value", "true", &Load::default()),
                     _ => unreachable!(),
                 });
                 server.request().respond(status, reply);
@@ -2498,11 +2498,12 @@ impl Api {
         load.wait(self.get_result("/account/settings", 2 << 20))
     }
 
-    pub fn set_account_setting(&self, key: &str, value: &str) -> Res<()> {
-        self.send_change(
-            self.req(Method::POST, "/account/settings")
-                .form(&[(key, value)]),
-        )
+    pub fn set_account_setting(&self, key: &str, value: &str, load: &Load) -> Res<()> {
+        Self::commit_result(load.post_form(
+            self.req(Method::POST, "/account/settings"),
+            &[(key, value.to_owned())],
+            2 << 20,
+        )?)
     }
 
     /// Запрос к API или по адресу из ответа сервера. Токен добавляется, только если адрес

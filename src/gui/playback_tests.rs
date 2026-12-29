@@ -2963,6 +2963,70 @@ fn stale_lyrics_close_the_connection_then_fall_back_to_plain_text_and_retry() {
 }
 
 #[test]
+fn recommendation_writes_converge_on_the_final_click_or_the_last_confirmed_value() {
+    use PreferenceAction::*;
+    for initial in [false, true] {
+        let on = !initial;
+        for receipt in [None, Some(initial), Some(on)] {
+            let mut state = ContentPreference::default();
+            let load = state.begin(initial).unwrap();
+            assert!(state.begin(on).is_none());
+            assert!(!load.cancelled());
+            let action = state.finish(on, initial, receipt);
+            if receipt == Some(initial) {
+                assert_eq!(action, Done);
+                continue;
+            }
+            assert_eq!(action, SaveLatest);
+            let retry = state.begin(on).unwrap();
+            assert!(load.cancelled());
+            assert!(!retry.cancelled());
+            let next = state.finish(initial, initial, None);
+            assert_eq!(
+                next,
+                if receipt == Some(on) {
+                    Restore(on)
+                } else {
+                    Done
+                }
+            );
+        }
+        let mut state = ContentPreference::default();
+        let _load = state.begin(initial).unwrap();
+        for _ in 0..120 {
+            assert!(state.begin(on).is_none());
+        }
+        assert_eq!(state.finish(on, on, Some(on)), Done);
+        let _load = state.begin(on).unwrap();
+        assert_eq!(state.finish(initial, initial, None), Restore(on));
+    }
+}
+
+#[test]
+fn leaving_the_account_stops_a_pending_recommendation_setting_without_another_write() {
+    let server = crate::test_server::Server::new();
+    let (ctx, ui, _net, _commands) = test_view(server.api());
+    let app = ui.global::<App>();
+    assert!(!app.get_less_ai());
+    app.invoke_setting("less-ai".into());
+    let request = server.request();
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.path, "/account/settings");
+    assert_eq!(request.body, "aiContentReductionEnabled=true");
+    assert!(app.get_less_ai());
+    for _ in 0..51 {
+        app.invoke_setting("less-ai".into());
+    }
+    assert!(!app.get_less_ai());
+    server.assert_idle();
+    ctx.end_session();
+    request.expect_closed();
+    assert!(!ctx.st.borrow().account_reads.reduction.writing);
+    assert!(!app.get_less_ai());
+    server.assert_idle();
+}
+
+#[test]
 fn closing_or_reopening_wave_settings_releases_each_pending_read() {
     let server = crate::test_server::Server::new();
     let (ctx, ui, _net, commands) = test_view(server.api());
