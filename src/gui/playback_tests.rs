@@ -737,6 +737,17 @@ fn view_track(id: usize) -> Track {
 }
 
 #[test]
+fn closing_the_window_releases_the_network_owner_before_thread_teardown() {
+    let (ctx, ui, net, _) = test_view(Api::new(""));
+    let owner = Rc::downgrade(&ctx);
+    drop(net);
+    drop(ui);
+    drop(ctx);
+    assert!(owner.upgrade().is_none());
+    with_ctx(|_| panic!("closed window received an event"));
+}
+
+#[test]
 fn track_menu_and_ratings_stay_on_the_song_the_listener_saw() {
     let (ctx, ui, _, commands) = test_view(Api::new(""));
     let app = ui.global::<App>();

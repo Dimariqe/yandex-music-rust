@@ -214,11 +214,11 @@ struct Ctx {
 }
 
 thread_local! {
-    static CTX: RefCell<Option<Rc<Ctx>>> = const { RefCell::new(None) };
+    static CTX: RefCell<std::rc::Weak<Ctx>> = const { RefCell::new(std::rc::Weak::new()) };
 }
 
 fn with_ctx(f: impl FnOnce(&Rc<Ctx>)) {
-    let c = CTX.with(|c| c.borrow().clone());
+    let c = CTX.with(|c| c.borrow().upgrade());
     if let Some(c) = c {
         f(&c);
     }
@@ -2279,7 +2279,7 @@ fn context(
             downloads: Default::default(),
         }),
     });
-    CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
+    CTX.with(|c| *c.borrow_mut() = Rc::downgrade(&ctx));
     ctx
 }
 
