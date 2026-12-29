@@ -1344,7 +1344,7 @@ fn quick_actions_show_navigation_and_respect_the_selected_tracks_station() {
         s.playing = true;
     });
     select("a", 0, false);
-    assert!(matches!(commands().as_slice(), [Cmd::TrackWave(t), Cmd::Resume] if t.id == "17"));
+    assert!(matches!(commands().as_slice(), [Cmd::TrackWave(t)] if t.id == "17"));
     assert!(app.get_fullscreen());
     select("a", 0, true);
     assert!(
@@ -1359,7 +1359,7 @@ fn quick_actions_show_navigation_and_respect_the_selected_tracks_station() {
         }
     });
     select("a", 0, false);
-    assert!(matches!(commands().as_slice(), [Cmd::TrackWave(t), Cmd::Resume] if t.id == "17"));
+    assert!(matches!(commands().as_slice(), [Cmd::TrackWave(t)] if t.id == "17"));
     ctx.player.set_snapshot(|s| {
         s.source = Source::Seed {
             station: "track:17".into(),
@@ -1382,6 +1382,24 @@ fn quick_actions_show_navigation_and_respect_the_selected_tracks_station() {
         commands().as_slice(),
         [Cmd::Wave(Source::Wave), Cmd::Resume]
     ));
+}
+
+#[test]
+fn explicit_queue_commands_follow_the_visible_profile_setting() {
+    let (ctx, ui, _, commands) = test_view(Api::new(""));
+    let app = ui.global::<App>();
+    let mut track = view_track(8);
+    track.explicit = true;
+    for next in [true, false] {
+        app.set_allow_explicit(false);
+        ctx.enqueue(track.clone(), next, "Очередь");
+        assert!(commands().is_empty());
+        ctx.enqueue(view_track(9), next, "Очередь");
+        assert!(matches!(commands().as_slice(), [Cmd::Enqueue {track, next: n}] if *n == next && track.id == "9"));
+        app.set_allow_explicit(true);
+        ctx.enqueue(track.clone(), next, "Очередь");
+        assert!(matches!(commands().as_slice(), [Cmd::Enqueue {track, next: n}] if *n == next && track.id == "8"));
+    }
 }
 
 #[test]

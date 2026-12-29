@@ -132,10 +132,7 @@ impl Ctx {
             }
             Action::Collection => self.navigate(Page::Collection, None, true),
             Action::Mini => self.ui().global::<App>().invoke_toggle_mini(),
-            Action::Track(t) if enqueue => {
-                self.player.send(Cmd::Enqueue { track: *t, next: true });
-                self.toast("Трек будет играть следующим");
-            }
+            Action::Track(t) if enqueue => self.enqueue(*t, true, "Трек будет играть следующим"),
             Action::Track(t) => self.play_search_track(*t, false),
             Action::Playlist(target, title) => self.open_target(&target, &title),
             Action::Artist(id, title) => {

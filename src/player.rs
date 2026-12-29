@@ -1826,17 +1826,16 @@ impl Engine {
         }
     }
 
-    fn play_list(&mut self, source: Source, tracks: TrackSequence, start: usize, selected: bool, after: After) {
-        if tracks.is_empty() {
-            return;
-        }
-        if !crate::api::allow_explicit() && tracks.iter().all(|t| t.explicit) {
+    fn play_list(&mut self, source: Source, tracks: TrackSequence, start: usize, selected: bool, after: After) -> bool {
+        if tracks.is_empty() { return false; }
+        let allow = crate::api::allow_explicit();
+        if !allow && tracks.iter().all(|t| t.explicit) {
             self.error("Здесь только треки 18+. Их можно включить в меню профиля");
-            return;
+            return false;
         }
-        if !selected && tracks.iter().all(|t| self.rules.blocked_artist(t) || (!crate::api::allow_explicit() && t.explicit)) {
+        if !selected && tracks.iter().all(|t| self.rules.blocked_artist(t) || (!allow && t.explicit)) {
             self.error("Все треки в этом списке скрыты фильтрами");
-            return;
+            return false;
         }
         self.end_current(Some("skip"), true, "other_track");
         self.clear_queue();
@@ -1851,6 +1850,7 @@ impl Engine {
         self.queue[0].user_requested = selected;
         self.set_source(source);
         self.advance(End::Skip);
+        self.current.is_some()
     }
 
     fn cmd(&mut self, c: Cmd) {
@@ -1987,6 +1987,7 @@ impl Engine {
                 self.current = Some(track);
                 self.start_current();
                 self.fetch_batch();
+                self.resume();
             }
             Cmd::SetWaveFilters { source, finish } => self.request_wave_filters(source, finish),
             Cmd::WaveRoomLeft(id) => {
@@ -1996,7 +1997,14 @@ impl Engine {
                 }
             }
             Cmd::PlayList { source, tracks, start, selected, after } => {
-                self.play_list(source, tracks.into(), start, selected, after);
+                let Some(first) = tracks.get(start) else { return };
+                if selected && !crate::api::allow_explicit() && first.explicit {
+                    self.error("Треки 18+ можно включить в меню профиля");
+                    return;
+                }
+                if self.play_list(source, tracks.into(), start, selected, after) {
+                    self.resume();
+                }
             }
             Cmd::PlayDownloads { tracks, start } => {
                 let source = Source::List { kind: ListKind::Tracks, id: "local".into(), title: "Скачанное".into() };
@@ -2048,6 +2056,10 @@ impl Engine {
                 self.cancel_overlap(OverlapExit::Resume);
             }
             Cmd::Enqueue { mut track, next } => {
+                if !crate::api::allow_explicit() && track.explicit {
+                    self.error("Треки 18+ можно включить в меню профиля");
+                    return;
+                }
                 track.user_requested = true;
                 track.batch_id.clear();
                 track.queue_index = None;
@@ -4540,6 +4552,37 @@ mod tests {
     }
 
     #[test]
+    fn only_a_valid_selection_releases_a_paused_song() {
+        let mut e = test_engine();
+        let launch = |start, selected| Cmd::PlayList {
+            source: Source::List { kind: ListKind::Album, id: "1".into(), title: "Тест".into() },
+            tracks: vec![test_song(3)].into(),
+            start,
+            selected,
+            after: After::Wave(Source::Wave),
+        };
+        e.current = Some(test_song(1));
+        e.paused = true;
+        e.queue.push_back(test_song(2));
+        e.rules.blocked.insert("3".into(), "Артист".into());
+        let generation = e.gen;
+        for cmd in [launch(0, false), launch(10, true)] {
+            e.cmd(cmd);
+            assert!(e.paused);
+            assert_eq!(e.current.as_ref().unwrap().id, "1");
+            assert_eq!(e.queue[0].id, "2");
+            assert_eq!(e.gen, generation);
+        }
+        e.cmd(launch(0, true));
+        assert_eq!(e.current.as_ref().unwrap().id, "3");
+        assert!(!e.paused);
+        e.cmd(Cmd::Pause);
+        e.cmd(Cmd::TrackWave(test_song(8)));
+        assert_eq!(e.current.as_ref().unwrap().id, "8");
+        assert!(!e.paused);
+    }
+
+    #[test]
     fn retry_restarts_failed_track_only_once() {
         let mut e = test_engine();
         e.current = Some(test_song(3));
@@ -4843,6 +4886,19 @@ fn explicit_filter_survives_repeat_and_previous() {
     // Список только из 18+ при выключенном фильтре не включается и не трогает текущий трек.
     crate::api::ALLOW_EXPLICIT.store(false, std::sync::atomic::Ordering::Relaxed);
     let kept = engine.list.as_ref().unwrap().all[0].clone();
+    let mut blocked_selection = tests::test_engine();
+    blocked_selection.current = Some(tests::test_song(4));
+    blocked_selection.queue.push_back(tests::test_song(5));
+    blocked_selection.paused = true;
+    blocked_selection.cmd(Cmd::TrackWave(kept.clone()));
+    blocked_selection.cmd(Cmd::Enqueue { track: kept.clone(), next: true });
+    blocked_selection.cmd(Cmd::PlayList {
+        source: Source::Wave,
+        tracks: vec![kept.clone(), tests::test_song(6)].into(),
+        start: 0,
+        selected: true,
+        after: After::Loop,
+    });
     let mut other = kept.clone();
     other.id = "3".into();
     engine.current = Some(kept.clone());
@@ -4850,6 +4906,10 @@ fn explicit_filter_survives_repeat_and_previous() {
     let still = engine.current.as_ref().map(|t| t.id.clone());
     let told = engine.sh().error.is_some();
     crate::api::ALLOW_EXPLICIT.store(previous, std::sync::atomic::Ordering::Relaxed);
+    assert!(blocked_selection.paused);
+    assert_eq!(blocked_selection.current.as_ref().unwrap().id, "4");
+    assert_eq!(blocked_selection.queue.len(), 1);
+    assert_eq!(blocked_selection.queue[0].id, "5");
     assert_eq!(still.as_deref(), Some("1"));
     assert!(told);
     assert_eq!(resumed.as_deref(), Some("1"));

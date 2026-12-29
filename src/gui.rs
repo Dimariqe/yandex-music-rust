@@ -1464,7 +1464,7 @@ impl Ctx {
             tracks: list.tracks.clone(), start, selected: selected.is_some(),
             after: if list.kind == ListKind::Artist { After::Loop } else { After::Wave(Source::Wave) },
         });
-        self.start();
+        self.show_started();
     }
 
     fn play_list(self: &Rc<Self>, row: i32) {
@@ -1492,14 +1492,20 @@ impl Ctx {
             start,
             after: After::Wave(wave),
         });
-        self.start();
+        self.show_started();
     }
 
     /// Пользователь что-то включил: показать плеер и снять с паузы.
     fn start(self: &Rc<Self>) {
-        self.st.borrow_mut().started = true;
         self.player.send(Cmd::Resume);
-        self.st.borrow_mut().displayed_track = None;
+        self.show_started();
+    }
+
+    fn show_started(self: &Rc<Self>) {
+        let mut st = self.st.borrow_mut();
+        st.started = true;
+        st.displayed_track = None;
+        drop(st);
         self.sync_player();
     }
 
@@ -3779,8 +3785,16 @@ impl Ctx {
             self.player.send(Cmd::PlayPause);
             return;
         }
-        if !same { self.player.send(Cmd::TrackWave(track)); }
-        self.start();
+        self.player.send(if same { Cmd::Resume } else { Cmd::TrackWave(track) });
+        self.show_started();
+    }
+
+    fn enqueue(self: &Rc<Self>, track: Track, next: bool, message: &'static str) {
+        if track.explicit && !self.ui().global::<App>().get_allow_explicit() {
+            return self.toast("Треки 18+ можно включить в меню профиля");
+        }
+        self.player.send(Cmd::Enqueue { track, next });
+        self.toast(message);
     }
 
     fn play_tracks(self: &Rc<Self>, tracks: Vec<Track>, start: usize, kind: ListKind, id: &str, title: &str) {
@@ -3799,7 +3813,7 @@ impl Ctx {
             selected: true,
             after: After::Wave(Source::Wave),
         });
-        self.start();
+        self.show_started();
     }
 
     // ---------- меню трека ----------
@@ -4456,14 +4470,8 @@ impl Ctx {
                 self.start();
             }
             "download" => self.download_tracks(None, Arc::from([t])),
-            "next" => {
-                self.player.send(Cmd::Enqueue { track: t, next: true });
-                self.toast("Трек будет следующим");
-            }
-            "last" => {
-                self.player.send(Cmd::Enqueue { track: t, next: false });
-                self.toast("Трек добавлен в конец очереди");
-            }
+            "next" => self.enqueue(t, true, "Трек будет следующим"),
+            "last" => self.enqueue(t, false, "Трек добавлен в конец очереди"),
             "dislike" => self.player.send(Cmd::Dislike(t)),
             "lyrics" => self.open_fullscreen(2),
             "share-link" => {
@@ -5038,7 +5046,7 @@ impl Ctx {
                                 selected: false,
                                 after: After::Trailer,
                             });
-                            c.start();
+                            c.show_started();
                         }
                         Err(e) => c.toast(format!("Трейлер недоступен: {e}")),
                     }
