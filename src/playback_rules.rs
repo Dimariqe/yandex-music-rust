@@ -33,8 +33,12 @@ impl Default for PlaybackRules {
 
 impl PlaybackRules {
     pub fn blocked_artist(&self, track: &Track) -> bool {
-        track.artist_list.iter().take(if self.block_features { usize::MAX } else { 1 })
-            .any(|artist| self.blocked.contains_key(&artist.id))
+        !self.blocked.is_empty()
+            && track
+                .artist_list
+                .iter()
+                .take(if self.block_features { usize::MAX } else { 1 })
+                .any(|artist| self.blocked.contains_key(&artist.id))
     }
 
     pub fn allows(&self, track: &Track, wave: bool) -> bool {
@@ -44,17 +48,48 @@ impl PlaybackRules {
         if self.blocked_artist(track) {
             return false;
         }
-        if !wave {
+        if !wave || !(self.skip_speed || self.skip_remix || self.skip_live) {
             return true;
         }
         let version_blocked = |label: &str| {
-            let lower = label.to_lowercase();
-            let words: Vec<_> = lower.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect();
-            let has = |options: &[&str]| words.iter().any(|word| options.contains(word));
-            (self.skip_remix && has(&["remix", "ремикс"]))
-                || (self.skip_live && has(&["live", "лайв", "концертная", "концертный"]))
-                || (self.skip_speed && (has(&["slowed", "spedup", "speedup", "nightcore", "ускоренная", "замедленная"])
-                    || words.windows(2).any(|w| matches!(w, ["sped" | "speed", "up"]))))
+            if label.is_empty() {
+                return false;
+            }
+            let lower;
+            let label = if label.is_ascii() {
+                label
+            } else {
+                lower = label.to_lowercase();
+                lower.as_str()
+            };
+            let mut speed = false;
+            for word in label
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|s| !s.is_empty())
+            {
+                let is = |name: &str| word.eq_ignore_ascii_case(name);
+                if self.skip_remix && (is("remix") || word == "ремикс") {
+                    return true;
+                }
+                if self.skip_live
+                    && (is("live") || matches!(word, "лайв" | "концертная" | "концертный"))
+                {
+                    return true;
+                }
+                if self.skip_speed {
+                    if (speed && is("up"))
+                        || is("slowed")
+                        || is("spedup")
+                        || is("speedup")
+                        || is("nightcore")
+                        || matches!(word, "ускоренная" | "замедленная")
+                    {
+                        return true;
+                    }
+                    speed = is("speed") || is("sped");
+                }
+            }
+            false
         };
         !version_blocked(&track.version)
             && !track.title.split(['(', '[']).skip(1).any(|s| version_blocked(s.split([')', ']']).next().unwrap_or(s)))
@@ -132,6 +167,49 @@ mod tests {
         let mut requested = original;
         requested.user_requested = true;
         assert!(rules.allows(&requested, true));
+    }
+
+    #[test]
+    fn wave_filters_distinguish_words_and_labels_in_both_languages() {
+        let mut rules = PlaybackRules::default();
+        let mut track = crate::api::parse_track(
+            &json!({"id":10,"title":"Speed Up","artists":[{"id":18,"name":"X"}]}),
+        )
+        .unwrap();
+        for version in [
+            "SpEd.Up",
+            "SPEED...UP",
+            "ускоренная",
+            "КлубНЫЙ REMIX",
+            "LiVE",
+            "КОНЦЕРТНЫЙ",
+            "ЛАЙВ",
+            "NightCore",
+        ] {
+            track.version = version.to_string();
+            assert!(!rules.allows(&track, true), "{version}");
+            assert!(rules.allows(&track, false));
+        }
+        for version in [
+            "Speed Is Up",
+            "Sped",
+            "Remixed",
+            "LIVEstream",
+            "Ночной",
+            "Original",
+            "",
+        ] {
+            track.version = version.to_string();
+            assert!(rules.allows(&track, true), "{version}");
+        }
+        track.title = "Track — Sped-Up [Ремикс] (Live)".to_string();
+        rules.skip_live = false;
+        rules.skip_remix = false;
+        assert!(!rules.allows(&track, true));
+        rules.skip_speed = false;
+        assert!(rules.allows(&track, true));
+        rules.blocked.insert("18".into(), "X".into());
+        assert!(!rules.allows(&track, true));
     }
 
     #[cfg(target_os = "macos")]

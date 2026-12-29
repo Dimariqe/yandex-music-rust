@@ -2516,14 +2516,15 @@ impl Engine {
     fn merge_likes(&self, ids: Vec<String>) {
         if ids.is_empty() { return; }
         let mut likes = self.likes.lock().unwrap();
-        let before = likes.len();
-        let incoming = ids.into_iter().filter(|id| {
-            !self.pending_likes.contains_key(id) && !self.removed_likes.contains(id)
-        });
-        Arc::make_mut(&mut likes).extend(incoming);
-        let changed = before != likes.len();
+        let mut incoming = ids
+            .into_iter()
+            .filter(|id| !self.pending_likes.contains_key(id) && !self.removed_likes.contains(id));
+        let Some(first) = incoming.find(|id| !likes.contains(id)) else {
+            return;
+        };
+        Arc::make_mut(&mut likes).extend(std::iter::once(first).chain(incoming));
         drop(likes);
-        if changed { self.sh().likes_revision += 1; }
+        self.sh().likes_revision += 1;
     }
 
     fn set_liked(&self, id: &str, liked: bool) {
@@ -2766,15 +2767,35 @@ impl Engine {
         let cursor = b
             .unavailable_tail
             .or_else(|| b.tracks.last().map(Track::full_id));
-        let mut queued: HashSet<String> = self.queue.iter().map(|t| t.id.clone()).collect();
-        if let Some(current) = &self.current { queued.insert(current.id.clone()); }
         let before = self.queue.len();
-        let now = crate::config::now_secs();
-        let daily = self.rules.unique_wave && !self.source.private_wave();
-        self.queue.extend(b.tracks.into_iter().filter(|t| {
-            (crate::api::allow_explicit() || !t.explicit) && self.rules.allows(t, true)
-                && !(daily && self.wave_history.contains(&t.id, now)) && queued.insert(t.id.clone())
-        }));
+        if !b.tracks.is_empty() {
+            let now = crate::config::now_secs();
+            let daily = self.rules.unique_wave && !self.source.private_wave();
+            let allow_explicit = crate::api::allow_explicit();
+            let mut queued = HashSet::with_capacity(before + b.tracks.len() + 1);
+            queued.extend(
+                self.queue
+                    .iter()
+                    .chain(&self.current)
+                    .map(|t| t.id.as_str()),
+            );
+            let accepted = b
+                .tracks
+                .iter()
+                .map(|t| {
+                    (allow_explicit || !t.explicit)
+                        && self.rules.allows(t, true)
+                        && !(daily && self.wave_history.contains(&t.id, now))
+                        && queued.insert(t.id.as_str())
+                })
+                .collect::<Vec<_>>();
+            self.queue.extend(
+                b.tracks
+                    .into_iter()
+                    .zip(accepted)
+                    .filter_map(|(t, keep)| keep.then_some(t)),
+            );
+        }
         if self.queue.len() == before {
             self.filtered_cursor = cursor;
             self.empty_batches += 1;
@@ -5721,6 +5742,50 @@ mod tests {
         assert_eq!(e.rotor_queue(), ["7"]);
         assert_eq!(e.queue.front().unwrap().id, "9");
         assert!(e.filtered_cursor.is_none());
+    }
+
+    #[test]
+    fn wave_batch_does_not_copy_unchanged_likes_and_keeps_the_first_allowed_recording() {
+        let mut engine = test_engine();
+        let (mut player, _) = Player::recording();
+        player.likes = engine.likes.clone();
+        engine.current = Some(test_song(1));
+        engine.queue.push_back(test_song(2));
+        engine.merge_likes(vec!["3".into(), "9".into()]);
+        engine.removed_likes.insert("21".into());
+        engine.pending_likes.insert(
+            "22".into(),
+            PendingLike {
+                initial: false,
+                feedback: None,
+            },
+        );
+        let snapshot = player.liked_ids();
+        let revision = engine.sh().likes_revision;
+        let mut batch = wave_batch(&[2, 1, 3, 3, 3, 12, 4]);
+        batch.tracks[2].version = "SpEd - Up".to_string();
+        batch.tracks[3].version = "Original".to_string();
+        batch.tracks[5].version = "КОНЦЕРТНАЯ".to_string();
+        batch.liked = ["3", "9", "21", "22", "9"].map(str::to_owned).into();
+        engine.on_batch(batch, false);
+        assert!(Arc::ptr_eq(&snapshot, &player.liked_ids()));
+        assert_eq!(engine.sh().likes_revision, revision);
+        assert_eq!(
+            engine
+                .queue
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["2", "3", "4"]
+        );
+        assert_eq!(engine.queue[1].version, "Original");
+        engine.merge_likes(["3", "21", "5", "22", "6", "6"].map(str::to_owned).into());
+        let next = player.liked_ids();
+        assert_eq!(next.len(), 4);
+        assert!(next.contains("5") && next.contains("6"));
+        assert!(!next.contains("21") && !next.contains("22"));
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(engine.sh().likes_revision, revision + 1);
     }
 
     #[test]
