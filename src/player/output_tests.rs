@@ -88,6 +88,122 @@ fn ready_track_starts_on_the_next_frame_without_waiting_for_a_player_tick() {
     }
 }
 
+fn prepare_loop(engine: &mut Engine, repeat: Repeat) {
+    let (tx, rx) = mpsc::channel();
+    engine.tx = tx;
+    engine.cmd(Cmd::Repeat(repeat));
+    engine.tick();
+    assert_eq!(engine.prefetching.as_deref(), Some("1"));
+    engine.handle(rx.recv_timeout(Duration::from_secs(3)).unwrap());
+    engine.tick();
+    assert!(engine.joining());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !engine.health.draining() || !engine.overlap.as_ref().unwrap().health.draining() {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+}
+
+#[test]
+fn repeating_one_uses_the_completed_audio_without_consuming_the_queue() {
+    let (mut e, mut mix) = short_playlist(false);
+    let current = e.current_buf.clone().unwrap();
+    prepare_loop(&mut e, Repeat::One);
+    assert!(Arc::ptr_eq(&e.overlap.as_ref().unwrap().buffer, &current));
+    let samples: Vec<_> = mix.by_ref().take(2 * (2 + 4800 + 960)).collect();
+    assert_eq!(samples.len(), 2 * (2 + 4800 + 960));
+    assert!(samples[4..].iter().all(|s| *s > 0.22));
+    e.tick();
+    assert_eq!(e.current.as_ref().unwrap().id, "1");
+    assert_eq!(e.queue.front().unwrap().id, "2");
+    assert!(e.history.is_empty());
+    assert!(Arc::ptr_eq(e.current_buf.as_ref().unwrap(), &current));
+    assert!((0.014..=0.021).contains(&e.sh().position));
+    assert_eq!(e.health.gap(), 0.0);
+}
+
+#[test]
+fn cancelling_repeat_discards_the_armed_copy_even_before_the_next_tick() {
+    let (mut e, mut mix) = short_playlist(false);
+    prepare_loop(&mut e, Repeat::One);
+    assert_eq!(mix.by_ref().take(1024).count(), 1024);
+    e.cmd(Cmd::Repeat(Repeat::Off));
+    assert!(!e.joining());
+    e.prefetch = Some(("2".into(), short_audio(-8192)));
+    e.tick();
+    assert_eq!(e.overlap.as_ref().unwrap().track_id, "2");
+    let end: Vec<_> = mix.by_ref().take(9604).collect();
+    assert!(end[8700..].iter().all(|s| *s < -0.22));
+    e.tick();
+    assert_eq!(e.current.as_ref().unwrap().id, "2");
+}
+
+#[test]
+fn skipping_a_repeating_track_keeps_the_requested_next_track() {
+    let (mut e, mut mix) = short_playlist(false);
+    prepare_loop(&mut e, Repeat::One);
+    assert_eq!(mix.by_ref().take(1024).count(), 1024);
+    e.cmd(Cmd::Next);
+    assert_eq!(e.current.as_ref().unwrap().id, "2");
+    assert!(!e.joining());
+    assert_eq!(e.repeat, Repeat::One);
+    assert_eq!(e.history.len(), 1);
+    assert!(mix.take(10000).skip(4096).all(|s| s == 0.0));
+}
+
+#[test]
+fn list_end_only_prepares_another_lap_when_the_rules_allow_it() {
+    let (mut e, mut mix) = short_playlist(true);
+    e.cancel_overlap(OverlapExit::Discard);
+    e.queue.clear();
+    e.prefetch = None;
+    let current = e.current.as_ref().unwrap().clone();
+    e.list = Some(ListPlay {
+        cursor: 1,
+        all: vec![current].into(),
+        deferred: Default::default(),
+        after: After::Loop,
+    });
+    e.rules.stop_at_end = true;
+    e.tick();
+    assert!(!e.joining() && e.prefetching.is_none());
+    prepare_loop(&mut e, Repeat::All);
+    let samples: Vec<_> = mix.by_ref().take(2 * (2 + 4800 + 960)).collect();
+    assert_eq!(samples.len(), 2 * (2 + 4800 + 960));
+    assert!(samples[4..].iter().all(|s| *s > 0.22));
+    e.tick();
+    assert!(e.loaded);
+    assert_eq!(e.current.as_ref().unwrap().id, "1");
+    assert_eq!(e.history.len(), 1);
+    assert_eq!(e.health.gap(), 0.0);
+}
+
+#[test]
+fn the_next_local_recording_is_requested_at_handoff_without_a_timer_delay() {
+    let (mut e, mut mix) = short_playlist(false);
+    let (tx, rx) = mpsc::channel();
+    e.tx = tx;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut short_audio(4096).0.reader(), &mut bytes).unwrap();
+    std::fs::write(file.path(), bytes).unwrap();
+    let third = Track::on_device(file.path().to_owned(), "Next".into(), String::new());
+    let id = third.id.clone();
+    e.queue.push_back(third);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !e.health.draining() || !e.overlap.as_ref().unwrap().health.draining() {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    assert_eq!(mix.by_ref().take(10000).count(), 10000);
+    e.tick();
+    assert_eq!(e.current.as_ref().unwrap().id, "2");
+    assert_eq!(e.prefetching.as_ref(), Some(&id));
+    e.handle(rx.recv_timeout(Duration::from_secs(3)).unwrap());
+    e.tick();
+    assert_eq!(e.overlap.as_ref().unwrap().track_id, id);
+}
+
 #[test]
 fn changing_the_next_track_discards_the_armed_stream() {
     let (mut e, mut mix) = short_playlist(false);

@@ -1486,7 +1486,8 @@ impl Engine {
 
     fn tick(&mut self) {
         self.next_tick = Duration::from_millis(200);
-        let head = self.queue.front().map(|t| t.id.as_str());
+        let head = self.prefetch_target().map(|t| t.id.as_str());
+        let stale = self.prefetch.as_ref().is_some_and(|(id, _)| Some(id.as_str()) != head);
         if self.prefetching.as_deref().is_some_and(|id| {
             head != Some(id) && (self.loaded || self.current.as_ref().is_none_or(|t| t.id != id))
         }) {
@@ -1494,7 +1495,7 @@ impl Engine {
             self.prefetching = None;
             self.prefetch_revision += 1;
         }
-        if self.prefetch.as_ref().is_some_and(|(id, _)| Some(id.as_str()) != head) {
+        if stale {
             self.prefetch = None;
         }
         if self.horizon.as_ref().is_some_and(|h| !h.compatible(self.prefetch_revision, &self.queue)) {
@@ -1520,7 +1521,7 @@ impl Engine {
                 self.fetch_batch();
             }
         }
-        if self.overlap.as_ref().is_some_and(|overlap| self.queue.front().is_none_or(|t| t.id != overlap.track_id)) {
+        if self.overlap.as_ref().is_some_and(|overlap| self.prefetch_target().is_none_or(|t| t.id != overlap.track_id)) {
             self.cancel_overlap(OverlapExit::Resume);
         }
         if self.pending_seek.is_none() && self.loaded && !self.paused && (self.sink().is_some_and(Sink::empty) && !self.overlap.as_ref().is_some_and(|o| o.rendered)
@@ -1557,17 +1558,21 @@ impl Engine {
                     if let Some(t) = self.current.clone() {
                         self.begin_listen(&t, false);
                     }
+                    self.sync();
+                    self.prefetch_next();
+                    (self.notify)();
                     return;
                 }
             }
             self.advance(End::Finished);
             self.sync();
+            if self.loaded { self.prefetch_next(); }
             (self.notify)();
             return;
         }
-        if self.pending_seek.is_none() && self.loaded && !self.paused && self.repeat != Repeat::One {
+        if self.pending_seek.is_none() && self.loaded && !self.paused {
             if self.overlap.is_none() {
-                if self.speed == 1.0 && self.crossfade_seconds > 0 {
+                if self.repeat != Repeat::One && self.speed == 1.0 && self.crossfade_seconds > 0 && !self.queue.is_empty() {
                     self.plan_ahead();
                     self.begin_overlap();
                 } else {
@@ -1595,16 +1600,19 @@ impl Engine {
     }
 
     fn replay(&mut self) -> bool {
-        let Some(buf) = self.current_buf.clone() else { return false };
-        let Ok(src) = Decoder::new(buf.reader()) else { return false };
-        self.fade = Default::default();
-        let src = Eq::new(output::Buffered::new(src,&mut self.health,self.speed), self.eq.clone(), self.fade.clone());
-        self.song_cue = 0.0; self.song_tempo = None;
-        if let Some(sink) = self.sink() {
-            sink.append(src);
-            sink.play();
+        let Some(buf) = &self.current_buf else { return false };
+        if let Some(next) = self.overlap.take().filter(|o| o.after.is_some() && Arc::ptr_eq(buf, &o.buffer)) {
+            let Some((_, current)) = &mut self.audio else { return false };
+            if let Some(after) = next.after { after.release(); }
+            *current = next.sink;
+            self.health = next.health;
+            self.fade = next.control;
+            self.held_pos = None;
+            self.song_cue = 0.0;
+            self.song_tempo = None;
+            return true;
         }
-        true
+        self.restore_at(0.0)
     }
 
     fn handle(&mut self, msg: Msg) {
@@ -1698,13 +1706,13 @@ impl Engine {
                 match res {
                     Ok(b) if waiting => self.play_loaded(b),
                     Ok((buf, _)) if buf.replacement && !(self.anticensor && crate::api::allow_explicit()) => {}
-                    Ok(b) if self.queue.front().is_some_and(|t| t.id == id) => self.prefetch = Some((id, b)),
+                    Ok(b) if self.prefetch_target().is_some_and(|t| t.id == id) => self.prefetch = Some((id, b)),
                     Ok(_) => {}
                     Err(e) => {
                         log(format!("prefetch {id}: {e}"));
                         if waiting {
                             self.download_current(None);
-                        } else if self.queue.front().is_some_and(|t| t.id == id) {
+                        } else if self.prefetch_target().is_some_and(|t| t.id == id) {
                             let attempts = self.prefetch_failure.as_ref().filter(|(key, _, _)| key == &id)
                                 .map_or(1, |(_, _, n)| n.saturating_add(1));
                             self.prefetch_failure = Some((id, Instant::now() + Duration::from_secs(2 << attempts.min(4)), attempts));
@@ -1910,8 +1918,9 @@ impl Engine {
                 self.flush_feedback();
             }
             Cmd::Repeat(r) => {
+                let was_one = self.repeat == Repeat::One;
                 self.repeat = r;
-                if r == Repeat::One {
+                if was_one != (r == Repeat::One) {
                     self.mix_probe = None;
                     self.horizon = None;
                     self.cancel_overlap(OverlapExit::Resume);
@@ -2423,7 +2432,7 @@ impl Engine {
         let now = crate::config::now_secs();
         self.queue.retain(|t| self.rules.allows(t, wave)
             && (t.user_requested || t.revisiting || !daily || !self.wave_history.contains(&t.id, now)));
-        if self.prefetch.as_ref().is_some_and(|(id, _)| self.queue.front().is_none_or(|t| &t.id != id)) {
+        if self.prefetch.as_ref().is_some_and(|(id, _)| self.prefetch_target().is_none_or(|t| &t.id != id)) {
             self.prefetch = None;
         }
     }
@@ -2724,7 +2733,7 @@ impl Engine {
     fn prepare_continuation(&mut self) {
         let Some((id, (buf, decoder))) = &self.prefetch else { return };
         if !self.health.draining() && (self.media_seconds <= 0.0 || self.media_seconds - self.pos() > self.speed * 0.65) { return; }
-        let Some(next) = self.queue.front().filter(|t| t.id == *id && self.can_prefetch(t)) else { return };
+        let Some(next) = self.prefetch_target().filter(|t| t.id == *id && self.can_prefetch(t)) else { return };
         if !buf.complete() || !self.current_buf.as_ref().is_some_and(|b| b.complete()) || self.health.failed()
             || (buf.replacement && !(self.anticensor && crate::api::allow_explicit())) { return; }
         let Some((output, _)) = &self.audio else { return };
@@ -2841,12 +2850,29 @@ impl Engine {
             })
     }
 
+    fn prefetch_target(&self) -> Option<&Track> {
+        if self.repeat == Repeat::One && self.loaded {
+            return self.current.as_ref();
+        }
+        if let Some(next) = self.queue.front() {
+            return Some(next);
+        }
+        let list = self.list.as_ref()?;
+        if self.shuffle || !self.tail_indices.is_empty() || !self.appended.is_empty() || !list.deferred.is_empty()
+            || (self.repeat != Repeat::All && (self.rules.stop_at_end || !matches!(list.after, After::Loop))) {
+            return None;
+        }
+        list.all.get(list.cursor).or_else(|| list.all.get(0))
+    }
+
     fn prefetch_next(&mut self) {
-        if self.overlap.is_some() || self.paused { return; }
+        if self.overlap.is_some() || self.paused || (self.repeat == Repeat::One && !self.loaded) { return; }
         // Следующий трек качаем под конец текущего: не держать в памяти два файла всё время.
         let near_end = {
             let s = self.shared.lock().unwrap();
-            let lead = if self.crossfade_seconds == 0 {
+            let lead = if self.repeat == Repeat::One {
+                self.speed * 5.0
+            } else if self.crossfade_seconds == 0 {
                 45.0
             } else if crate::crossfade::models::ready() {
                 (self.studio_timing.lead(s.duration, self.crossfade_seconds) + 15.0).max(s.duration * 0.45)
@@ -2859,24 +2885,33 @@ impl Engine {
         if !near_end {
             return;
         }
-        let Some(next) = self.queue.front().filter(|t| self.can_prefetch(t)).cloned() else { return };
+        let Some(next) = self.prefetch_target().filter(|t| self.can_prefetch(t)).cloned() else { return };
         let have = self.prefetch.as_ref().map(|(id, _)| *id == next.id).unwrap_or(false);
         if have || self.prefetching.is_some() {
             return;
         }
+        let replay = self.current.as_ref().filter(|t| t.id == next.id)
+            .and(self.current_buf.as_ref()).filter(|buf| buf.complete()).cloned();
+        if self.repeat == Repeat::One && replay.is_none() { return; }
         let api = self.api.clone();
-        if api.is_none() && next.local.is_none() { return; }
+        if api.is_none() && next.local.is_none() && replay.is_none() { return; }
         self.prefetching = Some(next.id.clone());
         let enabled = self.anticensor;
         let revision = self.prefetch_revision;
         let tx = self.tx.clone();
         let ticket = self.prefetch_ticket.begin();
-        crate::net::background(move || {
-            let res = load_media(api.as_ref(), &next, enabled, Duration::from_secs(4), &ticket).map(prime_next);
+        let local = replay.is_some() || next.local.is_some();
+        let prepare = move || {
+            if ticket.cancelled() { return; }
+            let res = match replay {
+                Some(buffer) => Decoder::new(buffer.reader()).map(|decoder| (buffer, decoder)).map_err(|e| e.to_string()),
+                None => load_media(api.as_ref(), &next, enabled, Duration::from_secs(4), &ticket),
+            }.map(prime_next);
             if ticket.cancelled() { return; }
             drop(ticket);
             let _ = tx.send(Msg::Prefetch { id: next.id, revision, res });
-        });
+        };
+        if local { crate::net::playback(prepare); } else { crate::net::background(prepare); }
     }
 
     fn play_loaded(&mut self, (buf, src): Audio) {
