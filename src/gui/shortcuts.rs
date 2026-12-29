@@ -38,6 +38,7 @@ impl Shortcuts {
             || app.get_menu_open()
             || app.get_eq_open()
             || app.get_about_open()
+            || app.get_folder_open()
             || app.get_wave_fact_open()
             || app.get_wave_filters_open()
             || app.get_wave_rooms_open()

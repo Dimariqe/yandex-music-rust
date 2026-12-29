@@ -421,6 +421,9 @@ fn playback_shortcuts_respect_focus_modifiers_and_playback_mode() {
     app.set_menu_open(true);
     assert!(!press(KeyM));
     app.set_menu_open(false);
+    app.set_folder_open(true);
+    assert!(!press(KeyK));
+    app.set_folder_open(false);
     assert!(calls.take().is_empty());
     assert!(press(KeyK));
     assert_eq!(calls.take(), ["play"]);
@@ -463,6 +466,42 @@ fn playback_shortcuts_respect_focus_modifiers_and_playback_mode() {
         app.set_fullscreen(false);
         frame();
     }
+    ui.hide().unwrap();
+}
+
+#[test]
+fn offline_folder_editor_selects_the_old_path_and_cancels_without_changes() {
+    use slint::platform::Key;
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = AppWindow::new().unwrap();
+    let app = ui.global::<App>();
+    app.set_macos(false);
+    app.set_windows(false);
+    app.set_motion(false);
+    app.set_logged_out(true);
+    app.set_page(Page::Downloads);
+    app.set_download_dir("/original".into());
+    app.set_folder_path(app.get_download_dir());
+    app.set_folder_open(true);
+    ui.window().set_size(slint::LogicalSize::new(960.0, 640.0));
+    ui.show().unwrap();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(1));
+    slint::platform::update_timers_and_animations();
+    let send = |text: SharedString| {
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+    };
+    assert!(ui.get_editing_text());
+    app.set_folder_error("Ошибка".into());
+    send("/".into());
+    send("k".into());
+    assert_eq!(app.get_folder_path().as_str(), "/k");
+    assert!(app.get_folder_error().is_empty());
+    send(Key::Escape.into());
+    slint::platform::update_timers_and_animations();
+    assert!(!app.get_folder_open());
+    assert_eq!(app.get_download_dir().as_str(), "/original");
+    assert!(!ui.get_editing_text());
     ui.hide().unwrap();
 }
 

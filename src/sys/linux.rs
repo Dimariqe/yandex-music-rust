@@ -80,11 +80,10 @@ pub fn pick_image(_: &slint::Window, title: &str) -> Option<String> {
         .flatten()
 }
 
-pub fn pick_folder(_: &slint::Window, title: &str, start: &str) -> Option<String> {
+pub fn pick_folder(_: &slint::Window, title: &str, start: &str) -> Option<Option<String>> {
     let start = format!("{}/", start.trim_end_matches('/'));
     dialog("zenity", &["--file-selection", "--directory", "--title", title, "--filename", &start])
         .or_else(|| dialog("kdialog", &["--title", title, "--getexistingdirectory", &start]))
-        .flatten()
 }
 
 pub fn open_folder(path: &std::path::Path) -> bool {

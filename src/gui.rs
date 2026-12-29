@@ -3801,20 +3801,18 @@ impl Ctx {
                     return;
                 }
                 let cur = music_dir(&self.st.borrow().cfg).display().to_string();
-                let Some(dir) = sys::pick_folder(ui.window(), &crate::i18n::tr("Папка для скачивания"), &cur) else { return };
-                if app.get_download_dir() == dir { return; }
-                app.set_download_dir(dir.clone().into());
-                let pending = self.st.borrow().transfers.pending();
-                if pending > 0 {
-                    app.set_downloads_status(format!("В ожидании {pending}").into());
-                    app.set_transfer_retry("Продолжить".into());
-                } else {
-                    app.set_downloads_status(SharedString::new());
-                    app.set_transfer_retry(SharedString::new());
+                let choice = sys::pick_folder(ui.window(), &crate::i18n::tr("Папка для скачивания"), &cur);
+                #[cfg(target_os = "linux")]
+                let Some(choice) = choice else {
+                    app.set_folder_path(cur.into());
+                    app.set_folder_error(SharedString::new());
+                    app.set_folder_busy(false);
+                    app.set_folder_open(true);
+                    return;
+                };
+                if let Some(dir) = choice {
+                    self.set_download_folder(dir);
                 }
-                let mut st = self.st.borrow_mut();
-                st.cfg.download_dir = dir;
-                st.cfg.save();
             }
             "download-flac" => {
                 let on = !app.get_download_flac();

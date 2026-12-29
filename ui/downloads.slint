@@ -2,6 +2,62 @@ import { App, T, TrackItem } from "state.slint";
 import { Theme } from "theme.slint";
 import { Cover, Field, Icon, Icons, NavArrows, PillButton } from "widgets.slint";
 
+export component FolderDialog inherits Rectangle {
+    background: Theme.background-color-primary-enabled-overlay;
+    TouchArea { clicked => { App.folder-open = false; } }
+    Rectangle {
+        width: 536px;
+        height: 218px;
+        border-radius: Theme.radius-size-xl;
+        background: Theme.background-color-primary-enabled-popover;
+        TouchArea { }
+        Text {
+            x: 24px; y: 22px; height: 28px;
+            text: T.t("Папка для скачивания");
+            font-size: 19px; font-weight: 700;
+            color: Theme.controls-color-primary-text-enabled-variant;
+        }
+        Rectangle {
+            x: 24px; y: 66px; width: parent.width - 48px; height: 44px;
+            border-radius: Theme.radius-size-l;
+            background: Theme.controls-color-secondary-default-enabled;
+            border-width: input.has-focus ? 1px : 0px;
+            border-color: Theme.controls-color-primary-outline-selected-stroke;
+            input := Field {
+                x: 14px; width: parent.width - 28px; height: parent.height;
+                accessible-label: T.t("Папка для скачивания");
+                text <=> App.folder-path;
+                single-line: true;
+                read-only: App.folder-busy;
+                vertical-alignment: center;
+                font-size: Theme.font-size-label-m;
+                color: Theme.controls-color-primary-text-enabled-variant;
+                init => { self.focus(); self.select-all(); }
+                edited => { App.folder-error = ""; }
+                accepted => { App.accept-folder(); }
+                escape => { App.folder-open = false; }
+            }
+        }
+        Text {
+            x: 24px; y: 114px; width: parent.width - 48px; height: 22px;
+            text: App.folder-busy ? T.t("Проверяем папку…") : T.t(App.folder-error);
+            color: Theme.controls-color-primary-text-enabled;
+            font-size: Theme.font-size-label-m;
+            overflow: elide;
+        }
+        HorizontalLayout {
+            x: 24px; y: 154px; width: parent.width - 48px; height: 40px;
+            alignment: end; spacing: 8px;
+            PillButton { text: T.t("Отмена"); clicked => { App.folder-open = false; } }
+            PillButton {
+                text: T.t("Выбрать папку"); primary: true;
+                opacity: App.folder-busy ? 0.6 : 1;
+                clicked => { App.accept-folder(); }
+            }
+        }
+    }
+}
+
 component DownloadRow inherits Rectangle {
     in property <TrackItem> item;
     in property <int> index;

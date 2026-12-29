@@ -3,7 +3,7 @@
 import { Theme } from "theme.slint";
 import { Icons, Icon, IconButton, CircleButton, PillButton, Cover, Shimmer, Fade } from "widgets.slint";
 import { Library } from "library.slint";
-import { DownloadsPage } from "downloads.slint";
+import { DownloadsPage, FolderDialog } from "downloads.slint";
 import { Navbar } from "navbar.slint";
 import { QuickActions } from "quick-actions.slint";
 import { PlayerBar, MiniPlayer } from "playerbar.slint";
@@ -88,10 +88,15 @@ export component AppWindow inherits Window {
     out property <bool> editing-text: TextInputInterface.text-input-focused;
     property <bool> player-overlay: App.fullscreen || App.mini;
     player-focus := FocusScope { width: 0px; height: 0px; }
-    changed player-overlay => { if player-overlay && root.editing-text { player-focus.focus(); } }
+    changed player-overlay => {
+        if player-overlay {
+            App.folder-open = false;
+            if root.editing-text { player-focus.focus(); }
+        }
+    }
     property <bool> new-vibe: App.page == Page.wave;
     property <bool> offline: App.logged-out && App.page == Page.downloads;
-    out property <bool> can-show-star-prompt: !App.library-open && App.project-repository != "" && App.update-version == "" && App.toast == ""
+    out property <bool> can-show-star-prompt: !App.library-open && !App.folder-open && App.project-repository != "" && App.update-version == "" && App.toast == ""
         && !App.logged-out && !App.mini && !App.fullscreen && !App.quick-open && !App.cover-open
         && !App.menu-open && !App.account-open && !App.eq-open && !App.about-open
         && !App.wave-rooms-open && !App.wave-fact-open && !App.concert-picker-open;
@@ -253,6 +258,7 @@ export component AppWindow inherits Window {
     if App.wave-rooms-open && !App.logged-out: SharedWaveDialog { }
 
     if App.about-open: AboutDialog { }
+    if App.folder-open: FolderDialog { }
 
     if App.logged-out && !root.offline: LoginScreen {
         x: 0;

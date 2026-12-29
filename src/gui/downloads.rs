@@ -38,7 +38,40 @@ fn refresh_keeps_the_same_song_at_the_top_when_the_library_changes() {
     assert_eq!(anchored_offset(0.0, &tracks[3..], &tracks), 0.0);
 }
 
+fn selected_folder(input: &str) -> Result<String, &'static str> {
+    let path = PathBuf::from(input);
+    let path = if let Ok(relative) = path.strip_prefix("~") {
+        std::env::home_dir().ok_or("Не удалось открыть домашнюю папку")?.join(relative)
+    } else {
+        path
+    };
+    if !path.is_absolute() {
+        return Err("Укажите полный путь к папке");
+    }
+    std::fs::read_dir(&path).map_err(|_| "Папка недоступна. Проверьте путь и права доступа")?;
+    path.into_os_string().into_string().map_err(|_| "Не удалось прочитать путь")
+}
+
+#[test]
+fn manual_folder_choice_preserves_paths_and_rejects_non_directories() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("Мои загрузки #1");
+    assert!(selected_folder(dir.to_str().unwrap()).is_err());
+    std::fs::create_dir(&dir).unwrap();
+    assert_eq!(selected_folder(dir.to_str().unwrap()).unwrap(), dir.to_str().unwrap());
+    let file = dir.join("song.mp3");
+    std::fs::write(&file, []).unwrap();
+    assert!(selected_folder(file.to_str().unwrap()).is_err());
+    for name in ["", ".", "file:///music", "~other", "relative/path"] {
+        assert!(selected_folder(name).is_err());
+    }
+    if let Some(home) = std::env::home_dir().filter(|h| h.is_dir()) {
+        assert_eq!(PathBuf::from(selected_folder("~").unwrap()), home);
+    }
+}
+
 pub(super) fn bind(app: &App<'_>) {
+    app.on_accept_folder(|| with_ctx(|c| c.accept_folder()));
     app.on_download_action(|action| with_ctx(|c| c.download_action(&action)));
     app.on_download_pick(|i, action| with_ctx(|c| c.download_pick(i, &action)));
     app.on_download_cover(|i| with_ctx(|c| c.download_cover(i)));
@@ -370,6 +403,63 @@ impl Ctx {
         });
     }
 
+    fn accept_folder(self: &Rc<Self>) {
+        let ui = self.ui();
+        let app = ui.global::<App>();
+        if app.get_folder_busy() || !app.get_folder_open() {
+            return;
+        }
+        let input = app.get_folder_path().to_string();
+        app.set_folder_busy(true);
+        crate::net::interactive(move || {
+            let result = selected_folder(&input);
+            let _ = slint::invoke_from_event_loop(move || {
+                with_ctx(|c| {
+                    let ui = c.ui();
+                    let app = ui.global::<App>();
+                    if !app.get_folder_open() || !app.get_folder_busy() || app.get_folder_path() != input {
+                        return;
+                    }
+                    app.set_folder_busy(false);
+                    match result {
+                        Err(e) => app.set_folder_error(e.into()),
+                        Ok(dir) => {
+                            app.set_folder_open(false);
+                            c.set_download_folder(dir);
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    pub(super) fn set_download_folder(self: &Rc<Self>, dir: String) {
+        let ui = self.ui();
+        let app = ui.global::<App>();
+        if app.get_download_dir() == dir {
+            return;
+        }
+        if self.st.borrow().transfers.running() {
+            self.toast("Сначала остановите скачивание");
+            return;
+        }
+        app.set_download_dir(dir.clone().into());
+        let pending = self.st.borrow().transfers.pending();
+        if pending > 0 {
+            app.set_downloads_status(format!("В ожидании {pending}").into());
+            app.set_transfer_retry("Продолжить".into());
+        } else {
+            app.set_downloads_status(SharedString::new());
+            app.set_transfer_retry(SharedString::new());
+        }
+        {
+            let mut st = self.st.borrow_mut();
+            st.cfg.download_dir = dir;
+            st.cfg.save();
+        }
+        self.refresh_downloads();
+    }
+
     fn download_action(self: &Rc<Self>, action: &str) {
         let ui = self.ui();
         let app = ui.global::<App>();
@@ -387,13 +477,7 @@ impl Ctx {
             "close" if app.get_logged_out() => self.navigate(Page::Wave, None, false),
             "close" if app.get_can_back() => self.go_back(),
             "close" => self.navigate(Page::Collection, None, false),
-            "folder" => {
-                let before = app.get_download_dir();
-                self.setting("download-dir");
-                if before != app.get_download_dir() {
-                    self.refresh_downloads();
-                }
-            }
+            "folder" => self.setting("download-dir"),
             "open" => {
                 let dir = music_dir(&self.st.borrow().cfg);
                 self.open_download_dir(dir);

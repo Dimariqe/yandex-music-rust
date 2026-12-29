@@ -28,7 +28,7 @@ impl Ctx {
             app.set_quick_items(ModelRc::default());
             return;
         }
-        if app.get_logged_out() || app.get_mini() || app.get_about_open() || app.get_wave_fact_open()
+        if app.get_logged_out() || app.get_mini() || app.get_folder_open() || app.get_about_open() || app.get_wave_fact_open()
             || app.get_wave_filters_open() || app.get_wave_rooms_open() { return; }
         app.set_menu_open(false);
         app.set_account_open(false);
@@ -141,6 +141,13 @@ impl Ctx {
     pub(super) fn quick_key(self: &Rc<Self>, key: PhysicalKey, repeat: bool, mods: winit::keyboard::ModifiersState) -> bool {
         let ui = self.ui();
         let app = ui.global::<App>();
+        if app.get_folder_open() {
+            if key == PhysicalKey::Code(KeyCode::Escape) {
+                app.set_folder_open(false);
+                return true;
+            }
+            return false;
+        }
         if app.get_library_open() {
             if key == PhysicalKey::Code(KeyCode::Escape) { self.library_open(-1); return true; }
             return false;
