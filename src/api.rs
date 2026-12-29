@@ -1999,24 +1999,110 @@ impl Api {
 
     /// Обложка «Мне нравится» — это плейлист kind 3.
     pub fn likes_cover(&self, uid: &str) -> Option<String> {
-        let v = self.get(&format!("/users/{uid}/playlists/3"), &[]).ok()?;
-        v.pointer("/cover/uri").and_then(|u| u.as_str()).map(String::from)
+        Load::default().wait(self.fetch_likes_cover(uid)).ok()
     }
 
-    pub fn collection(&self, uid: &str) -> Res<Collection> {
-        let likes = self.get_raw("/landing-blocks/collection/playlist-with-likes?count=8")?;
-        let top = self.get_raw("/personal/top/artists/month?count=5").unwrap_or_default();
-        let pls = self.get_raw("/landing-blocks/collection/playlists-liked-and-playlists-created?count=8").unwrap_or_default();
-        let albums = self.get_raw("/landing-blocks/collection/albums-liked-and-albums-presaved?count=8").unwrap_or_default();
-        let likes_cover = self.likes_cover(uid);
-        Ok(Collection {
+    async fn fetch_likes_cover(&self, uid: &str) -> Res<String> {
+        #[derive(serde::Deserialize)]
+        struct Answer {
+            result: Summary,
+        }
+        #[derive(serde::Deserialize)]
+        struct Summary {
+            cover: Cover,
+        }
+        #[derive(serde::Deserialize)]
+        struct Cover {
+            uri: String,
+        }
+
+        let request = self.req(Method::GET, &format!("/users/{uid}/playlists/3"));
+        let (status, text) = Load::get_text(request, 64 << 20).await?;
+        if !status.is_success() {
+            return Err(format!("HTTP {status}"));
+        }
+        let answer: Answer = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+        Ok(answer.result.cover.uri)
+    }
+
+    pub fn collection(
+        &self,
+        uid: &str,
+        load: &Load,
+        show_ready: impl FnOnce(&Collection),
+    ) -> Res<Collection> {
+        use futures_lite::future::zip;
+        let likes = self.landing_data(
+            "/landing-blocks/collection/playlist-with-likes?count=8",
+            load,
+        )?;
+        let data = std::cell::RefCell::new(Collection {
             likes_count: likes.pointer("/summary/count").and_then(|c| c.as_u64()).unwrap_or(0),
-            likes_cover,
-            likes_preview: likes.get("tracks").and_then(|t| t.as_array()).map(|a| a.iter().filter_map(parse_track).collect()).unwrap_or_default(),
-            top_artists: top.get("artists").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(parse_top_artist).collect()).unwrap_or_default(),
-            playlist_tabs: tabs(&pls, "playlist", parse_playlist_fields),
-            album_tabs: tabs(&albums, "album", parse_album_fields),
-        })
+            likes_cover: ["/summary/cover/uri", "/summary/coverUri", "/cover/uri"]
+                .iter()
+                .find_map(|path| {
+                    likes
+                        .pointer(path)?
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                }),
+            likes_preview: likes
+                .get("tracks")
+                .and_then(|t| t.as_array())
+                .map(|a| a.iter().filter_map(parse_track).collect())
+                .unwrap_or_default(),
+            ..Default::default()
+        });
+        drop(likes);
+        let section = |path| async move {
+            let request = self.desktop_req(Method::GET, path);
+            Self::parse_raw(Load::get_text(request, 4 << 20).await?)
+        };
+        load.wait(async {
+            let cover = async {
+                if data.borrow().likes_cover.is_none() {
+                    let uri = self.fetch_likes_cover(uid).await.ok();
+                    data.borrow_mut().likes_cover = uri;
+                }
+            };
+            let artists = async {
+                if let Ok(top) = section("/personal/top/artists/month?count=5").await {
+                    data.borrow_mut().top_artists = top
+                        .get("artists")
+                        .and_then(|a| a.as_array())
+                        .map(|a| a.iter().filter_map(parse_top_artist).collect())
+                        .unwrap_or_default();
+                }
+            };
+            let playlists = async {
+                if let Ok(pls) = section(
+                    "/landing-blocks/collection/playlists-liked-and-playlists-created?count=8",
+                )
+                .await
+                {
+                    data.borrow_mut().playlist_tabs = tabs(&pls, "playlist", parse_playlist_fields);
+                }
+            };
+            let albums = async {
+                if let Ok(albums) =
+                    section("/landing-blocks/collection/albums-liked-and-albums-presaved?count=8")
+                        .await
+                {
+                    data.borrow_mut().album_tabs = tabs(&albums, "album", parse_album_fields);
+                }
+            };
+            let mut sections = std::pin::pin!(zip(zip(artists, playlists), zip(albums, cover)));
+            if tokio::time::timeout(Duration::from_millis(350), sections.as_mut())
+                .await
+                .is_err()
+            {
+                show_ready(&data.borrow());
+                sections.await;
+            }
+            Ok(())
+        })?;
+        Ok(data.into_inner())
     }
 
     pub fn mixed_search(&self, text: &str, kind: &str) -> Res<Value> {

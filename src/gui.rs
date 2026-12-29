@@ -3309,9 +3309,7 @@ impl Ctx {
         {
             let mut st = self.st.borrow_mut();
             if let Some(net) = st.net.take() {
-                net.retain_searches(None, None);
-                net.retain_landing(&[]);
-                net.cancel_lyrics();
+                net.end_session();
             }
             st.queue_snapshot = None;
             st.wave_filters = WaveFilters::default();

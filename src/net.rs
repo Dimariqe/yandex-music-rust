@@ -150,7 +150,14 @@ pub fn listeners_word(n: u64) -> String {
     format!("{} в месяц", plural(n, "слушатель", "слушателя", "слушателей"))
 }
 
-fn fetch(api: &Api, uid: &str, key: &str, track: Option<&Track>, load: Option<&Load>) -> Res<Data> {
+fn fetch(
+    api: &Api,
+    uid: &str,
+    key: &str,
+    track: Option<&Track>,
+    load: Option<&Load>,
+    show_ready: impl FnOnce(&Collection),
+) -> Res<Data> {
     let (kind, arg) = key.split_once(':').unwrap_or((key, ""));
     match kind {
         "search" => {
@@ -219,8 +226,15 @@ fn fetch(api: &Api, uid: &str, key: &str, track: Option<&Track>, load: Option<&L
             }))
         }
         "playlists" => api.playlists(uid).map(Data::Playlists),
-        "lyrics" => api.lyrics_with(track.ok_or("нет метаданных трека")?, load.ok_or("нет запроса текста")?).map(Data::Lyrics),
-        "collection" => api.collection(uid).map(Data::Collection),
+        "lyrics" => api
+            .lyrics_with(
+                track.ok_or("нет метаданных трека")?,
+                load.ok_or("нет запроса текста")?,
+            )
+            .map(Data::Lyrics),
+        "collection" => api
+            .collection(uid, load.ok_or("Нет запроса коллекции")?, show_ready)
+            .map(Data::Collection),
         "history" => crate::history::load(api).map(Data::History),
         "skeleton" => {
             let load = load.ok_or("Нет запроса страницы")?;
@@ -388,15 +402,26 @@ impl Net {
         });
     }
 
+    pub fn end_session(&self) {
+        let mut store = self.store.lock().unwrap();
+        for slot in store.values() {
+            if let Some(request) = &slot.request {
+                request.cancel();
+            }
+        }
+        store.clear();
+    }
+
     pub fn cancel_lyrics(&self) {
         self.cancel_requests(|key| key.starts_with("lyrics:"));
     }
 
     fn request(key: &str) -> Option<Arc<Load>> {
-        matches!(
-            key.split_once(':'),
-            Some(("search" | "lyrics" | "playlist" | "lblock" | "skeleton", _))
-        )
+        (key == "collection"
+            || matches!(
+                key.split_once(':'),
+                Some(("search" | "lyrics" | "playlist" | "lblock" | "skeleton", _))
+            ))
         .then(|| Arc::new(Load::default()))
     }
 
@@ -475,7 +500,30 @@ impl Net {
         let search = key.starts_with("search:");
         let execute = move || loop {
             if request.as_ref().is_some_and(|job| job.cancelled()) { return; }
-            let res = fetch(&api, &uid, &key, track.as_ref(), request.as_deref()).map(Arc::new);
+            let show_ready = |data: &Collection| {
+                let mut st = store.lock().unwrap();
+                let Some(slot) = st.get_mut(&cache_key) else {
+                    return;
+                };
+                if slot.refresh_again
+                    || slot.data.is_some()
+                    || request.as_ref().is_some_and(|job| job.cancelled())
+                {
+                    return;
+                }
+                slot.data = Some(Ok(Arc::new(Data::Collection(data.clone()))));
+                drop(st);
+                notify();
+            };
+            let res = fetch(
+                &api,
+                &uid,
+                &key,
+                track.as_ref(),
+                request.as_deref(),
+                show_ready,
+            )
+            .map(Arc::new);
             if let Err(e) = &res {
                 if request.is_none() { log(format!("{key}: {e}")); }
             }
@@ -533,6 +581,103 @@ impl Net {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_collection_art_does_not_hide_results_and_arrives_later() {
+        let server = crate::test_server::Server::new();
+        let (wake, updates) = std::sync::mpsc::channel();
+        let net = Net::new(
+            server.api(),
+            "42".into(),
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+        );
+        assert!(net.get("collection").is_none());
+        let likes = server.request();
+        assert!(likes.path.contains("playlist-with-likes"));
+        likes.respond(200, r#"{"result":{"summary":{"count":12500}}}"#);
+        let mut cover = None;
+        for request in (0..4).map(|_| server.request()).collect::<Vec<_>>() {
+            if request.path == "/users/42/playlists/3" {
+                cover = Some(request);
+            } else if request.path.contains("top/artists") {
+                request.respond(
+                    200,
+                    r#"{"result":{"artists":[{"artist":{"id":12,"name":"A"}}]}}"#,
+                );
+            } else {
+                request.respond(503, "{}");
+            }
+        }
+        let wait = || {
+            updates
+                .recv_timeout(std::time::Duration::from_secs(8))
+                .unwrap()
+        };
+        wait();
+        assert!(net.is_loading("collection"));
+        let early = net.get("collection").unwrap().unwrap();
+        assert!(
+            matches!(early.as_ref(), Data::Collection(c) if c.likes_count == 12500 && c.likes_cover.is_none())
+        );
+        cover.unwrap().respond(
+            200,
+            r#"{"result":{"tracks":[{"id":"123"}],"cover":{"uri":"small-%%"}}}"#,
+        );
+        wait();
+        assert!(!net.is_loading("collection"));
+        let final_data = net.get("collection").unwrap().unwrap();
+        let Data::Collection(c) = final_data.as_ref() else {
+            panic!()
+        };
+        assert_eq!(c.likes_cover.as_deref(), Some("small-%%"));
+        assert_eq!(c.top_artists.len(), 1);
+        assert_eq!(c.top_artists[0].artist.name, "A");
+        server.assert_idle();
+    }
+
+    #[test]
+    fn collection_uses_its_own_cover_and_releases_pending_sections_at_logout() {
+        let server = crate::test_server::Server::new();
+        let (wake, updates) = std::sync::mpsc::channel();
+        let net = Net::new(
+            server.api(),
+            "42".into(),
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+        );
+        assert!(net.get("collection").is_none());
+        let answer = r#"{"result":{"summary":{"count":9,"cover":{"uri":"inline-%%"}}}}"#;
+        server.request().respond(200, answer);
+        for _ in 0..3 {
+            let item = server.request();
+            assert!(!item.path.contains("playlists/3"));
+            item.respond(200, "{}");
+        }
+        loop {
+            updates
+                .recv_timeout(std::time::Duration::from_secs(8))
+                .unwrap();
+            if !net.is_loading("collection") {
+                break;
+            }
+        }
+        let data = net.get("collection").unwrap().unwrap();
+        assert!(
+            matches!(data.as_ref(), Data::Collection(c) if c.likes_cover.as_deref()==Some("inline-%%"))
+        );
+        net.refresh("collection");
+        server.request().respond(200, answer);
+        let reads: Vec<_> = (0..3).map(|_| server.request()).collect();
+        net.end_session();
+        for read in reads {
+            read.expect_closed();
+        }
+        assert!(net.peek("collection").is_none());
+        server.assert_idle();
+    }
 
     #[test]
     fn leaving_a_feed_cancels_only_its_unfinished_reads() {

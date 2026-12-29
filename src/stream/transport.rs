@@ -77,7 +77,7 @@ impl Load {
         self.wake.notify_one();
     }
 
-    fn wait<T>(
+    pub(crate) fn wait<T>(
         &self,
         work: impl std::future::Future<Output = Result<T, String>>,
     ) -> Result<T, String> {
@@ -121,6 +121,13 @@ impl Load {
         request: reqwest::blocking::RequestBuilder,
         limit: usize,
     ) -> Result<(reqwest::StatusCode, String), String> {
+        self.wait(Self::get_text(request, limit))
+    }
+
+    pub(crate) async fn get_text(
+        request: reqwest::blocking::RequestBuilder,
+        limit: usize,
+    ) -> Result<(reqwest::StatusCode, String), String> {
         let mut req = request.build().map_err(network_error)?;
         if req.method() != reqwest::Method::GET || req.body().is_some() {
             return Err("Ожидался запрос GET без тела".into());
@@ -129,7 +136,7 @@ impl Load {
             .get(req.url().clone())
             .headers(std::mem::take(req.headers_mut()))
             .timeout(STALL);
-        self.read_text(query, limit)
+        Self::read_text(query, limit).await
     }
 
     pub(crate) fn post_json(
@@ -146,28 +153,28 @@ impl Load {
             .headers(std::mem::take(req.headers_mut()))
             .json(body)
             .timeout(STALL);
-        self.read_text(query, 2 << 20)
+        self.wait(Self::read_text(query, 2 << 20))
     }
 
-    fn read_text(
-        &self,
+    async fn read_text(
         query: reqwest::RequestBuilder,
         limit: usize,
     ) -> Result<(reqwest::StatusCode, String), String> {
-        self.wait(async {
-            let mut response = query.send().await.map_err(network_error)?;
-            let mut text = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(network_error)? {
-                if text.len().saturating_add(chunk.len()) > limit {
-                    return Err("Слишком большой ответ сервиса".into());
-                }
-                text.extend_from_slice(&chunk);
+        let mut response = query.send().await.map_err(network_error)?;
+        let size = response.content_length().unwrap_or_default();
+        if size > limit as u64 {
+            return Err("Слишком большой ответ сервиса".into());
+        }
+        let mut text = Vec::with_capacity((size as usize).min(1 << 20));
+        while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+            if text.len().saturating_add(chunk.len()) > limit {
+                return Err("Слишком большой ответ сервиса".into());
             }
-            Ok((
-                response.status(),
-                String::from_utf8_lossy(&text).into_owned(),
-            ))
-        })
+            text.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8(text)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+        Ok((response.status(), text))
     }
 
     pub(crate) fn send(
