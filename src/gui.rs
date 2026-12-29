@@ -75,6 +75,37 @@ struct GridPage {
     cards: Option<Rc<[Card]>>,
 }
 
+#[derive(Default)]
+struct WaveRequest {
+    pending: crate::stream::Pending,
+    last: Option<Instant>,
+    timer: Timer,
+}
+
+impl WaveRequest {
+    fn cancel(&mut self) {
+        self.timer.stop();
+        self.pending.cancel();
+    }
+
+    fn submit(&mut self, task: impl FnOnce(Arc<crate::stream::Load>) + Send + 'static) {
+        self.timer.stop();
+        let load = self.pending.begin();
+        let run = move || crate::net::background(move || {
+            if !load.cancelled() { task(load); }
+        });
+        let delay = Duration::from_millis(70);
+        if self.last.replace(Instant::now()).is_some_and(|last| last.elapsed() < delay) {
+            let mut job = Some(run);
+            self.timer.start(TimerMode::SingleShot, delay, move || {
+                if let Some(start) = job.take() { start(); }
+            });
+        } else {
+            run();
+        }
+    }
+}
+
 struct State {
     cfg: Config,
     dark: bool,
@@ -103,6 +134,8 @@ struct State {
     forward: Vec<(Page, Option<String>)>,
     displayed_track: Option<Track>,
     wave_art_track: Option<String>,
+    wave_art_request: WaveRequest,
+    wave_words_request: WaveRequest,
     wave_words_for: Option<(String, Vec<String>)>,
     wave_filters: WaveFilters,
     wave_filter_request: u64,
@@ -420,20 +453,17 @@ impl Ctx {
             }
             return;
         };
+        let changed = self.st.borrow().displayed_track.as_ref() != Some(&t);
+        if changed {
+            self.clear_wave_details(&app);
+        }
         if t.local.is_none() && wave_visible {
             if cfg!(target_os = "macos") || (cfg!(windows) && app.get_motion()) {
                 self.load_wave_artwork(&t);
             }
             if cfg!(any(target_os = "macos",windows)) { self.load_wave_words(&t, &s.source); }
-        } else if t.local.is_some() {
-            if self.st.borrow_mut().wave_words_for.take().is_some() { app.set_wave_message(WaveMessage::default()); }
-            if self.st.borrow_mut().wave_art_track.take().is_some() {
-                app.set_wave_artwork(Image::default());
-                app.set_wave_artwork_is_artist(false);
-            }
         }
         app.set_liked(self.player.is_liked(&t.id));
-        let changed = self.st.borrow().displayed_track.as_ref() != Some(&t);
         if app.get_track_id().as_str() != t.id {
             app.set_track_id(t.id.clone().into());
         }
@@ -464,16 +494,26 @@ impl Ctx {
         if changed { self.st.borrow_mut().displayed_track = Some(t); }
     }
 
-    fn clear_current_track(&self, app: &App) {
+    fn clear_wave_details(&self, app: &App) {
         {
             let mut st = self.st.borrow_mut();
-            st.displayed_track = None;
+            st.wave_art_request.cancel();
+            st.wave_words_request.cancel();
             st.wave_art_track = None;
             st.wave_words_for = None;
         }
-        for target in [ImageTarget::Player, ImageTarget::Fullscreen, ImageTarget::WaveCover, ImageTarget::WaveArtist] {
-            self.images.dismiss(target);
-        }
+        self.images.dismiss(ImageTarget::WaveCover);
+        self.images.dismiss(ImageTarget::WaveArtist);
+        app.set_wave_artwork(Image::default());
+        app.set_wave_artwork_is_artist(false);
+        app.set_wave_message(WaveMessage::default());
+    }
+
+    fn clear_current_track(&self, app: &App) {
+        self.clear_wave_details(app);
+        self.st.borrow_mut().displayed_track = None;
+        self.images.dismiss(ImageTarget::Player);
+        self.images.dismiss(ImageTarget::Fullscreen);
         app.set_list_current(-1);
         app.set_ar_current(-1);
         app.set_track_id(SharedString::new());
@@ -487,9 +527,6 @@ impl Ctx {
         app.set_liked(false);
         app.set_cover(Image::default());
         app.set_cover_big(Image::default());
-        app.set_wave_artwork(Image::default());
-        app.set_wave_artwork_is_artist(false);
-        app.set_wave_message(WaveMessage::default());
     }
 
     fn window_visible(&self, ui: &AppWindow) -> bool {
@@ -529,7 +566,12 @@ impl Ctx {
         if self.st.borrow().wave_art_track.as_ref() == Some(&key) {
             return;
         }
-        self.st.borrow_mut().wave_art_track = Some(key.clone());
+        let net = {
+            let mut st = self.st.borrow_mut();
+            st.wave_art_request.cancel();
+            st.wave_art_track = Some(key.clone());
+            st.net.clone()
+        };
         let ui = self.ui();
         let app = ui.global::<App>();
         app.set_wave_artwork(Image::default());
@@ -542,12 +584,12 @@ impl Ctx {
         }
         if let Some(url) = &track.wave_cutout {
             self.set_wave_image(key, url, self.size_for(480.0), true);
-        } else if let Some(net) = self.st.borrow().net.clone() {
+        } else if let Some(net) = net {
             let track = track.clone();
-            crate::net::background(move || {
-                if let Ok(Some(url)) = net.api.wave_cutout(&track) {
+            self.st.borrow_mut().wave_art_request.submit(move |load| {
+                if let Ok(Some(url)) = net.api.wave_cutout(&track, &load) {
                     let _ = slint::invoke_from_event_loop(move || with_ctx(|ctx| {
-                        if ctx.current_session(&net) && ctx.st.borrow().wave_art_track.as_ref() == Some(&key) {
+                        if !load.cancelled() && ctx.current_session(&net) && ctx.st.borrow().wave_art_track.as_ref() == Some(&key) {
                             ctx.set_wave_image(key, &url, ctx.size_for(480.0), true);
                         }
                     }));
@@ -577,27 +619,33 @@ impl Ctx {
         let ui = self.ui();
         let app = ui.global::<App>();
         let Some(station) = source.station().filter(|_| !source.private_wave()) else {
-            if self.st.borrow_mut().wave_words_for.take().is_some() {
+            let mut st = self.st.borrow_mut();
+            if st.wave_words_for.take().is_some() {
+                st.wave_words_request.cancel();
+                drop(st);
                 app.set_wave_message(WaveMessage::default());
             }
             return;
         };
         let mut st = self.st.borrow_mut();
+        if st.wave_words_for.as_ref().is_some_and(|(id, seeds)| {
+            *id == track.id && source.explicit_seeds().map_or_else(
+                || seeds.len() == 1 && seeds[0] == station,
+                |active| active == seeds.as_slice()
+            )
+        }) { return; }
         let Some(net) = st.net.clone() else { return };
         let seeds = source.explicit_seeds().map_or_else(|| vec![station.to_owned()], <[String]>::to_vec);
         let request = (track.id.clone(), seeds);
-        if st.wave_words_for.as_ref() == Some(&request) {
-            return;
-        }
         st.wave_words_for = Some(request.clone());
         drop(st);
         app.set_wave_message(WaveMessage::default());
-        crate::net::background(move || {
-            match net.api.wave_words(&request.0, &request.1) {
+        self.st.borrow_mut().wave_words_request.submit(move |load| {
+            match net.api.wave_words(&request.0, &request.1, &load) {
                 Ok(Some(card)) => {
                     let (title, target) = card.action.unwrap_or_default();
                     let _ = slint::invoke_from_event_loop(move || with_ctx(|ctx| {
-                        if ctx.current_session(&net) && ctx.st.borrow().wave_words_for.as_ref() == Some(&request) {
+                        if !load.cancelled() && ctx.current_session(&net) && ctx.st.borrow().wave_words_for.as_ref() == Some(&request) {
                             ctx.ui().global::<App>().set_wave_message(WaveMessage {
                                 text: card.text.into(),
                                 action_title: title.into(),
@@ -608,6 +656,7 @@ impl Ctx {
                     }));
                 }
                 Ok(None) => {}
+                Err(_) if load.cancelled() => {}
                 Err(e) => log(format!("Карточка «Моей волны»: {e}")),
             }
         });
@@ -2184,6 +2233,8 @@ fn context(
             forward: Vec::new(),
             displayed_track: None,
             wave_art_track: None,
+            wave_art_request: Default::default(),
+            wave_words_request: Default::default(),
             wave_words_for: None,
             wave_filters: WaveFilters::default(),
             wave_filter_request: 0,

@@ -1694,7 +1694,10 @@ impl Api {
     }
 
     fn send_raw(&self, rb: RequestBuilder) -> Res<Value> {
-        let (status, text) = self.send_text(rb)?;
+        Self::parse_raw(self.send_text(rb)?)
+    }
+
+    fn parse_raw((status, text): (reqwest::StatusCode, String)) -> Res<Value> {
         if !status.is_success() {
             return Err(format!("HTTP {status}: {}", short(&text)));
         }
@@ -1937,25 +1940,28 @@ impl Api {
         Ok(v.get("items").and_then(Value::as_array).into_iter().flatten().filter_map(parse_wheel_item).collect())
     }
 
-    pub fn wave_cutout(&self, track: &Track) -> Res<Option<String>> {
+    pub fn wave_cutout(&self, track: &Track, load: &Load) -> Res<Option<String>> {
         let valid_id = |id: &str| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit());
         if !valid_id(&track.id) || !track.album_id.as_deref().is_none_or(valid_id) {
             return Ok(None);
         }
-        let result = self.get_raw(&format!("/tracks/{}", track.full_id()))?;
+        let req = self.desktop_req(Method::GET, &format!("/tracks/{}", track.full_id()));
+        let result = Self::parse_raw(load.metadata(req)?)?;
         Ok(result.as_array().into_iter().flatten()
             .find(|item| s(item.get("id")).as_deref() == Some(track.id.as_str()))
             .and_then(wave_cutout_url))
     }
 
-    pub fn wave_words(&self, track_id: &str, seeds: &[String]) -> Res<Option<WaveWords>> {
-        let cards = self.post_raw("/words/cards", &json!({
+    pub fn wave_words(&self, track_id: &str, seeds: &[String], load: &Load) -> Res<Option<WaveWords>> {
+        let request = self.desktop_req(Method::POST, "/words/cards");
+        let body = json!({
             "trackIds": [track_id],
             "viewedCards": [],
             "viewedBigCards": [],
             "actionProvider": "lumen",
             "waveContext": { "seeds": seeds },
-        }))?;
+        });
+        let cards = Self::parse_raw(load.post_json(request, &body)?)?;
         Ok(parse_wave_words(&cards, track_id))
     }
 

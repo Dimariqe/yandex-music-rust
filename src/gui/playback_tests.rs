@@ -1543,3 +1543,132 @@ fn changing_editions_and_closing_artwork_cannot_leave_the_old_image_or_song_deta
     ctx.sync_player();
     assert_eq!(app.get_cover_view().size().width, 0);
 }
+
+#[test]
+fn leaving_a_song_cancels_both_wave_requests_and_keeps_the_full_card_context() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (ctx, ui, _, _) = test_view(Api::local(server.local_addr().unwrap()));
+    let app = ui.global::<App>();
+    let (send, recv) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let mut sockets = Vec::new();
+        for _ in 0..2 {
+            let (client, _) = server.accept().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(6)))
+                .unwrap();
+            let mut reader = BufReader::new(&client);
+            let mut path = String::new();
+            reader.read_line(&mut path).unwrap();
+            let mut len = 0;
+            let mut header = String::new();
+            let mut client_header = 0;
+            loop {
+                header.clear();
+                assert_ne!(reader.read_line(&mut header).unwrap(), 0);
+                if header.trim().is_empty() {
+                    break;
+                }
+                let h = header.to_ascii_lowercase();
+                if let Some(n) = h.strip_prefix("content-length:") {
+                    len = n.trim().parse().unwrap();
+                }
+                if h.starts_with("x-yandex-music-client:") {
+                    client_header += 1;
+                }
+                assert!(!h.starts_with("authorization:"));
+            }
+            assert_eq!(client_header, 1);
+            let mut payload = vec![0; len];
+            reader.read_exact(&mut payload).unwrap();
+            if path.starts_with("POST /words/cards ") {
+                let body: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                assert_eq!(body["trackIds"], serde_json::json!(["7001"]));
+                assert_eq!(body["actionProvider"], "lumen");
+                assert_eq!(
+                    body["waveContext"]["seeds"],
+                    serde_json::json!(["mood:warm", "artist:12"])
+                );
+                send.send("words").unwrap();
+            } else {
+                assert!(path.starts_with("GET /tracks/7001:22 "));
+                assert!(payload.is_empty());
+                send.send("art").unwrap();
+            }
+            drop(reader);
+            sockets.push(client);
+        }
+        for mut client in sockets {
+            match client.read(&mut [0; 1]) {
+                Ok(0) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                    ) => {}
+                other => panic!("connection still active: {other:?}"),
+            }
+        }
+    });
+    let source = Source::Wheel {
+        seeds: vec!["mood:warm".into(), "artist:12".into()],
+        title: "Wave".into(),
+    };
+    let mut t = view_track(7001);
+    t.album_id = Some("22".into());
+    for _ in 0..3 {
+        ctx.load_wave_artwork(&t);
+        ctx.load_wave_words(&t, &source);
+    }
+    let mut addresses = [
+        recv.recv_timeout(Duration::from_secs(5)).unwrap(),
+        recv.recv_timeout(Duration::from_secs(5)).unwrap(),
+    ];
+    addresses.sort();
+    assert_eq!(addresses, ["art", "words"]);
+    ctx.clear_current_track(&app);
+    server.join().unwrap();
+    let private = Source::SharedWave {
+        seeds: vec!["mood:warm".into()],
+        id: "45".into(),
+        title: "Room".into(),
+    };
+    ctx.load_wave_words(&t, &private);
+    assert!(ctx.st.borrow().wave_words_for.is_none());
+}
+
+#[test]
+fn rapid_wave_skips_share_one_pending_timer_and_cancel_before_the_next_song() {
+    i_slint_backend_testing::init_no_event_loop();
+    let mut request = WaveRequest::default();
+    let (send, recv) = std::sync::mpsc::channel();
+    request.submit(move |task| send.send(task).unwrap());
+    let first = recv.recv_timeout(Duration::from_secs(6)).unwrap();
+    let (earlier, stale) = std::sync::mpsc::channel();
+    for i in 0..20 {
+        let old = earlier.clone();
+        request.last = Some(Instant::now());
+        request.submit(move |_| {
+            let _ = old.send(i);
+        });
+    }
+    drop(earlier);
+    assert!(first.cancelled());
+    let (send, recv) = std::sync::mpsc::channel();
+    request.last = Some(Instant::now());
+    request.submit(move |task| send.send(task).unwrap());
+    assert!(recv.try_recv().is_err());
+    view_time(80);
+    let last = recv.recv_timeout(Duration::from_secs(6)).unwrap();
+    assert!(matches!(
+        stale.recv_timeout(Duration::from_secs(2)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert!(!last.cancelled());
+    request.cancel();
+    assert!(last.cancelled());
+}

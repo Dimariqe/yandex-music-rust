@@ -129,6 +129,31 @@ impl Load {
             .get(req.url().clone())
             .headers(std::mem::take(req.headers_mut()))
             .timeout(STALL);
+        self.read_text(query, limit)
+    }
+
+    pub(crate) fn post_json(
+        &self,
+        request: reqwest::blocking::RequestBuilder,
+        body: &serde_json::Value,
+    ) -> Result<(reqwest::StatusCode, String), String> {
+        let mut req = request.build().map_err(network_error)?;
+        if req.method() != reqwest::Method::POST || req.body().is_some() {
+            return Err("Ожидался запрос POST без тела".into());
+        }
+        let query = Self::client()?
+            .post(req.url().clone())
+            .headers(std::mem::take(req.headers_mut()))
+            .json(body)
+            .timeout(STALL);
+        self.read_text(query, 2 << 20)
+    }
+
+    fn read_text(
+        &self,
+        query: reqwest::RequestBuilder,
+        limit: usize,
+    ) -> Result<(reqwest::StatusCode, String), String> {
         self.wait(async {
             let mut response = query.send().await.map_err(network_error)?;
             let mut text = Vec::new();
