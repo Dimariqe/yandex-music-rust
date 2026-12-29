@@ -264,6 +264,13 @@ impl Source for Decoder {
 }
 
 #[cfg(test)]
+pub(crate) fn test_aac() -> Vec<u8> {
+    let mut data = b"\xff\xf1\x54\x40\x03\x9f\xfc\xde\x02\0Lavc63.24.100\0\0\0\x40\x0e".to_vec();
+    data.extend(b"\xff\xf1\x54\x40\x01\x7f\xfc\0\0\x20\x07".repeat(12));
+    data
+}
+
+#[cfg(test)]
 pub(crate) fn test_flac() -> [u8; 55] {
     [
         102, 76, 97, 67, 128, 0, 0, 34, 3, 114, 3, 114, 0, 0, 13, 0, 0, 13, 10, 196, 64,

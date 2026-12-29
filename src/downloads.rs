@@ -585,17 +585,11 @@ impl Catalog {
 mod tests {
     use super::*;
 
-    fn raw_aac() -> Vec<u8> {
-        let mut data = b"\xff\xf1\x54\x40\x03\x9f\xfc\xde\x02\0Lavc63.24.100\0\0\0\x40\x0e".to_vec();
-        data.extend(b"\xff\xf1\x54\x40\x01\x7f\xfc\0\0\x20\x07".repeat(12));
-        data
-    }
-
     #[test]
     fn adts_duration_counts_frames_instead_of_extrapolating_the_bitrate() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("Запись.aac");
-        std::fs::write(&path, raw_aac()).unwrap();
+        std::fs::write(&path, crate::audio_decoder::test_aac()).unwrap();
         let t = local_track(path, folder.path()).unwrap();
         assert_eq!(t.duration_ms, 13 * 32);
     }
@@ -611,7 +605,7 @@ mod tests {
             track: None,
             cover: None,
         });
-        bytes.extend(raw_aac());
+        bytes.extend(crate::audio_decoder::test_aac());
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("Тест.aac");
         std::fs::write(&path, &bytes).unwrap();

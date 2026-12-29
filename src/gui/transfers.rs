@@ -1,4 +1,5 @@
 mod http;
+mod validation;
 
 use super::*;
 use crate::{audio_decoder::Decoder, stream::Buf};
@@ -93,11 +94,10 @@ impl Part<'_> {
         Some(files.swap_remove(i))
     }
 
-    fn publish(self, path: PathBuf) -> Result<PathBuf, String> {
+    fn publish(self, mut path: PathBuf) -> Result<PathBuf, String> {
         self.owner.check()?;
-        if !valid_file(&self.path) {
-            return Err("Не удалось прочитать аудиофайл".into());
-        }
+        let ext = validation::verified(&self.path).ok_or("Не удалось прочитать аудиофайл целиком")?;
+        path.set_extension(ext);
         let result = {
             let mut files = self.owner.files.lock().unwrap();
             self.owner.check()?;
@@ -205,8 +205,7 @@ fn track_file_stem(t: &Track) -> String {
 }
 
 fn valid_file(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
-        && std::fs::File::open(path).is_ok_and(|file| Decoder::new(file).is_ok())
+    validation::verified(path).is_some()
 }
 
 fn existing_audio(dir: &Path, stem: &str, flac: bool) -> Option<PathBuf> {
@@ -1334,6 +1333,64 @@ mod tests {
             )
             .is_err());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn incomplete_payloads_are_neither_published_nor_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let track = task(1);
+        let dest = Destination {
+            dir: dir.path(),
+            track: &track,
+            stem: track_file_stem(&track),
+        };
+        let status = Ticket::default();
+        for (ext, mut data) in [
+            ("mp3", sample_mp3()),
+            ("flac", crate::audio_decoder::test_flac32().to_vec()),
+            ("aac", crate::audio_decoder::test_aac()),
+        ] {
+            data.pop().unwrap();
+            assert!(Decoder::new(std::io::Cursor::new(data.clone())).is_ok());
+            let mut progress = Progress { stop: &status, report: &mut |_| {} };
+            assert!(dest.write(data.as_slice(), None, Origin::Playback, &mut progress).is_err());
+            assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+            let path = dir.path().join(format!("{}.{ext}", dest.stem));
+            std::fs::write(&path, &data).unwrap();
+            assert!(existing_audio(dir.path(), &dest.stem, false).is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), data);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn id3_does_not_change_the_format_of_a_saved_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let track = task(2);
+        let dest = Destination {
+            dir: dir.path(),
+            track: &track,
+            stem: track_file_stem(&track),
+        };
+        let mut data = crate::tags::id3(&crate::tags::Tags {
+            title: "Тон",
+            artist: "Группа",
+            album: "",
+            track: None,
+            year: None,
+            cover: None,
+        });
+        data.extend(crate::audio_decoder::test_aac());
+        let status = Ticket::default();
+        let path = dest.write(
+            data.as_slice(),
+            Some(data.len() as u64),
+            Origin::Playback,
+            &mut Progress { stop: &status, report: &mut |_| {} },
+        ).unwrap();
+        assert_eq!(path.extension().unwrap(), "aac");
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        assert_eq!(existing_audio(dir.path(), &dest.stem, false), Some(path));
     }
 
     #[test]
