@@ -664,8 +664,15 @@ struct ListPlay {
     after: After,
 }
 
+enum OverlapExit {
+    Resume,
+    KeepNext,
+    Discard,
+}
+
 struct Overlap {
     track_id: String,
+    standby: Option<Decoder>,
     health: output::Health,
     sink: Sink,
     control: crate::crossfade::Control,
@@ -972,7 +979,7 @@ impl Engine {
         log(format!("аудиовыход: {} → {}", self.out_name.as_deref().unwrap_or("нет"), now.as_deref().unwrap_or("нет")));
         let pos = self.pos();
         self.cancel_seek();
-        self.cancel_overlap();
+        self.cancel_overlap(OverlapExit::KeepNext);
         self.health.cancel();
         self.audio = None;
         self.out_name = None;
@@ -1045,7 +1052,10 @@ impl Engine {
         } else {
             pos.max(0.0)
         };
-        if let Some(buf) = self.current_buf.as_ref().filter(|b| !b.complete() && self.audio.is_some()) {
+        if let Some(buf) = self.current_buf.as_ref().filter(|b| !b.complete() && self.audio.is_some()).cloned() {
+            if self.overlap.is_some() {
+                self.cancel_overlap(OverlapExit::KeepNext);
+            }
             if let Some(job) = &mut self.pending_seek {
                 if job.target != pos {
                     job.target = pos;
@@ -1068,13 +1078,21 @@ impl Engine {
             if self.held_pos.is_none() { return; }
             self.held_pos = Some(pos);
         } else if !self.restore_at(pos) {
-            self.error("Не удалось перемотать трек");
+            self.seek_failed();
             return;
         }
         self.after_seek();
     }
 
+    fn seek_failed(&mut self) {
+        self.speed = if self.health.speed > 0.0 { self.health.speed } else { 1.0 };
+        self.error("Не удалось перемотать трек");
+    }
+
     fn after_seek(&mut self){
+        if self.overlap.is_some() {
+            self.cancel_overlap(OverlapExit::KeepNext);
+        }
         let at = self.pos();
         if let Some(probe) = self.mix_probe.as_ref().filter(|p| p.advanced) {
             let rendered = probe.prepared.as_ref().filter(|m| m.style.is_some());
@@ -1306,7 +1324,7 @@ impl Engine {
         self.retry_current = false;
         self.mix_probe=None;
         self.song_cue = 0.0; self.song_tempo = None;
-        self.cancel_overlap();
+        self.cancel_overlap(OverlapExit::Discard);
         if let Some(s) = self.sink() {
             s.stop();
         }
@@ -1315,7 +1333,7 @@ impl Engine {
     }
 
     fn clear_queue(&mut self) {
-        self.cancel_overlap();
+        self.cancel_overlap(OverlapExit::Discard);
         self.flush_feedback();
         self.queue.clear();
         self.tail_indices=VecDeque::new();
@@ -1438,7 +1456,7 @@ impl Engine {
             }
         }
         if self.overlap.as_ref().is_some_and(|overlap| self.queue.front().is_none_or(|t| t.id != overlap.track_id)) {
-            self.cancel_overlap();
+            self.cancel_overlap(OverlapExit::Resume);
         }
         if self.pending_seek.is_none() && self.loaded && !self.paused && (self.sink().is_some_and(Sink::empty) && !self.overlap.as_ref().is_some_and(|o| o.rendered)
             || self.overlap.as_ref().is_some_and(Overlap::finished)) {
@@ -1575,7 +1593,7 @@ impl Engine {
                 }
                 if result.is_some_and(|(decoder,at)|self.apply_seek(decoder,at)) {
                     self.after_seek();
-                } else {self.error("Не удалось перемотать трек");}
+                } else {self.seek_failed();}
             }
             Msg::Audio { gen, res, cue } => {
                 if gen == self.gen {
@@ -1697,7 +1715,7 @@ impl Engine {
                     self.advance(End::Skip);
                 }
             }
-            Cmd::Prev => { self.cancel_overlap(); self.prev(); }
+            Cmd::Prev => self.prev(),
             #[cfg(any(target_os = "linux", test))]
             Cmd::SeekTrack { id, seconds } => {
                 if self.current.as_ref().is_some_and(|t| t.id == id) && seconds >= 0.0
@@ -1708,7 +1726,6 @@ impl Engine {
             Cmd::Seek(sec) | Cmd::SeekBy(sec) => {
                 if !self.loaded || !sec.is_finite() { return; }
                 let sec = if matches!(c, Cmd::SeekBy(_)) { self.seek_position() + sec } else { sec };
-                self.cancel_overlap();
                 if let Some(l) = &mut self.listen {
                     l.seek = true;
                 }
@@ -1717,7 +1734,6 @@ impl Engine {
             Cmd::Speed(speed) => {
                 if !SPEEDS.contains(&speed) || speed == self.speed { return; }
                 let pos = self.seek_position();
-                self.cancel_overlap();
                 self.mix_probe = None;
                 self.horizon = None;
                 self.speed = speed;
@@ -1803,6 +1819,9 @@ impl Engine {
                 }
                 self.history.extend(skipped);
                 self.trim_history();
+                if self.overlap.is_some() {
+                    self.cancel_overlap(OverlapExit::KeepNext);
+                }
                 self.stop_audio();
                 self.play_from_queue();
                 self.refresh_wave();
@@ -1813,18 +1832,18 @@ impl Engine {
                 if r == Repeat::One {
                     self.mix_probe = None;
                     self.horizon = None;
-                    self.cancel_overlap();
+                    self.cancel_overlap(OverlapExit::Resume);
                 }
             }
             Cmd::Crossfade(seconds) => {
                 self.crossfade_seconds = seconds.min(24);
                 self.mix_probe = None;
-                if seconds == 0 { self.horizon=None; self.cancel_overlap(); }
+                if seconds == 0 { self.horizon=None; self.cancel_overlap(OverlapExit::Resume); }
             }
             Cmd::AdvancedAutomix => {
                 self.horizon=None;
                 self.mix_probe = None;
-                self.cancel_overlap();
+                self.cancel_overlap(OverlapExit::Resume);
             }
             Cmd::Enqueue { mut track, next } => {
                 track.user_requested = true;
@@ -1952,6 +1971,9 @@ impl Engine {
     fn start_wave(&mut self, src: Source, fetch: bool) {
         // Пропуск уходит ещё в старую волну: clear_queue отправит его туда.
         self.end_current(Some("skip"), true, "other_track");
+        if fetch && !src.private_wave() && !self.source.private_wave() {
+            self.cancel_overlap(OverlapExit::Resume);
+        }
         self.clear_queue();
         self.list = None;
         self.set_source(src);
@@ -2098,12 +2120,8 @@ impl Engine {
             self.history.push(cur);
             self.trim_history();
         }
-        if matches!(end, End::Skip) && self.overlap.as_ref().is_some_and(|o| o.rendered) {
-            if let Some(overlap) = self.overlap.take() {
-                if let Ok(decoder) = Decoder::new(overlap.buffer.reader()) {
-                    self.prefetch = Some((overlap.track_id, (overlap.buffer, decoder)));
-                }
-            }
+        if matches!(end, End::Dislike) || (matches!(end, End::Skip) && self.overlap.as_ref().is_some_and(|o| o.rendered)) {
+            self.cancel_overlap(OverlapExit::KeepNext);
         }
         let overlap = if matches!(end, End::Finished | End::Skip) { self.overlap.take() } else { None };
         self.stop_audio();
@@ -2193,7 +2211,7 @@ impl Engine {
     }
 
     fn reset_replacements(&mut self, skip_current: bool) {
-        self.cancel_overlap();
+        self.cancel_overlap(if skip_current { OverlapExit::Discard } else { OverlapExit::Resume });
         self.mix_probe = None;
         self.prefetch = None;
         self.prefetching = None;
@@ -2508,21 +2526,26 @@ impl Engine {
         });
     }
 
-    fn cancel_overlap(&mut self) {
+    fn cancel_overlap(&mut self, exit: OverlapExit) {
         self.fade.reset();
         self.shared.lock().unwrap().mix_transition.clear();
-        let position = self.pos();
+        let resume = matches!(exit, OverlapExit::Resume)
+            && self.overlap.as_ref().is_some_and(|o| o.outgoing.is_some());
+        let position = resume.then(|| self.pos());
         let Some(overlap) = self.overlap.take() else { return };
+        if matches!(exit, OverlapExit::Discard) { return; }
         drop(overlap.sink);
-        if overlap.outgoing.is_some() && !self.restore_at(position) {
-            self.audio = None;
-            self.held_pos = Some(position);
-            self.paused = true;
-            self.error("Не удалось продолжить текущий трек");
+        if let Some(position) = position {
+            if !self.restore_at(position) {
+                self.audio = None;
+                self.held_pos = Some(position);
+                self.paused = true;
+                self.error("Не удалось продолжить текущий трек");
+            }
         }
         if let Some(sink) = self.sink() { sink.set_volume(self.volume * self.volume); }
         if self.queue.front().is_some_and(|t| t.id == overlap.track_id) {
-            if let Ok(decoder) = Decoder::new(overlap.buffer.reader()) {
+            if let Some(decoder) = overlap.standby.or_else(|| Decoder::new(overlap.buffer.reader()).ok()) {
                 self.prefetch = Some((overlap.track_id, (overlap.buffer, decoder)));
             }
         }
@@ -2627,7 +2650,10 @@ impl Engine {
         let Some((track_id, (buffer, decoder))) = self.prefetch.take() else { return };
         let prepared = self.mix_probe.take().filter(|p| p.gen == self.gen && p.next == track_id && p.seconds == self.crossfade_seconds && p.advanced == crate::crossfade::models::ready()).and_then(|probe| probe.prepared);
         let style = prepared.as_ref().and_then(|p| p.style);
-        let mut decoder = prepared.and_then(|mix| mix.intro).unwrap_or(decoder);
+        let (mut decoder, standby) = match prepared.and_then(|mix| mix.intro) {
+            Some(mixed) => (mixed, Some(decoder)),
+            None => (decoder, None),
+        };
         let mut outgoing = None;
         let control = crate::crossfade::Control::default();
         if rendered {
@@ -2638,7 +2664,7 @@ impl Engine {
                 tempo: self.song_tempo, start: plan.start, outgoing: plan.outgoing_tempo,
             };
             if !decoder.skip_intro(skip, alignment) {
-                self.prefetch = Decoder::new(buffer.reader()).ok().map(|d| (track_id, (buffer,d)));
+                self.prefetch = standby.or_else(|| Decoder::new(buffer.reader()).ok()).map(|d| (track_id, (buffer,d)));
                 return;
             }
             plan.cue += plan.tempo.map_or(skip, |tempo| tempo.media_time(skip));
@@ -2660,7 +2686,7 @@ impl Engine {
         } else { self.fade.start(-fade_ms, lead_ms, plan.mix); }
         if let Some(style) = style { self.shared.lock().unwrap().mix_transition = style.title().into(); }
         sink.append(source);
-        self.overlap = Some(Overlap { track_id, health, sink, control, tempo: plan.tempo, outgoing, cue: plan.cue, buffer, media_seconds: next_duration, rendered, duration: Duration::from_millis(ms as u64) });
+        self.overlap = Some(Overlap { track_id, standby, health, sink, control, tempo: plan.tempo, outgoing, cue: plan.cue, buffer, media_seconds: next_duration, rendered, duration: Duration::from_millis(ms as u64) });
     }
 
     fn can_prefetch(&self, next: &Track) -> bool {
@@ -3528,7 +3554,7 @@ mod tests {
         engine.current = Some(test_song(1));
         let buffer = Buf::completed_bytes(Vec::new());
         engine.overlap = Some(Overlap {
-            track_id: "2".into(), sink: next, control: Default::default(), health: Default::default(),
+            track_id: "2".into(), standby: None, sink: next, control: Default::default(), health: Default::default(),
             tempo: None, outgoing: None, cue: 0.0, buffer: buffer.clone(),
             duration: Duration::from_secs(8), media_seconds: 30.0, rendered: true,
         });

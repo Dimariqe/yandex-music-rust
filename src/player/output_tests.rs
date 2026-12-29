@@ -145,6 +145,7 @@ fn exhausted_studio_transition_does_not_freeze_the_player() {
         tempo: None,
         outgoing: None,
         cue: 0.0,
+        standby: None,
         buffer: buf,
         duration: Duration::from_secs(2),
         media_seconds: 4.0,
@@ -337,4 +338,123 @@ fn studio_cues_match_continuous_decoding() {
         failed += usize::from(peak > 0.00001);
     }
     assert_eq!(failed, 0);
+}
+
+fn active_render() -> Engine {
+    let (buffer, _) = tone();
+    let (input, _mix) = mixer::<f32>(2, 44100);
+    let output = PlaybackOutput::Mixer(input);
+    let zero = rodio::source::Zero::<f32>::new(2, 44100);
+    let current = output.connect(&zero).unwrap();
+    let incoming = output.connect(&zero).unwrap();
+    current.append(zero);
+    incoming.append(rodio::source::Zero::<f32>::new(2, 44100));
+    let tempo = crate::crossfade::tempo::Tempo {
+        ramp_offset: None,
+        drift: Default::default(),
+        ratio: 1.0,
+        end_ratio: 1.0,
+        hold: 0.0,
+        release: 1.5,
+    };
+    let mut engine = tests::test_engine();
+    engine.audio = Some((output, current));
+    engine.current = Some(tests::test_song(1));
+    engine.current_buf = Some(buffer.clone());
+    engine.queue.push_back(tests::test_song(2));
+    engine.paused = false;
+    engine.loaded = true;
+    engine.media_seconds = 4.0;
+    engine.sh().mix_transition = "mix".to_owned();
+    engine.overlap = Some(Overlap {
+        track_id: "2".into(),
+        sink: incoming,
+        health: Default::default(),
+        control: Default::default(),
+        tempo: None,
+        outgoing: Some((2.5, tempo, 0.25)),
+        cue: 0.0,
+        standby: Some(Decoder::new(buffer.reader()).unwrap()),
+        buffer,
+        duration: Duration::from_secs(1),
+        media_seconds: 4.0,
+        rendered: true,
+    });
+    engine
+}
+
+#[test]
+fn discarding_a_render_does_not_restart_the_departing_recording() {
+    let mut e = active_render();
+    e.stop_audio();
+    assert_eq!(e.song_cue, 0.0);
+    assert!(e.overlap.is_none() && !e.loaded);
+    assert!(e.sh().mix_transition.is_empty());
+    assert!(e.sh().error.is_none());
+}
+
+#[test]
+fn replacing_a_playlist_does_not_pause_on_a_damaged_outgoing_track() {
+    let mut e = active_render();
+    e.current_buf = Some(Buf::completed_bytes(vec![0; 128]));
+    e.cmd(Cmd::PlayList {
+        source: Source::List { kind: ListKind::Tracks, id: "list".into(), title: "Next".into() },
+        tracks: vec![tests::test_song(9)].into(),
+        start: 0,
+        selected: true,
+        after: After::Loop,
+    });
+    assert_eq!(e.current.as_ref().unwrap().id, "9");
+    assert!(e.overlap.is_none());
+    assert!(!e.paused);
+    assert!(e.sh().error.is_none());
+}
+
+#[test]
+fn manual_handoff_uses_the_prepared_original_without_reopening_the_recording() {
+    for command in [Cmd::Next, Cmd::Jump(0)] {
+        let mut e = active_render();
+        e.overlap.as_mut().unwrap().buffer = Buf::completed_bytes(Vec::new());
+        e.cmd(command);
+        assert!(e.overlap.is_none());
+        assert_eq!(e.current.as_ref().unwrap().id, "2");
+        assert_eq!(e.pos(), 0.0);
+        assert!(e.loaded && !e.paused);
+        assert!(e.sh().error.is_none());
+    }
+}
+
+#[test]
+fn failed_seek_keeps_the_playable_render_active() {
+    for command in [Cmd::Seek(1.0), Cmd::Speed(1.25)] {
+        let mut e = active_render();
+        e.current_buf = Some(Buf::completed_bytes(vec![0; 128]));
+        e.cmd(command);
+        assert!(e.overlap.is_some() && e.audio.is_some());
+        assert_eq!(e.pos(), 2.75);
+        assert_eq!(e.speed, 1.0);
+        assert!(!e.paused);
+        assert!(e.sh().error.is_some());
+    }
+}
+
+#[test]
+fn seeks_and_speed_changes_keep_the_next_track_ready_during_a_render() {
+    for (command, at, speed) in [
+        (Cmd::Seek(1.0), 1.0, 1.0),
+        (Cmd::SeekBy(-1.0), 1.75, 1.0),
+        (Cmd::Speed(1.25), 2.75, 1.25),
+        (Cmd::Prev, 0.0, 1.0),
+        (Cmd::Crossfade(0), 2.75, 1.0),
+    ] {
+        let mut e = active_render();
+        e.cmd(command);
+        assert!(e.overlap.is_none() && e.sh().mix_transition.is_empty());
+        assert_eq!(e.prefetch.as_ref().unwrap().0, "2");
+        assert!((e.pos() - at).abs() < 0.01);
+        assert_eq!(e.speed, speed);
+        assert_eq!(e.health.speed, speed);
+        assert!(e.loaded && !e.paused);
+        assert!(e.sh().error.is_none());
+    }
 }

@@ -309,6 +309,11 @@ impl Ctx {
             let st = self.st.borrow();
             (st.started, st.cfg.volume)
         };
+        if let Some(index) = crate::player::SPEEDS.iter().position(|&speed| speed == s.speed) {
+            if app.get_speed_index() != index as i32 {
+                show_speed(&app, index, s.speed);
+            }
+        }
         app.set_local_track(s.track.as_ref().is_some_and(|t|t.local.is_some()));
         app.set_has_track(started && s.track.is_some());
         app.set_playing(s.playing);
@@ -2051,6 +2056,10 @@ pub(crate) fn play_from_controls(toggle: bool) {
 fn set_speed(app: &App<'_>, player: &Player, index: usize) {
     let Some(&speed) = crate::player::SPEEDS.get(index) else { return };
     player.send(Cmd::Speed(speed));
+    show_speed(app, index, speed);
+}
+
+fn show_speed(app: &App<'_>, index: usize, speed: f32) {
     app.set_speed_index(index as i32);
     app.set_rate_label(format!("{speed}×").into());
 }
