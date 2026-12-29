@@ -490,7 +490,7 @@ impl Ctx {
         }
         let input = app.get_folder_path().to_string();
         app.set_folder_busy(true);
-        crate::net::interactive(move || {
+        crate::net::library(move || {
             let result = selected_folder(&input);
             let _ = slint::invoke_from_event_loop(move || {
                 with_ctx(|c| {
