@@ -598,7 +598,7 @@ fn default_output_name() -> Option<String> {
 
 /// Многоканальные выходы Windows (виртуальные 7.1 у гарнитур) искажают f32, а i32 играют чисто: cpal#892.
 #[cfg(windows)]
-fn open_surround() -> Option<(OutputStream, rodio::OutputStreamHandle)> {
+fn open_surround() -> Option<(OutputStream, rodio::OutputStreamHandle, u16)> {
     use rodio::cpal::traits::HostTrait;
     use rodio::cpal::SampleFormat;
     use rodio::DeviceTrait;
@@ -615,15 +615,28 @@ fn open_surround() -> Option<(OutputStream, rodio::OutputStreamHandle)> {
         .with_sample_rate(rate);
     let out = OutputStream::try_from_device_config(&dev, cfg).ok()?;
     log(format!("аудиовыход: {} каналов, i32", def.channels()));
-    Some(out)
+    Some((out.0, out.1, def.channels()))
 }
 
-fn open_output() -> Result<(OutputStream, rodio::OutputStreamHandle), rodio::StreamError> {
+fn open_output() -> Result<(OutputStream, rodio::OutputStreamHandle, u16),rodio::StreamError> {
+    use rodio::cpal::traits::HostTrait;
+    use rodio::DeviceTrait;
+
     #[cfg(windows)]
     if let Some(out) = open_surround() {
         return Ok(out);
     }
-    OutputStream::try_default()
+    let host = rodio::cpal::default_host();
+    let open = |device: rodio::cpal::Device| {
+        let config = device.default_output_config().map_err(rodio::StreamError::DefaultStreamConfigError)?;
+        let channels = config.channels();
+        let (stream, handle) = OutputStream::try_from_device_config(&device, config)?;
+        Ok((stream, handle, channels))
+    };
+    let default = host.default_output_device().ok_or(rodio::StreamError::NoDevice)?;
+    open(default).or_else(|error| {
+        host.output_devices().ok().and_then(|mut devices| devices.find_map(|dev| open(dev).ok())).ok_or(error)
+    })
 }
 
 fn load_media(api: Option<&Api>, t: &Track, enabled: bool, budget: Duration, load: &Load) -> Res<Audio> {
@@ -717,29 +730,48 @@ impl Overlap {
 }
 
 enum PlaybackOutput {
-    Device { _stream: OutputStream, handle: rodio::OutputStreamHandle },
+    Device { _stream: OutputStream, handle: rodio::OutputStreamHandle, channels: u16 },
     #[cfg(test)]
     Mixer(Arc<rodio::dynamic_mixer::DynamicMixerController<f32>>),
 }
 
+mod downmix;
 mod output;
 mod sequence;
 pub(crate) use sequence::TrackSequence;
 
 impl PlaybackOutput {
+    #[cfg(test)]
     fn connect(&self, format: &impl rodio::Source<Item=f32>) -> Result<Sink,rodio::PlayError> {
-        self.connect_after(format, None)
+        self.connect_source(format, None, None)
     }
 
-    fn connect_after(&self, format: &impl rodio::Source<Item=f32>, after: Option<&output::StartAfter>) -> Result<Sink,rodio::PlayError> {
+    fn connect_after(&self, decoder: &Decoder, after: &output::StartAfter) -> Result<Sink,rodio::PlayError> {
+        self.connect_source(decoder, decoder.layout(), Some(after))
+    }
+
+    fn connect_source(&self, format: &impl rodio::Source<Item=f32>, layout: Option<symphonia::core::audio::Channels>, after: Option<&output::StartAfter>) -> Result<Sink,rodio::PlayError> {
         let (sink, queue) = Sink::new_idle();
         let source = output::Stream::new(queue, format, after);
+        let channels = match self {
+            Self::Device { channels, .. } => *channels,
+            #[cfg(test)]
+            Self::Mixer(_) => 2,
+        };
+        match downmix::Downmix::new(source, layout, channels) {
+            Ok(mixed) => self.play(mixed)?,
+            Err(original) => self.play(original)?,
+        }
+        Ok(sink)
+    }
+
+    fn play(&self, source: impl rodio::Source<Item=f32> + Send + 'static) -> Result<(),rodio::PlayError> {
         match self {
             Self::Device { handle, .. } => handle.play_raw(source)?,
             #[cfg(test)]
             Self::Mixer(input) => input.add(source),
         }
-        Ok(sink)
+        Ok(())
     }
 }
 
@@ -959,9 +991,9 @@ impl Engine {
     fn ensure_audio(&mut self) -> bool {
         if self.audio.is_none() {
             match open_output() {
-                Ok((stream, handle)) => match Sink::try_new(&handle) {
+                Ok((stream, handle, channels)) => match Sink::try_new(&handle) {
                     Ok(sink) => {
-                        self.audio = Some((PlaybackOutput::Device { _stream:stream, handle }, sink));
+                        self.audio = Some((PlaybackOutput::Device { _stream:stream, handle, channels }, sink));
                         #[cfg(windows)]
                         {
                             self.out_name = default_output_name();
@@ -1048,7 +1080,8 @@ impl Engine {
 
     fn apply_seek(&mut self,decoder:Decoder,at:f32)->bool{
         let Some((output,current)) = &mut self.audio else { return false };
-        let Ok(sink) = output.connect(&decoder) else { return false };
+        let start = self.health.after();
+        let Ok(sink) = output.connect_after(&decoder, &start) else { return false };
         sink.pause();
         sink.set_volume(self.volume * self.volume);
         self.fade = Default::default();
@@ -1057,6 +1090,7 @@ impl Engine {
         if !self.paused {
             current.play();
         }
+        start.release();
         self.song_cue = at;
         self.song_tempo = None;
         self.held_pos = None;
@@ -2695,7 +2729,7 @@ impl Engine {
             || (buf.replacement && !(self.anticensor && crate::api::allow_explicit())) { return; }
         let Some((output, _)) = &self.audio else { return };
         let after = self.health.after();
-        let Ok(sink) = output.connect_after(decoder, Some(&after)) else { return };
+        let Ok(sink) = output.connect_after(decoder, &after) else { return };
         let media_seconds = decoder.total_duration().map(|d| d.as_secs_f32()).unwrap_or(next.duration_ms as f32 / 1000.0);
         let Some((track_id, (buffer, decoder))) = self.prefetch.take() else { return };
         let mut health = output::Health::default();
@@ -2754,7 +2788,8 @@ impl Engine {
         }
         let Some(ms) = plan.fade_ms(pos) else { return self.prepare_continuation() };
         let Some((output, _)) = &self.audio else { return };
-        let Ok(sink) = output.connect(decoder) else { return };
+        let start = self.health.after();
+        let Ok(sink) = output.connect_after(decoder, &start) else { return };
         let Some((track_id, (buffer, decoder))) = self.prefetch.take() else { return };
         let prepared = self.mix_probe.take().filter(|p| p.gen == self.gen && p.next == track_id && p.seconds == self.crossfade_seconds && p.advanced == crate::crossfade::models::ready()).and_then(|probe| probe.prepared);
         let style = prepared.as_ref().and_then(|p| p.style);
@@ -2794,6 +2829,7 @@ impl Engine {
         } else { self.fade.start(-fade_ms, lead_ms, plan.mix); }
         if let Some(style) = style { self.shared.lock().unwrap().mix_transition = style.title().into(); }
         sink.append(source);
+        start.release();
         self.overlap = Some(Overlap { after: None, track_id, standby, health, sink, control, tempo: plan.tempo, outgoing, cue: plan.cue, buffer, media_seconds: next_duration, rendered, duration: Duration::from_millis(ms as u64) });
     }
 
@@ -2858,11 +2894,13 @@ impl Engine {
             return;
         }
         self.fade = Default::default();
+        let layout = src.layout();
         let src = Eq::new(output::Buffered::new(src,&mut self.health,self.speed), self.eq.clone(), self.fade.clone());
         let vol = self.volume * self.volume;
         let paused = self.paused;
         if let Some((output,current)) = &mut self.audio {
-            let Ok(sink) = output.connect(&src) else {
+            let start = self.health.after();
+            let Ok(sink) = output.connect_source(&src, layout, Some(&start)) else {
                 self.paused=true;
                 self.retry_current=true;
                 self.error("Не удалось запустить воспроизведение");
@@ -2873,6 +2911,7 @@ impl Engine {
             if paused { sink.pause(); }
             *current = sink;
             current.append(src);
+            start.release();
         }
         let replacement = buf.replacement;
         let audio = Arc::downgrade(&buf);

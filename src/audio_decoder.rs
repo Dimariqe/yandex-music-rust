@@ -33,7 +33,7 @@ impl Intro {
 }
 
 use symphonia::core::{
-    audio::SampleBuffer,
+    audio::{Channels, SampleBuffer},
     errors::{Error, Result},
     formats::{FormatReader, SeekMode, SeekTo},
     io::{MediaSource, MediaSourceStream},
@@ -68,6 +68,7 @@ pub(crate) struct Decoder {
     offset: usize,
     rate: u32,
     channels: u16,
+    layout: Option<Channels>,
     ended: bool,
     failed: bool,
     interrupt: Option<crate::stream::ReadCancel>,
@@ -95,9 +96,13 @@ impl Decoder {
             (Frames::Packets { format, codec, track_id, time_base, window, samples: None }, duration)
         };
         let mut source = Self { frames, duration,
-            offset: 0, rate: 0, channels: 0, ended: false, failed:false, interrupt: None, intro: None };
+            offset: 0, rate: 0, channels: 0, layout: None, ended: false, failed:false, interrupt: None, intro: None };
         source.fill(None)?;
         Ok(source)
+    }
+
+    pub(crate) fn layout(&self) -> Option<Channels> {
+        self.layout
     }
 
     pub(crate) fn take_interrupt(&mut self) -> Option<crate::stream::ReadCancel> {
@@ -245,6 +250,7 @@ impl Decoder {
             window.samples = first * channels..last * channels;
             self.rate = spec.rate;
             self.channels = channels as u16;
+            self.layout = Some(spec.channels);
             self.offset = skip.saturating_sub(first) * channels;
             return Ok(());
         }

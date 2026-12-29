@@ -303,6 +303,66 @@ fn buffered_intro_preserves_the_split_frame_and_stereo_order() {
 }
 
 #[test]
+fn stereo_player_keeps_the_centre_and_surround_channels_in_the_correct_ear() {
+    let (input, mut mixer) = mixer::<f32>(2, 48000);
+    let output = PlaybackOutput::Mixer(input);
+    let mut samples = Vec::new();
+    for speaker in [0, 1, 2, 3, 4, 5] {
+        let mut frame = [0.0; 6];
+        frame[speaker] = 0.8;
+        samples.extend(frame.repeat(256));
+    }
+    let audio = rodio::buffer::SamplesBuffer::new(6, 48000, samples);
+    let sink = output.connect(&audio).unwrap();
+    sink.append(audio);
+    let played: Vec<_> = mixer.by_ref().take(6 * 256 * 2).collect();
+    let at = |i: usize| [played[(i * 256 + 128) * 2], played[(i * 256 + 128) * 2 + 1]];
+    let [l, r] = at(0);
+    assert!(l > 0.1 && r == 0.0);
+    assert_eq!(at(1), [0.0, l]);
+    let [cl, cr] = at(2);
+    assert!(cl > 0.1 && cl == cr, "missing centre: {cl} {cr}");
+    assert!((cl / l - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.00001);
+    assert_eq!(at(3), [0.0, 0.0]);
+    assert_eq!(at(4), [cl, 0.0]);
+    assert_eq!(at(5), [0.0, cr]);
+}
+
+#[test]
+fn pulling_output_while_the_sink_is_being_prepared_keeps_whole_frames() {
+    let count = 480u32;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((count * 6 + 36).to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x03\0");
+    wav.extend(48_000u32.to_le_bytes());
+    wav.extend(288_000u32.to_le_bytes());
+    wav.extend(b"\x06\0\x10\0data");
+    wav.extend((count * 6).to_le_bytes());
+    wav.extend([0, 0, 0, 0, 0, 64].repeat(count as usize));
+    let buf = Buf::completed_bytes(wav);
+    for advance in [5, 45, 158] {
+        let (input, mut mix) = mixer::<f32>(2, 48_000);
+        let output = PlaybackOutput::Mixer(input);
+        let audio = Decoder::new(buf.reader()).unwrap();
+        let start = output::Health::default().after();
+        let sink = output.connect_after(&audio, &start).unwrap();
+        assert!(mix
+            .by_ref()
+            .take(advance * 2)
+            .eq(std::iter::repeat_n(0.0, advance * 2)));
+        sink.append(audio);
+        start.release();
+        let played: Vec<_> = mix.by_ref().take(96).collect();
+        assert_eq!(played.len(), 96);
+        assert!(played[8..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|s| s[0] == s[1] && s[0] > 0.2));
+    }
+}
+
+#[test]
 fn first_stereo_frames_reach_both_output_channels() {
     let (buf, samples) = tone();
     for rate in [48000, 44100, 96000] {
