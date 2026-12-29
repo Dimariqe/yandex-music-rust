@@ -564,7 +564,7 @@ export global App {
     in property <bool> login-retry;
     in property <string> login-code;
     in property <string> login-error;
-    callback login-start();
+    callback login-start(bool);
     callback login-open();
     callback login-copy();
     callback account-action(string);

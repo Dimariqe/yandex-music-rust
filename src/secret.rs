@@ -56,14 +56,11 @@ mod keyring {
     use secret_service::blocking::SecretService;
     use secret_service::EncryptionType;
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
     /// Что уже лежит в связке: те же значения повторно не пишем. Конфиг сохраняется на каждое
     /// изменение настроек, а запись в связку — это запрос по D-Bus.
     static STORED: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
-    /// Службы нет (нет шины или демона): до конца работы больше не пытаемся.
-    static MISSING: AtomicBool = AtomicBool::new(false);
 
     fn attributes(name: &str) -> HashMap<&str, &str> {
         HashMap::from([("application", "yamusic-rs"), ("secret", name)])
@@ -75,14 +72,10 @@ mod keyring {
     }
 
     fn with<R>(f: impl FnOnce(&SecretService) -> Result<R, secret_service::Error>) -> Option<R> {
-        if MISSING.load(Ordering::Relaxed) {
-            return None;
-        }
         let ss = match SecretService::connect(EncryptionType::Dh) {
             Ok(ss) => ss,
             Err(e) => {
-                MISSING.store(true, Ordering::Relaxed);
-                log(format!("связка ключей недоступна, сеанс останется в памяти: {e}"));
+                log(format!("связка ключей недоступна: {e}"));
                 return None;
             }
         };
@@ -113,17 +106,21 @@ mod keyring {
         saved.is_some()
     }
 
-    pub fn load(name: &str) -> Option<String> {
-        let secret = with(|ss| {
+    pub fn load(name: &str) -> super::Opened {
+        let secret = match with(|ss| {
             let found = ss.search_items(attributes(name))?;
             let Some(item) = found.unlocked.first().or(found.locked.first()) else { return Ok(None) };
             item.ensure_unlocked()?;
             Ok(String::from_utf8(item.get_secret()?).ok())
-        })??;
+        }) {
+            None => return super::Opened::Unavailable,
+            Some(None) => return super::Opened::Missing,
+            Some(Some(secret)) => secret,
+        };
         cached(|m| {
             m.insert(name.into(), secret.clone());
         });
-        Some(secret)
+        super::Opened::Value(secret)
     }
 
     pub fn remove(name: &str, required: bool) -> bool {
@@ -151,15 +148,11 @@ mod keyring {
 #[cfg(target_os = "linux")]
 const IN_KEYRING: &str = "keyring:";
 
-pub enum Opened<T = String> {
-    Value(T),
+pub enum Opened {
+    Value(String),
     Missing,
-}
-
-impl<T> Opened<T> {
-    pub fn value(self) -> Option<T> {
-        if let Self::Value(value) = self { Some(value) } else { None }
-    }
+    #[cfg(target_os = "linux")]
+    Unavailable,
 }
 
 /// Спрятать секрет для хранения в конфиге. `name` различает секреты в связке ключей Linux,
@@ -188,9 +181,10 @@ pub fn open(sealed: &str) -> Opened {
     }
     #[cfg(target_os = "linux")]
     {
-        sealed.trim().strip_prefix(IN_KEYRING)
-            .and_then(keyring::load)
-            .map_or(Opened::Missing, Opened::Value)
+        sealed
+            .trim()
+            .strip_prefix(IN_KEYRING)
+            .map_or(Opened::Missing, keyring::load)
     }
 }
 
@@ -211,7 +205,7 @@ mod tests {
     fn roundtrip() {
         let s = super::seal("token", "y0_secret").unwrap();
         assert!(!s.contains("y0_secret"));
-        assert_eq!(super::open(&s).value().as_deref(), Some("y0_secret"));
-        assert!(super::open("AAAA").value().is_none());
+        assert!(matches!(super::open(&s), super::Opened::Value(token) if token == "y0_secret"));
+        assert!(matches!(super::open("AAAA"), super::Opened::Missing));
     }
 }

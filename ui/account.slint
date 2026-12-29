@@ -726,7 +726,11 @@ export component LoginScreen inherits Rectangle {
                 if root.failed: PillButton {
                     primary: true;
                     text: App.login-retry ? T.t("Повторить") : T.t("Получить новый код");
-                    clicked => { App.login-start(); }
+                    clicked => { App.login-start(!App.login-retry); }
+                }
+                if root.failed && App.login-retry: PillButton {
+                    text: T.t("Получить новый код");
+                    clicked => { App.login-start(true); }
                 }
             }
             Rectangle { height: 12px; }

@@ -681,6 +681,83 @@ fn download_search_releases_playback_shortcuts_after_selection_or_escape() {
 }
 
 #[test]
+fn failed_device_verification_keeps_the_previous_login_and_only_retries_transient_errors() {
+    let (ctx, ui, _, commands) = test_view(Api::new(""));
+    let app = ui.global::<App>();
+    app.set_logged_out(true);
+    ctx.st.borrow_mut().cfg.token = Some("previous-fixture".into());
+    for (error, retry) in [
+        (AccountError::Unavailable("offline".into()), true),
+        (AccountError::Unauthorized, false),
+        (AccountError::Forbidden, false),
+    ] {
+        let login = DeviceLogin {
+            token: crate::auth::Token {
+                access: "pending-fixture".into(),
+                refresh: None,
+                expires_in: Some(3600),
+            },
+            received: 123,
+        };
+        app.set_restoring_login(true);
+        ctx.login_failed(error, Some(login));
+        let state = ctx.st.borrow();
+        assert_eq!(state.cfg.token.as_deref(), Some("previous-fixture"));
+        assert_eq!(
+            state.pending_login.as_ref().map(|login| login.received),
+            retry.then_some(123)
+        );
+        assert_eq!(app.get_login_retry(), retry);
+        assert!(app.get_logged_out() && !app.get_restoring_login());
+        assert!(!app.get_login_error().is_empty());
+        assert!(commands().iter().all(|c| !matches!(c, Cmd::Login { .. })));
+    }
+}
+
+#[test]
+fn retrying_saved_login_and_requesting_a_new_code_are_distinct() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = AppWindow::new().unwrap();
+    let app = ui.global::<App>();
+    app.set_page(Page::Search);
+    app.set_motion(false);
+    app.set_logged_out(true);
+    app.set_login_retry(true);
+    app.set_login_error("Ошибка входа".into());
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let calls = actions.clone();
+    app.on_login_start(move |fresh| calls.borrow_mut().push(fresh));
+    ui.window().set_size(slint::LogicalSize::new(960.0, 640.0));
+    ui.show().unwrap();
+    let click = |x| {
+        let position = slint::LogicalPosition::new(x, 377.0);
+        let button = PointerEventButton::Left;
+        ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+    };
+    view_time(50);
+    click(335.0);
+    click(490.0);
+    assert_eq!(actions.take(), [false, true]);
+    app.set_restoring_login(true);
+    view_time(50);
+    click(335.0);
+    click(490.0);
+    assert!(actions.borrow().is_empty());
+    app.set_restoring_login(false);
+    app.set_login_retry(false);
+    view_time(50);
+    click(335.0);
+    click(490.0);
+    assert_eq!(actions.take(), [true]);
+    ui.hide().unwrap();
+}
+
+#[test]
 fn offline_library_accepts_clicks_above_login_on_desktop() {
     i_slint_backend_testing::init_no_event_loop();
     for (mac, win) in [(true, false), (false, true), (false, false)] {

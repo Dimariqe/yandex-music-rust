@@ -127,7 +127,7 @@ pub enum LoginStorage {
     Current,
     #[cfg(not(target_os = "macos"))]
     NeedsSealing,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     Unavailable,
 }
 
@@ -344,9 +344,29 @@ impl Config {
 
     #[cfg(not(target_os = "macos"))]
     pub fn resolve_login(&mut self) -> LoginStorage {
-        let open = |value: &str| crate::secret::open(value).value();
-        self.token = self.token.take().or_else(|| self.token_sealed.as_deref().and_then(open));
-        self.refresh_token = self.refresh_token.take().or_else(|| self.refresh_sealed.as_deref().and_then(open));
+        self.resolve_stored_login(crate::secret::open)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn resolve_stored_login(
+        &mut self,
+        mut open: impl FnMut(&str) -> crate::secret::Opened,
+    ) -> LoginStorage {
+        use crate::secret::Opened;
+        for (token, stored) in [
+            (&mut self.token, &self.token_sealed),
+            (&mut self.refresh_token, &self.refresh_sealed),
+        ] {
+            let (None, Some(value)) = (&*token, stored.as_deref()) else {
+                continue;
+            };
+            match open(value) {
+                Opened::Value(value) => *token = Some(value),
+                Opened::Missing => {}
+                #[cfg(target_os = "linux")]
+                Opened::Unavailable => return LoginStorage::Unavailable,
+            }
+        }
         if let Some(plain) = self.token_plain.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if self.token.is_none() {
                 self.token = Some(plain.to_owned());
@@ -547,6 +567,65 @@ mod tests {
         assert!(matches!(cfg.resolve_login(), super::LoginStorage::NeedsSealing));
         assert_eq!(cfg.token.as_deref(), Some("temporary-test-value"));
         assert!(!serde_json::to_string(&cfg).unwrap().contains("temporary-test-value"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn keyring_recovers_on_retry_without_losing_the_stored_session() {
+        use super::LoginStorage;
+        use crate::secret::Opened;
+        for failure in ["keyring:token", "keyring:refresh"] {
+            let mut cfg: Config = serde_json::from_str(
+                r#"{"token_sealed":"keyring:token","refresh_sealed":"keyring:refresh"}"#,
+            )
+            .unwrap();
+            let saved = serde_json::to_value(&cfg).unwrap();
+            let mut requests = Vec::new();
+            let status = cfg.resolve_stored_login(|name| {
+                requests.push(name.to_owned());
+                if name == failure {
+                    Opened::Unavailable
+                } else {
+                    Opened::Value("session-fixture".into())
+                }
+            });
+            assert!(matches!(status, LoginStorage::Unavailable));
+            assert_eq!(requests.last().unwrap(), failure);
+            assert_eq!(serde_json::to_value(&cfg).unwrap(), saved);
+            assert_eq!(cfg.token.is_some(), failure == "keyring:refresh");
+            let status = cfg.resolve_stored_login(|name| {
+                requests.push(name.to_owned());
+                Opened::Value(
+                    if name == "keyring:token" {
+                        "session-fixture"
+                    } else {
+                        "refresh-fixture"
+                    }
+                    .into(),
+                )
+            });
+            assert!(matches!(status, LoginStorage::Current));
+            assert_eq!(requests.len(), 3);
+            assert_eq!(cfg.token.as_deref(), Some("session-fixture"));
+            assert_eq!(cfg.refresh_token.as_deref(), Some("refresh-fixture"));
+            assert_eq!(serde_json::to_value(&cfg).unwrap(), saved);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn missing_access_entry_still_checks_the_saved_refresh() {
+        use crate::secret::Opened;
+        let mut cfg: Config =
+            serde_json::from_str(r#"{"token_sealed":"a","refresh_sealed":"b"}"#).unwrap();
+        let storage = cfg.resolve_stored_login(|name| match name {
+            "a" => Opened::Missing,
+            "b" => Opened::Value("refresh-fixture".into()),
+            _ => unreachable!(),
+        });
+        assert!(matches!(storage, super::LoginStorage::Current));
+        assert!(cfg.token.is_none());
+        assert_eq!(cfg.refresh_token.as_deref(), Some("refresh-fixture"));
     }
 
     #[test]
