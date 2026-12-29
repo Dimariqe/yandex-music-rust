@@ -52,6 +52,23 @@ struct PlaylistSlot {
     album: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct WaveBatch {
+    pub id: String,
+    pub session: String,
+    pub station: String,
+}
+
+impl WaveBatch {
+    pub(crate) fn new(id: &str, session: &str, station: &str) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            id: id.into(),
+            session: session.into(),
+            station: station.into(),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Track {
     pub local: Option<std::sync::Arc<std::path::PathBuf>>,
@@ -80,7 +97,7 @@ pub struct Track {
     pub year: Option<u32>,
     pub position: Option<u32>,
     /// Пакет волны, из которого пришёл трек: с ним уходит фидбек по этому треку.
-    pub batch_id: String,
+    pub(crate) wave_batch: Option<std::sync::Arc<WaveBatch>>,
 }
 
 impl Track {
@@ -408,8 +425,8 @@ fn wave_retries_temporary_failures_and_preserves_feedback_when_a_session_expires
     assert!(!expired_wave_error(
         &json!({"error":{"name":"authorizationSessionExpired"}})
     ));
-    assert!(opened_wave(&json!({"sequence":[]}), None).is_err());
-    assert!(opened_wave(&json!({"sequence":[], "radioSessionId":"   "}), None).is_err());
+    assert!(opened_wave(&json!({"sequence":[]}), WAVE, None).is_err());
+    assert!(opened_wave(&json!({"sequence":[], "radioSessionId":"   "}), WAVE, None).is_err());
     let feedbacks = vec![session_event("skip", Some("42"), Some(3.0), None, "batch", "from")];
     let mut body = json!({"seeds":[WAVE]});
     carry_wave_feedback(&mut body, Some("old-session"), &feedbacks);
@@ -867,7 +884,7 @@ pub(crate) fn parse_track(v: &Value) -> Option<Track> {
             .and_then(|a| a.get("trackPosition")?.get("index"))
             .and_then(|y| y.as_u64())
             .map(|y| y as u32),
-        batch_id: String::new(),
+        wave_batch: None,
     })
 }
 
@@ -1030,22 +1047,23 @@ pub fn session_event(
     body
 }
 
-fn opened_wave(value: &Value, seeds: Option<Vec<String>>) -> Res<Batch> {
+fn opened_wave(value: &Value, station: &str, seeds: Option<Vec<String>>) -> Res<Batch> {
     let id = str_of(value, "radioSessionId");
     if id.trim().is_empty() {
         return Err("Сервер не вернул сессию волны".into());
     }
-    let mut batch = parse_batch(value, id)?;
+    let mut batch = parse_batch(value, id, station)?;
     batch.seeds = batch.seeds.or(seeds);
     Ok(batch)
 }
 
-fn parse_batch(v: &Value, session: String) -> Res<Batch> {
-    parse_batch_with_mode(v, session, crate::anticensor::enabled())
+fn parse_batch(v: &Value, session: String, station: &str) -> Res<Batch> {
+    parse_batch_with_mode(v, session, station, crate::anticensor::enabled())
 }
 
-fn parse_batch_with_mode(v: &Value, session: String, enabled: bool) -> Res<Batch> {
+fn parse_batch_with_mode(v: &Value, session: String, station: &str, enabled: bool) -> Res<Batch> {
     let batch_id = str_of(v, "batchId");
+    let origin = WaveBatch::new(&batch_id, &session, station);
     let mut tracks = Vec::new();
     let mut liked = Vec::new();
     let mut unavailable_tail = None;
@@ -1063,7 +1081,7 @@ fn parse_batch_with_mode(v: &Value, session: String, enabled: bool) -> Res<Batch
         };
         if let Some(mut t) = crate::anticensor::list_track(row, enabled) {
             unavailable_tail = None;
-            t.batch_id = batch_id.clone();
+            t.wave_batch = Some(origin.clone());
             if it.get("liked").and_then(|x| x.as_bool()) == Some(true) {
                 liked.push(t.id.clone());
             }
@@ -1163,10 +1181,22 @@ fn wave_drops_audio_ads_at_both_levels_and_keeps_music_with_similar_titles() {
         {"track":{"id":3,"title":"Реклама"}},
         {"type":"track","track":{"id":4,"title":"Песня","available":false}}
     ]});
-    let batch = parse_batch(&v, String::new()).unwrap();
+    let batch = parse_batch(&v, String::new(), WAVE).unwrap();
     assert_eq!(batch.unavailable_tail.as_deref(), Some("4"));
-    assert_eq!(batch.tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["3"]);
-    assert!(parse_batch(&json!({"sequence":[{"type":"ad"}]}), String::new()).unwrap().tracks.is_empty());
+    assert_eq!(
+        batch
+            .tracks
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect::<Vec<_>>(),
+        ["3"]
+    );
+    assert!(
+        parse_batch(&json!({"sequence":[{"type":"ad"}]}), String::new(), WAVE)
+            .unwrap()
+            .tracks
+            .is_empty()
+    );
 }
 
 #[cfg(test)]
@@ -1177,13 +1207,16 @@ fn unavailable_wave_recording_keeps_its_identity_and_batch() {
         {"type":"ad", "track":{"id":142464338, "available":false}},
         {"track":{"id":42, "available":false}}
     ]});
-    let batch = parse_batch_with_mode(&v, "session".into(), true).unwrap();
+    let batch = parse_batch_with_mode(&v, "session".into(), WAVE, true).unwrap();
     assert_eq!(batch.tracks.len(), 1);
     let track = &batch.tracks[0];
     assert!(track.catalog_only && track.explicit);
     assert_eq!(track.full_id(), "142464338:24720439");
     assert_eq!(track.title, "лиза, настя");
-    assert_eq!(track.batch_id, "batch");
+    let origin = track.wave_batch.as_deref().unwrap();
+    assert_eq!(origin.id, "batch");
+    assert_eq!(origin.session, "session");
+    assert_eq!(origin.station, WAVE);
     assert_eq!(batch.liked, ["142464338"]);
     assert!(crate::anticensor::list_track(&v["sequence"][0]["track"], false).is_none());
 }
@@ -3204,7 +3237,7 @@ impl Api {
                 if let Some(v) =
                     self.session_req(&format!("/rotor/session/{id}/tracks"), &body, load)?
                 {
-                    return parse_batch(&v, id);
+                    return parse_batch(&v, id, station);
                 }
                 previous_session = Some(id);
             }
@@ -3224,7 +3257,7 @@ impl Api {
                 if let Some(v) =
                     self.session_req(&format!("/rotor/session/{id}/clone"), &body, load)?
                 {
-                    return opened_wave(&v, selected_seeds);
+                    return opened_wave(&v, station, selected_seeds);
                 }
                 previous_session = Some(id);
             }
@@ -3252,7 +3285,7 @@ impl Api {
         let v = self
             .session_req("/rotor/session/new", &body, load)?
             .ok_or("Сервер не открыл сессию волны")?;
-        opened_wave(&v, Some(seeds))
+        opened_wave(&v, station, Some(seeds))
     }
 
     pub fn wave_rooms(&self, load: &Load) -> Res<Vec<WaveRoom>> {

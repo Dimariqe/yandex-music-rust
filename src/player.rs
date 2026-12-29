@@ -1369,38 +1369,56 @@ impl Engine {
     }
 
     /// `from` волны, как у оригинала: «Моя волна» с главной или волна по исполнителю, альбому…
-    fn rotor_from(&self) -> String {
-        match &self.source {
-            Source::Seed { .. } | Source::Wheel { .. } | Source::SharedWave { .. } => match self.source.station() {
-                Some(station) if station != WAVE => format!("desktop-radio-{}-default", station.replace(':', "-")),
-                _ => WAVE_FROM.to_string(),
-            },
-            _ => WAVE_FROM.to_string(),
+    fn rotor_from(station: &str) -> String {
+        if station == WAVE {
+            WAVE_FROM.to_string()
+        } else {
+            format!("desktop-radio-{}-default", station.replace(':', "-"))
         }
+    }
+
+    fn active_wave_track(&self, track: &Track) -> bool {
+        track
+            .wave_batch
+            .as_deref()
+            .is_some_and(|origin| origin.session == self.session)
     }
 
     /// Фидбек волне. Пропуск, дизлайк и «дослушал» при `defer` ждут следующего запроса треков
     /// и уходят вместе с ним, как у оригинала; «назад» он отправляет сразу.
-    fn send_feedback(&mut self, kind: &'static str, track: Option<&Track>, played: Option<f64>, defer: bool) {
-        if track.is_some_and(|t| t.local.is_some()) { return; }
-        let Some(station) = self.source.station().map(String::from) else { return };
+    fn send_feedback(
+        &mut self,
+        kind: &'static str,
+        track: Option<&Track>,
+        played: Option<f64>,
+        defer: bool,
+    ) {
+        if track.is_some_and(|t| t.local.is_some()) {
+            return;
+        }
+        let Some(station) = self.source.station() else {
+            return;
+        };
         let Some(api) = self.api.clone() else { return };
         if self.session.is_empty() && kind == "radioStarted" {
             self.radio_started_pending = true;
             return;
         }
         // Фидбек идёт с пакетом самого трека: следующий пакет часто приходит, пока доигрывает прошлый.
-        let batch = track
-            .map(|t| t.batch_id.clone())
-            .filter(|b| !b.is_empty())
-            .unwrap_or_else(|| self.batch_id.clone());
+        let origin = track.and_then(|t| t.wave_batch.as_deref());
+        let station = origin.map_or(station, |origin| &origin.station);
+        let session = origin
+            .map_or(&self.session, |origin| &origin.session)
+            .clone();
+        let batch = origin.map_or(&self.batch_id, |origin| &origin.id);
         let length = track
             .filter(|t| kind == "trackFinished" && t.duration_ms > 0)
             .map(|t| t.duration_ms as f64 / 1000.0);
         let track = track.map(|t| t.full_id());
-        let session = self.session.clone();
-        let from = self.rotor_from();
+        let from = Self::rotor_from(station);
         if session.is_empty() {
+            let station = station.to_owned();
+            let batch = batch.clone();
             if self.source.private_wave() {
                 return;
             }
@@ -1411,8 +1429,9 @@ impl Engine {
             }));
             return;
         }
-        let body = crate::api::session_event(kind, track.as_deref(), played, length, &batch, &from);
-        if defer && matches!(kind, "skip" | "dislike" | "trackFinished") {
+        let body = crate::api::session_event(kind, track.as_deref(), played, length, batch, &from);
+        if defer && session == self.session && matches!(kind, "skip" | "dislike" | "trackFinished")
+        {
             self.deferred.push(body);
             return;
         }
@@ -1441,13 +1460,17 @@ impl Engine {
     }
 
     /// Контекст `/plays` для трека, который сейчас заиграл.
-    fn play_context(&self) -> PlayContext {
-        let radio = |from: String, item: &str| PlayContext {
-            from,
-            context: "radio",
-            item: Some(item.to_string()),
-            playlist: None,
-            session: self.session.clone(),
+    fn play_context(&self, track: &Track) -> PlayContext {
+        let radio = |item: &str| {
+            let origin = track.wave_batch.as_deref();
+            let station = origin.map_or(item, |batch| &batch.station);
+            PlayContext {
+                from: Self::rotor_from(station),
+                context: "radio",
+                item: Some(station.to_owned()),
+                playlist: None,
+                session: origin.map_or(&self.session, |batch| &batch.session).clone(),
+            }
         };
         let list = |from: &str, context: &'static str, item: Option<String>, playlist: Option<String>| PlayContext {
             from: from.to_string(),
@@ -1457,9 +1480,10 @@ impl Engine {
             session: String::new(),
         };
         match &self.source {
-            Source::Wave => radio(WAVE_FROM.to_string(), WAVE),
-            Source::Seed { station, .. } => radio(self.rotor_from(), station),
-            Source::Wheel { .. } | Source::SharedWave { .. } => radio(self.rotor_from(), self.source.station().unwrap_or(WAVE)),
+            Source::Wave
+            | Source::Seed { .. }
+            | Source::Wheel { .. }
+            | Source::SharedWave { .. } => radio(self.source.station().unwrap_or(WAVE)),
             Source::List { kind, id, .. } => match kind {
                 ListKind::Album => list("desktop-album-album-default", "album", Some(id.clone()), None),
                 ListKind::Artist | ListKind::Familiar => list("desktop-artist-artist-default", "artist", Some(id.clone()), None),
@@ -1477,7 +1501,7 @@ impl Engine {
     /// Трек стал текущим: новое прослушивание. Время слушания идёт, только когда трек звучит.
     fn begin_listen(&mut self, track: &Track, repeated: bool) {
         if track.local.is_some() { self.listen = None; return; }
-        let ctx = self.play_context();
+        let ctx = self.play_context(track);
         let radio = ctx.context == "radio";
         let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         self.listen = Some(Listen {
@@ -1544,7 +1568,11 @@ impl Engine {
             play["playlistId"] = p.clone().into();
         }
         if l.ctx.context == "radio" {
-            let batch = if t.batch_id.is_empty() { self.batch_id.clone() } else { t.batch_id.clone() };
+            let batch = t
+                .wave_batch
+                .as_deref()
+                .map_or(&self.batch_id, |origin| &origin.id)
+                .clone();
             play["radioSessionId"] = l.ctx.session.clone().into();
             play["batchId"] = batch.into();
             play["isFromAutoflow"] = false.into();
@@ -1561,8 +1589,18 @@ impl Engine {
     /// queue для следующего пакета, как у оригинала: трек, на котором сменился трек, и тот,
     /// что заиграл после него. Всю историю оригинал туда не кладёт.
     fn rotor_queue(&self) -> Vec<String> {
-        let mut q: Vec<String> = self.history.last().filter(|t| !t.batch_id.is_empty()).map(|t| t.full_id()).into_iter().collect();
-        if let Some(c) = self.current.as_ref().filter(|t| t.local.is_none()) {
+        let mut q: Vec<String> = self
+            .history
+            .last()
+            .filter(|t| self.active_wave_track(t))
+            .map(|t| t.full_id())
+            .into_iter()
+            .collect();
+        if let Some(c) = self
+            .current
+            .as_ref()
+            .filter(|t| t.local.is_none() && (t.wave_batch.is_none() || self.active_wave_track(t)))
+        {
             q.push(c.full_id());
         }
         if let Some(cursor) = &self.filtered_cursor {
@@ -2201,6 +2239,7 @@ impl Engine {
                 }
                 self.stop_audio();
                 track.user_requested = true;
+                track.wave_batch = None;
                 track.queue_index = None;
                 self.current = Some(track);
                 self.start_current();
@@ -2310,7 +2349,7 @@ impl Engine {
                     return;
                 }
                 track.user_requested = true;
-                track.batch_id.clear();
+                track.wave_batch = None;
                 track.queue_index = None;
                 if next {
                     self.queue.push_front(track);
@@ -2440,18 +2479,39 @@ impl Engine {
         let initial = self.likes.lock().unwrap().contains(&t.id);
         self.set_liked(&t.id, !initial);
         if self.pending_likes.contains_key(&t.id) { return; }
-        let feedback = self.like_feedback(&t.id, !initial);
+        let feedback = self.like_feedback(&t, !initial);
         self.pending_likes.insert(t.id.clone(), PendingLike { initial, feedback });
         self.save_like(api, t, !initial);
     }
 
-    fn like_feedback(&self, id: &str, liked: bool) -> Option<(String, serde_json::Value)> {
-        if self.session.is_empty() { return None; }
-        let track = self.current.iter().chain(&self.queue).chain(self.history.iter().rev())
-            .find(|t| t.id == id && !t.batch_id.is_empty())?;
+    fn like_feedback(&self, target: &Track, liked: bool) -> Option<(String, serde_json::Value)> {
+        if self.session.is_empty() {
+            return None;
+        }
+        let track = self
+            .current
+            .iter()
+            .chain(&self.queue)
+            .chain(self.history.iter().rev())
+            .find(|t| {
+                t.id == target.id
+                    && t.wave_batch.is_some()
+                    && (target.wave_batch.is_none() || target.wave_batch == t.wave_batch)
+            })?;
+        let origin = track.wave_batch.as_deref()?;
+        if origin.session.is_empty() {
+            return None;
+        }
         let kind = if liked { "like" } else { "unlike" };
-        let body = crate::api::session_event(kind, Some(&track.full_id()), None, None, &track.batch_id, &self.rotor_from());
-        Some((self.session.clone(), body))
+        let body = crate::api::session_event(
+            kind,
+            Some(&track.full_id()),
+            None,
+            None,
+            &origin.id,
+            &Self::rotor_from(&origin.station),
+        );
+        Some((origin.session.clone(), body))
     }
 
     fn save_like(&self, api: Api, track: Track, liked: bool) {
@@ -2638,7 +2698,8 @@ impl Engine {
         }
         self.merge_likes(b.liked);
         if replace {
-            self.queue.retain(|t| t.user_requested && t.batch_id.is_empty());
+            self.queue
+                .retain(|t| t.user_requested && t.wave_batch.is_none());
             self.prefetch = None;
         }
         let cursor = b
@@ -2723,7 +2784,8 @@ impl Engine {
         if self.fetching && !self.deferred.is_empty() {
             self.refresh_pending = true;
         }
-        self.queue.retain(|t| t.batch_id.is_empty() || t.revisiting);
+        self.queue
+            .retain(|t| t.wave_batch.is_none() || t.revisiting);
         if let Some((id, _)) = &self.prefetch {
             if !self.queue.iter().any(|t| t.id == *id) {
                 self.prefetch = None;
@@ -2778,7 +2840,7 @@ impl Engine {
         let wave = self.list.is_none() && self.source.station().is_some();
         let skip_current = !allow && self.current.as_ref().is_some_and(|t| t.explicit);
         if wave {
-            self.queue.retain(|t| t.batch_id.is_empty());
+            self.queue.retain(|t| t.wave_batch.is_none());
         }
         self.reset_replacements(skip_current);
         if !allow {
@@ -2972,7 +3034,11 @@ impl Engine {
         self.filter_queue();
         match self.queue.pop_front() {
             Some(t) => {
-                if t.user_requested && t.batch_id.is_empty() && self.rules.stop_at_end && self.list.is_none() {
+                if t.user_requested
+                    && t.wave_batch.is_none()
+                    && self.rules.stop_at_end
+                    && self.list.is_none()
+                {
                     let after = After::Wave(self.source.clone());
                     self.queue.retain(|next| next.user_requested);
                     self.list = Some(ListPlay {
@@ -3602,7 +3668,8 @@ impl Engine {
     // ---------- память волны ----------
 
     fn remember_wave(&mut self, t: &Track) {
-        if self.source.station() == Some(self.played_station.as_str()) && !t.batch_id.is_empty() {
+        if self.source.station() == Some(self.played_station.as_str()) && self.active_wave_track(t)
+        {
             self.save_wave_with(Some(t.full_id()));
         }
     }
@@ -3628,7 +3695,11 @@ impl Engine {
     }
 
     fn save_wave(&self) {
-        let last = self.current.as_ref().filter(|t| !t.batch_id.is_empty()).map(|t| t.full_id());
+        let last = self
+            .current
+            .as_ref()
+            .filter(|t| self.active_wave_track(t))
+            .map(|t| t.full_id());
         self.save_wave_with(last);
     }
 
@@ -3812,7 +3883,7 @@ mod tests {
             e.api = Some(server.api());
             e.session = "old".into();
             let mut track = test_song(7);
-            track.batch_id = "previous".into();
+            track.wave_batch = Some(crate::api::WaveBatch::new("previous", "old", WAVE));
             e.feedback("skip", Some(&track), Some(3.0));
             e.fetch_batch();
             let old = server.request();
@@ -4001,7 +4072,7 @@ mod tests {
             e.uid = "local".into();
             e.session = "old".into();
             let mut track = test_song(10);
-            track.batch_id = "batch".into();
+            track.wave_batch = Some(crate::api::WaveBatch::new("batch", "old", WAVE));
             e.current = Some(track.clone());
             e.set_liked("10", initial);
             for _ in 0..toggles { e.cmd(Cmd::LikeTrack(track.clone())); }
@@ -4079,11 +4150,14 @@ mod tests {
 
     fn wave_batch(ids: &[u32]) -> Batch {
         Batch {
-            tracks: ids.iter().map(|&id| {
-                let mut track = test_song(id);
-                track.batch_id = "batch".into();
-                track
-            }).collect(),
+            tracks: ids
+                .iter()
+                .map(|&id| {
+                    let mut track = test_song(id);
+                    track.wave_batch = Some(crate::api::WaveBatch::new("batch", "fixture", WAVE));
+                    track
+                })
+                .collect(),
             batch_id: "batch".into(),
             unavailable_tail: None,
             liked: Vec::new(),
@@ -4112,6 +4186,59 @@ mod tests {
             e.advance(End::Finished);
             assert_eq!(e.current.as_ref().map(|t| t.id.as_str()), (!stop).then_some("4"));
         }
+    }
+
+    #[test]
+    fn revisiting_a_station_keeps_its_own_suggestion_and_listening_context() {
+        let server = crate::test_server::Server::new();
+        let mut e = test_engine();
+        let start = |e: &mut Engine, station: &str, session: &str, id| {
+            e.start_wave(
+                Source::Seed {
+                    station: station.into(),
+                    header: String::new(),
+                    title: String::new(),
+                },
+                false,
+            );
+            let mut batch = wave_batch(&[id]);
+            batch.session = session.into();
+            batch.tracks[0].wave_batch =
+                Some(crate::api::WaveBatch::new("batch", session, station));
+            e.on_batch(batch, true);
+        };
+        start(&mut e, "artist:1", "one", 11);
+        let first = e.current.clone().unwrap();
+        start(&mut e, "artist:2", "two", 21);
+        assert_eq!(e.rotor_queue(), ["21"]);
+        let (session, like) = e.like_feedback(&first, true).unwrap();
+        assert_eq!(session, "one");
+        assert_eq!(like["from"], "desktop-radio-artist-1-default");
+        assert_eq!(like["batchId"], "batch");
+        e.prev();
+        assert_eq!(e.current.as_ref().unwrap().id, "11");
+        let ctx = &e.listen.as_ref().unwrap().ctx;
+        assert_eq!(ctx.session, "one");
+        assert_eq!(ctx.item.as_deref(), Some("artist:1"));
+        e.api = Some(server.api());
+        e.end_current(Some("skip"), true, "skip");
+        assert!(e.deferred.is_empty());
+        let request = server.request();
+        assert_eq!(request.path, "/rotor/session/one/feedback/");
+        let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(body["event"]["trackId"], "11");
+        assert_eq!(body["event"]["type"], "skip");
+        request.respond(200, "{}");
+        e.api = None;
+        e.advance(End::Finished);
+        assert_eq!(e.current.as_ref().unwrap().id, "21");
+        start(&mut e, "artist:3", "three", 11);
+        let current = e.current.as_ref().unwrap();
+        assert_eq!(e.like_feedback(current, false).unwrap().0, "three");
+        assert_eq!(e.like_feedback(&first, true).unwrap().0, "one");
+        e.cmd(Cmd::TrackWave(first));
+        assert!(e.current.as_ref().unwrap().wave_batch.is_none());
+        assert_eq!(e.rotor_queue(), ["11"]);
     }
 
     #[test]

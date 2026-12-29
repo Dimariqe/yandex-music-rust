@@ -1082,7 +1082,11 @@ mod tests {
         track.album_id = Some("11".into());
         let mut update = |t: &Track| presence.update(Some((t, 5000, Some(65000)))).unwrap();
         assert!(update(&track).is_some());
-        track.batch_id = "other".into();
+        track.wave_batch = Some(crate::api::WaveBatch::new(
+            "other",
+            "session",
+            crate::api::WAVE,
+        ));
         track.queue_index = Some(4);
         assert!(update(&track).is_none());
         track.version = "Live".into();
