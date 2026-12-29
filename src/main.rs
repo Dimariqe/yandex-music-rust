@@ -120,9 +120,41 @@ fn windows_backend(backend: slint::BackendSelector, software: bool) -> slint::Ba
     if software {
         return backend.renderer_name("skia-software".into());
     }
-    let mut settings = slint::wgpu_30::WGPUSettings::default();
-    settings.backends = wgpu::Backends::DX12;
-    settings.device_memory_hints = wgpu::MemoryHints::MemoryUsage;
-    backend.renderer_name("skia".into())
-        .require_wgpu_30(slint::wgpu_30::WGPUConfiguration::Automatic(settings))
+    match futures_lite::future::block_on(directx_graphics()) {
+        Ok(config) => backend.renderer_name("skia".into()).require_wgpu_30(config),
+        Err(error) => {
+            config::log(format!("Аппаратный DirectX 12 недоступен: {error}"));
+            backend.renderer_name("skia-software".into())
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn directx_graphics() -> Result<slint::wgpu_30::WGPUConfiguration, String> {
+    let settings = slint::wgpu_30::WGPUSettings::default();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::DX12,
+        flags: settings.instance_flags,
+        backend_options: settings.backend_options,
+        memory_budget_thresholds: settings.instance_memory_budget_thresholds,
+        display: None,
+    });
+    let adapter = match wgpu::util::initialize_adapter_from_env(&instance, None).await {
+        Ok(adapter) => adapter,
+        Err(_) => instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: settings.power_preference,
+            ..Default::default()
+        }).await.map_err(|e| e.to_string())?,
+    };
+    if adapter.get_info().device_type == wgpu::DeviceType::Cpu && std::env::var("SLINT_WGPU_CPU").is_err() {
+        return Err("нет аппаратного адаптера".into());
+    }
+    let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: settings.device_required_features,
+        required_limits: settings.device_required_limits.using_resolution(adapter.limits()),
+        experimental_features: settings.device_experimental_features,
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        ..Default::default()
+    }).await.map_err(|e| e.to_string())?;
+    Ok(slint::wgpu_30::WGPUConfiguration::Manual { instance, adapter, device, queue })
 }
