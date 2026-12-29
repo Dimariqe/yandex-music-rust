@@ -3771,6 +3771,18 @@ impl Ctx {
         if app.get_ar_current() != index { app.set_ar_current(index); }
     }
 
+    fn play_search_track(self: &Rc<Self>, track: Track, toggle_current: bool) {
+        let s = self.player.state();
+        let same = matches!(&s.source, Source::Seed { station, .. } if station.strip_prefix("track:") == Some(track.id.as_str()))
+            && s.track.as_ref().is_some_and(|current| current.id == track.id);
+        if same && toggle_current {
+            self.player.send(Cmd::PlayPause);
+            return;
+        }
+        if !same { self.player.send(Cmd::TrackWave(track)); }
+        self.start();
+    }
+
     fn play_tracks(self: &Rc<Self>, tracks: Vec<Track>, start: usize, kind: ListKind, id: &str, title: &str) {
         let Some(next) = tracks.get(start) else { return };
         let s = self.player.state();
@@ -5267,15 +5279,7 @@ fn register_extra(app: &App) {
     app.on_play_result(|i| {
         with_ctx(|c| {
             let Some(track) = c.st.borrow().results.get(i as usize).cloned() else { return };
-            let s = c.player.state();
-            if s.source.station().and_then(|key| key.strip_prefix("track:")) == Some(track.id.as_str())
-                && s.track.as_ref().is_some_and(|current| current.id == track.id)
-            {
-                c.player.send(Cmd::PlayPause);
-            } else {
-                c.player.send(Cmd::TrackWave(track));
-                c.start();
-            }
+            c.play_search_track(track, true);
         })
     });
     app.on_like_result(|i| {

@@ -121,6 +121,9 @@ impl Ctx {
         let action = st.quick.actions.remove(index);
         drop(st);
         self.quick_toggle();
+        if matches!(action, Action::Wave | Action::Collection | Action::Playlist(..)) {
+            self.ui().global::<App>().set_fullscreen(false);
+        }
         match action {
             Action::Wave => {
                 self.navigate(Page::Wave, None, true);
@@ -133,14 +136,7 @@ impl Ctx {
                 self.player.send(Cmd::Enqueue { track: *t, next: true });
                 self.toast("Трек будет играть следующим");
             }
-            Action::Track(t) => {
-                if self.player.state().track.as_ref().is_some_and(|c| c.id == t.id) {
-                    self.start();
-                } else {
-                    self.player.send(Cmd::TrackWave(*t));
-                    self.start();
-                }
-            }
+            Action::Track(t) => self.play_search_track(*t, false),
             Action::Playlist(target, title) => self.open_target(&target, &title),
             Action::Artist(id, title) => {
                 self.player.send(Cmd::Wave(Source::Seed { station: format!("artist:{id}"), header: "Моя волна по исполнителю".into(), title }));

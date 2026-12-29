@@ -1286,6 +1286,105 @@ fn choosing_a_search_result_after_playing_the_same_track_in_an_album_sets_the_st
 }
 
 #[test]
+fn quick_actions_show_navigation_and_respect_the_selected_tracks_station() {
+    use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+    let (ctx, ui, net, commands) = test_view(Api::local("127.0.0.1:1".parse().unwrap()));
+    let app = ui.global::<App>();
+    net.seed("collection", Some(Ok(Data::Collection(Default::default()))));
+    let playlist =
+        crate::api::parse_playlist(&serde_json::json!({"uid":42,"kind":5,"title":"Новинки"}))
+            .unwrap();
+    net.seed(
+        "playlist:42:5",
+        Some(Ok(tracks_page(ListKind::Playlist, vec![view_track(17)]))),
+    );
+    net.seed(
+        "search:all:a",
+        Some(Ok(Data::Search(crate::api::Search {
+            tracks: vec![view_track(17)],
+            playlists: vec![playlist],
+            ..Default::default()
+        }))),
+    );
+    let key = |code, mods| assert!(ctx.quick_key(PhysicalKey::Code(code), false, mods));
+    let select = |query: &str, index, enqueue: bool| {
+        app.set_fullscreen(true);
+        key(
+            KeyCode::KeyK,
+            if app.get_macos() {
+                ModifiersState::SUPER
+            } else {
+                ModifiersState::CONTROL
+            },
+        );
+        assert!(app.get_quick_open());
+        if !query.is_empty() {
+            app.set_quick_text(query.into());
+            app.invoke_quick_edited(query.into());
+            view_time(240);
+        }
+        app.set_quick_index(index);
+        key(
+            KeyCode::Enter,
+            if enqueue {
+                ModifiersState::ALT
+            } else {
+                ModifiersState::empty()
+            },
+        );
+        assert!(!app.get_quick_open());
+    };
+    ctx.player.set_snapshot(|s| {
+        s.track = Some(view_track(17));
+        s.source = Source::List {
+            kind: ListKind::Album,
+            id: "8".into(),
+            title: "Альбом".into(),
+        };
+        s.playing = true;
+    });
+    select("a", 0, false);
+    assert!(matches!(commands().as_slice(), [Cmd::TrackWave(t), Cmd::Resume] if t.id == "17"));
+    assert!(app.get_fullscreen());
+    select("a", 0, true);
+    assert!(
+        matches!(commands().as_slice(), [Cmd::Enqueue { track, next: true }] if track.id == "17")
+    );
+    assert!(app.get_fullscreen());
+    ctx.player.set_snapshot(|s| {
+        s.source = Source::SharedWave {
+            id: "10".into(),
+            seeds: vec!["track:17".into(), "track:19".into()],
+            title: String::new(),
+        }
+    });
+    select("a", 0, false);
+    assert!(matches!(commands().as_slice(), [Cmd::TrackWave(t), Cmd::Resume] if t.id == "17"));
+    ctx.player.set_snapshot(|s| {
+        s.source = Source::Seed {
+            station: "track:17".into(),
+            header: String::new(),
+            title: String::new(),
+        }
+    });
+    select("a", 0, false);
+    assert!(matches!(commands().as_slice(), [Cmd::Resume]));
+    select("a", 1, false);
+    assert!(!app.get_fullscreen());
+    assert_eq!(ctx.here(), (Page::List, Some("playlist:42:5".into())));
+    select("", 1, false);
+    assert!(!app.get_fullscreen());
+    assert_eq!(app.get_page(), Page::Collection);
+    select("", 0, false);
+    assert!(!app.get_fullscreen());
+    assert_eq!(app.get_page(), Page::Wave);
+    assert!(matches!(
+        commands().as_slice(),
+        [Cmd::Wave(Source::Wave), Cmd::Resume]
+    ));
+}
+
+#[test]
 fn late_album_covers_cannot_replace_an_empty_or_new_header_on_the_same_page() {
     let (ctx, ui, net, _) = test_view(Api::new(""));
     let app = ui.global::<App>();
