@@ -2075,6 +2075,8 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
         "light" => false,
         _ => system_dark(),
     };
+    #[cfg(windows)]
+    crate::assets::ensure_windows_fallback();
     let ui = AppWindow::new()?;
     if cfg.start_star_prompt(crate::config::now_secs()) {
         cfg.save();

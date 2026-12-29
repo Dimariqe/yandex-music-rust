@@ -280,6 +280,24 @@ pub fn read_fonts(asar:&mut Source)->Vec<Vec<u8>> {
     FONTS.iter().filter_map(|name|asar.read(&format!("app/fonts/{name}.woff"),woff_to_sfnt)).collect()
 }
 
+#[cfg(windows)]
+pub fn ensure_windows_fallback() {
+    use slint::fontique_011::fontique::GenericFamily;
+    let mut fonts = slint::fontique_011::shared_collection();
+    if [GenericFamily::SansSerif, GenericFamily::SystemUi]
+        .into_iter()
+        .any(|family| fonts.generic_families(family).next().is_some())
+    {
+        return;
+    }
+    let fallback = ["Tahoma", "Liberation Sans", "DejaVu Sans", "Noto Sans"]
+        .into_iter()
+        .find_map(|name| fonts.family_id(name));
+    if let Some(id) = fallback {
+        fonts.set_generic_families(GenericFamily::SansSerif, std::iter::once(id));
+    }
+}
+
 pub fn register_fonts(fonts:Vec<Vec<u8>>) {
     use slint::fontique_011::fontique;
     let mut collection=slint::fontique_011::shared_collection();
