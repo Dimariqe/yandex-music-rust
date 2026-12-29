@@ -44,7 +44,8 @@ component NavLink inherits Rectangle {
 // Навбар — сам TouchArea: так известно, что курсор над ним, и видна кнопка «Свернуть сайдбар».
 export component Navbar inherits TouchArea {
     property <bool> c: App.nav-collapsed;
-    if !App.macos && !App.windows: Image {
+    property <bool> native-brand: App.macos || App.windows || Icons.logo.width == 0;
+    if !root.native-brand: Image {
         x: 12px;
         y: 12px;
         width: c ? 48px : 171px;
@@ -56,7 +57,7 @@ export component Navbar inherits TouchArea {
             clicked => { App.navigate(Page.wave); }
         }
     }
-    if App.macos || App.windows: Rectangle {
+    if root.native-brand: Rectangle {
         property <image> brand: c
             ? (Theme.dark ? Icons.logo-mark-dark : Icons.logo-mark)
             : (Theme.dark ? Icons.logo-dark : Icons.logo);

@@ -3,6 +3,8 @@
 //! с веб-версии music.yandex.ru в кэш (`config::cache_dir`) и дальше читаются оттуда.
 
 use crate::config::log;
+
+mod controls;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -234,6 +236,7 @@ pub fn register_fonts(fonts:Vec<Vec<u8>>) {
 }
 
 /// Символы спрайта как отдельные SVG. `currentColor` становится белым, цвет задаёт `colorize` в Slint.
+#[derive(Default)]
 pub struct Sprite {
     src: String,
 }
@@ -260,10 +263,12 @@ impl Sprite {
 
     pub fn svg(&self, id: &str, vars: &HashMap<&str, &str>) -> Option<String> {
         let sym = self.element_by_id(id)?;
+        if !sym.starts_with("<symbol") { return None; }
         let head_end = sym.find('>')?;
         let head = &sym[..head_end];
         let view_box = head.split("viewBox=\"").nth(1)?.split('"').next()?;
-        let body = &sym[head_end + 1..sym.len() - "</symbol>".len()];
+        let body = sym.get(head_end + 1..)?.strip_suffix("</symbol>")?;
+        if body.trim().is_empty() { return None; }
         let mut defs = String::new();
         for part in body.split("url(#").skip(1) {
             let rid = part.split(')').next().unwrap_or("");
@@ -291,16 +296,26 @@ impl Sprite {
     pub fn image(&self, id: &str, vars: &HashMap<&str, &str>) -> slint::Image {
         self.svg(id, vars)
             .and_then(|s| slint::Image::load_from_svg_data(s.as_bytes()).ok())
-            .unwrap_or_else(|| {
-                log(format!("иконка {id} не найдена"));
-                slint::Image::default()
-            })
+            .or_else(|| controls::image(id))
+            .unwrap_or_default()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_symbols_do_not_prevent_local_playback() {
+        for src in [
+            "<symbol id=\"play\" viewBox=\"0 0 24 24\"/>",
+            "<symbol id=\"play\" viewBox=\"0 0 24 24\"></symbol>",
+            "<path id=\"play\" viewBox=\"0 0 24 24\"/>",
+        ] {
+            let sprite = Sprite { src: src.into() };
+            assert!(sprite.svg("play", &HashMap::new()).is_none());
+        }
+    }
 
     #[test]
     fn asar_fonts_and_sprite() {

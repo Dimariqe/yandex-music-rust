@@ -1780,6 +1780,7 @@ fn notifier() -> Arc<dyn Fn() + Send + Sync> {
 }
 
 fn load_assets(ui:&AppWindow){
+    set_icons(ui, &Sprite::default());
     let weak=ui.as_weak();
     std::thread::spawn(move||{
         let mut src=crate::assets::Source::open();

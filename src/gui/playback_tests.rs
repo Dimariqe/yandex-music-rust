@@ -2,6 +2,22 @@ use super::*;
 use slint::platform::{PointerEventButton, WindowEvent};
 
 #[test]
+fn offline_controls_are_visible_before_any_network_or_login() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = AppWindow::new().unwrap();
+    set_icons(&ui, &Sprite::default());
+    let icons = ui.global::<Icons>();
+    for image in [
+        icons.get_play_filled(), icons.get_pause_filled(), icons.get_play_small(),
+        icons.get_next_small(), icons.get_prev_small(), icons.get_volume(), icons.get_volume_off(),
+        icons.get_download_small(), icons.get_m_play_next(), icons.get_search(), icons.get_close_small(),
+        icons.get_queue(), icons.get_settings(), icons.get_shuffle(), icons.get_repeat(), icons.get_repeat_one(),
+    ] {
+        assert!(image.size().width > 0 && image.size().height > 0);
+    }
+}
+
+#[test]
 fn windows_caption_mini_player_and_system_close_share_the_tray_preference() {
     i_slint_backend_testing::init_no_event_loop();
     let ui = AppWindow::new().unwrap();
