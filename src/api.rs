@@ -12,6 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::stream::Load;
 use crate::client::{token_allowed, ANDROID_CLIENT, API_BASE as BASE, MP3_SALT, SIGN_KEY};
 
+mod catalog;
+
 pub const WAVE: &str = "user:onyourwave";
 
 pub type Res<T> = Result<T, String>;
@@ -404,23 +406,33 @@ pub(crate) fn hex_color(v: Option<&Value>) -> Option<[u8; 3]> {
 }
 
 fn artists_of(v: &Value) -> Vec<Named> {
-    v.get("artists")
-        .and_then(|a| a.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| {
-                    Some(Named {
-                        id: s(x.get("id")).unwrap_or_default(),
-                        name: x.get("name")?.as_str()?.to_string(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    let Some(artists) = v.get("artists").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut names = Vec::with_capacity(artists.len().min(4));
+    for artist in artists {
+        if let Some(name) = artist.get("name").and_then(Value::as_str) {
+            names.push(Named {
+                id: str_of(artist, "id"),
+                name: name.to_owned(),
+            });
+        }
+    }
+    names
 }
 
 fn join_names(a: &[Named]) -> String {
-    a.iter().map(|n| n.name.as_str()).collect::<Vec<_>>().join(", ")
+    let Some((first, rest)) = a.split_first() else {
+        return String::new();
+    };
+    let bytes = first.name.len() + rest.iter().map(|n| 2 + n.name.len()).sum::<usize>();
+    let mut out = String::with_capacity(bytes);
+    out.push_str(&first.name);
+    for artist in rest {
+        out.push_str(", ");
+        out.push_str(&artist.name);
+    }
+    out
 }
 
 fn playlist_revision(list: &Value) -> Option<u64> {
@@ -693,29 +705,66 @@ fn removal_uses_unfiltered_server_order() {
 
 }
 
+fn average_color(v: &Value) -> Option<[u8; 3]> {
+    hex_color(v.get("derivedColors")?.get("average"))
+}
+
+fn cover_uri(v: &Value) -> Option<&Value> {
+    v.get("cover")?.get("uri")
+}
+
 fn wave_cutout_url(v: &Value) -> Option<String> {
-    ["/cutoutCover/uri", "/artists/0/cutoutCover/uri"]
-        .into_iter()
-        .filter_map(|path| v.pointer(path).and_then(Value::as_str))
-        .find_map(|uri| {
-            let uri = uri.trim().strip_prefix("//").unwrap_or(uri.trim());
-            let url = if uri.contains("://") { uri.to_owned() } else { format!("https://{uri}") };
-            let url = reqwest::Url::parse(&url.replace("%%", "orig")).ok()?;
-            (url.scheme() == "https"
-                && matches!(url.host_str(), Some("avatars.yandex.net" | "avatars.mds.yandex.net" | "avatars.yandex.ru"))
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.port().is_none())
-            .then(|| url.to_string())
-        })
+    [
+        v.get("cutoutCover"),
+        v.get("artists").and_then(|a| a.get(0)?.get("cutoutCover")),
+    ]
+    .into_iter()
+    .filter_map(|cover| cover?.get("uri")?.as_str())
+    .find_map(|uri| {
+        let uri = uri.trim().strip_prefix("//").unwrap_or(uri.trim());
+        let url = if uri.contains("://") {
+            uri.to_owned()
+        } else {
+            format!("https://{uri}")
+        };
+        let url = reqwest::Url::parse(&url.replace("%%", "orig")).ok()?;
+        (url.scheme() == "https"
+            && matches!(
+                url.host_str(),
+                Some("avatars.yandex.net" | "avatars.mds.yandex.net" | "avatars.yandex.ru")
+            )
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none())
+        .then(|| url.to_string())
+    })
 }
 
 pub(crate) fn advertised(v: &Value) -> bool {
-    ["ad", "isAd", "isAdvertisement"].iter().any(|key| v.get(key).and_then(Value::as_bool) == Some(true))
-        || v.get("advDisclaimer").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
-        || ["type", "trackType", "contentType"].iter().filter_map(|key| v.get(key)?.as_str())
-            .any(|kind| matches!(kind.to_ascii_lowercase().as_str(),
-                "ad" | "advert" | "advertisement" | "audio-ad" | "audio_ad" | "audioad" | "preroll" | "midroll" | "postroll"))
+    ["ad", "isAd", "isAdvertisement"]
+        .iter()
+        .any(|key| v.get(key).and_then(Value::as_bool) == Some(true))
+        || v.get("advDisclaimer")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        || ["type", "trackType", "contentType"]
+            .iter()
+            .filter_map(|key| v.get(key)?.as_str())
+            .any(|kind| {
+                [
+                    "ad",
+                    "advert",
+                    "advertisement",
+                    "audio-ad",
+                    "audio_ad",
+                    "audioad",
+                    "preroll",
+                    "midroll",
+                    "postroll",
+                ]
+                .iter()
+                .any(|tag| kind.eq_ignore_ascii_case(tag))
+            })
 }
 
 pub(crate) fn parse_track(v: &Value) -> Option<Track> {
@@ -750,10 +799,16 @@ pub(crate) fn parse_track(v: &Value) -> Option<Track> {
         explicit: v.get("contentWarning").and_then(|c| c.as_str()) == Some("explicit")
             || v.get("explicit").and_then(|c| c.as_bool()).unwrap_or(false),
         lyrics: flag("hasAvailableSyncLyrics") || flag("hasAvailableTextLyrics"),
-        color: hex_color(v.pointer("/derivedColors/average")),
+        color: average_color(v),
         album_title: album.map(|a| str_of(a, "title")).unwrap_or_default(),
-        year: album.and_then(|a| a.get("year")).and_then(|y| y.as_u64()).map(|y| y as u32),
-        position: album.and_then(|a| a.pointer("/trackPosition/index")).and_then(|y| y.as_u64()).map(|y| y as u32),
+        year: album
+            .and_then(|a| a.get("year"))
+            .and_then(|y| y.as_u64())
+            .map(|y| y as u32),
+        position: album
+            .and_then(|a| a.get("trackPosition")?.get("index"))
+            .and_then(|y| y.as_u64())
+            .map(|y| y as u32),
         batch_id: String::new(),
     })
 }
@@ -762,12 +817,11 @@ pub(crate) fn parse_artist(v: &Value) -> Option<Artist> {
     Some(Artist {
         id: s(v.get("id"))?,
         name: v.get("name")?.as_str()?.to_string(),
-        cover: v
-            .pointer("/cover/uri")
+        cover: cover_uri(v)
             .or_else(|| v.get("ogImage"))
             .and_then(|u| u.as_str())
             .map(String::from),
-        color: hex_color(v.pointer("/derivedColors/average")),
+        color: average_color(v),
     })
 }
 
@@ -791,12 +845,25 @@ pub(crate) fn parse_album_fields(v: &Value, parent: &Value) -> Option<Album> {
         kind: s(v.get("type")).or_else(|| s(v.get("albumType"))).unwrap_or_default(),
         cover: v
             .get("coverUri")
-            .or_else(|| v.pointer("/cover/uri"))
+            .or_else(|| cover_uri(v))
             .and_then(|c| c.as_str())
             .map(String::from),
-        likes: v.get("likesCount").or_else(|| parent.get("likesCount")).and_then(Value::as_u64).unwrap_or(0),
-        label: v.pointer("/labels/0/name").and_then(|l| l.as_str()).unwrap_or("").to_string(),
-        artist_cover: artists.pointer("/artists/0/cover/uri").and_then(|u| u.as_str()).map(String::from),
+        likes: v
+            .get("likesCount")
+            .or_else(|| parent.get("likesCount"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        label: v
+            .get("labels")
+            .and_then(|a| a.get(0)?.get("name"))
+            .and_then(|l| l.as_str())
+            .unwrap_or("")
+            .to_string(),
+        artist_cover: artists
+            .get("artists")
+            .and_then(|a| cover_uri(a.get(0)?))
+            .and_then(|u| u.as_str())
+            .map(String::from),
     })
 }
 
@@ -833,7 +900,7 @@ pub(crate) fn parse_playlist_fields(v: &Value, parent: &Value) -> Option<Playlis
         covers,
         description: str_of(v, "description"),
         modified: str_of(v, "modified"),
-        color: hex_color(v.pointer("/derivedColors/average")),
+        color: average_color(v),
         likes: v.get("likesCount").or_else(|| parent.get("likesCount")).and_then(Value::as_u64).unwrap_or(0),
         login: owner.map(|o| str_of(o, "login")).unwrap_or_default(),
     })
@@ -2038,13 +2105,6 @@ fn parse_top_artist(v: &Value) -> Option<TopArtist> {
     })
 }
 
-fn results<T>(v: &Value, key: &str, f: fn(&Value) -> Option<T>) -> Vec<T> {
-    v.pointer(&format!("/{key}/results"))
-        .and_then(|r| r.as_array())
-        .map(|a| a.iter().filter_map(f).collect())
-        .unwrap_or_default()
-}
-
 pub(crate) fn parse_lrc(text: &str) -> Vec<SyncLine> {
     fn stamp(line: &str) -> Option<(f32, &str)> {
         let rest = line.trim_start().strip_prefix('[')?;
@@ -2934,20 +2994,13 @@ impl Api {
             .unwrap_or_default())
     }
 
-    fn track_rows(&self, ids: &[String], load: &Load) -> Res<Value> {
+    fn track_response(&self, ids: &[String], load: &Load) -> Res<(reqwest::StatusCode, String)> {
         let request = self.req(Method::POST, "/tracks");
-        let (status, text) = load.post_form(request, &[("track-ids", ids.join(","))], 16 << 20)?;
-        Self::parse_result(status, &text)
+        load.post_form(request, &[("track-ids", ids.join(","))], 16 << 20)
     }
 
     fn track_page(&self, ids: &[String], enabled: bool, load: &Load) -> Res<Vec<Track>> {
-        let result = self.track_rows(ids, load)?;
-        Ok(result
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|row| crate::anticensor::list_track(row, enabled))
-            .collect())
+        catalog::track_list(self.track_response(ids, load)?, enabled)
     }
 
     // ---------- волна ----------
@@ -3200,39 +3253,14 @@ impl Api {
 
     pub(crate) async fn search_data(&self, text: &str, kind: &str) -> Res<Search> {
         let request = self.req(Method::GET, "/search").query(&[("text", text), ("type", kind), ("page", "0"), ("nocorrect", "false")]);
-        let (status, body) = Load::get_text(request, 12 << 20).await?;
-        let v = Self::parse_result(status, &body)?;
-        Ok(Search {
-            tracks: results(&v, "tracks", parse_track),
-            artists: results(&v, "artists", parse_artist),
-            albums: results(&v, "albums", parse_album),
-            playlists: results(&v, "playlists", parse_playlist),
-        })
+        catalog::search(Load::get_text(request, 12 << 20).await?)
     }
 
     pub fn artist_tracks(&self, id: &str, load: &Load) -> Res<Vec<Track>> {
-        let mut out = Vec::new();
-        for page in 0..10 {
-            let v = load.wait(self.get_result(
-                &format!("/artists/{id}/tracks?page={page}&page-size=100"),
-                16 << 20,
-            ))?;
-            let got: Vec<Track> = v
-                .get("tracks")
-                .and_then(|t| t.as_array())
-                .map(|a| a.iter().filter_map(parse_track).collect())
-                .unwrap_or_default();
-            let total = v
-                .pointer("/pager/total")
-                .and_then(|t| t.as_u64())
-                .unwrap_or(0) as usize;
-            let empty = got.is_empty();
-            out.extend(got);
-            if empty || out.len() >= total {
-                break;
-            }
-        }
-        Ok(out)
+        catalog::artist_tracks(|page, size| {
+            let path = format!("/artists/{id}/tracks?page={page}&page-size={size}");
+            load.wait(Load::get_text(self.req(Method::GET, &path), 16 << 20))
+        })
     }
 
     pub fn album(&self, id: &str, load: &Load) -> Res<(Album, Vec<Track>)> {
@@ -3245,7 +3273,10 @@ impl Api {
                     if load.cancelled() {
                         break;
                     }
-                    if let Ok(Value::Array(batch)) = self.track_rows(chunk, load) {
+                    if let Ok(batch) = self
+                        .track_response(chunk, load)
+                        .and_then(Self::typed_result::<Vec<Value>>)
+                    {
                         rows.extend(batch);
                     }
                 }
@@ -3268,10 +3299,8 @@ impl Api {
     }
 
     pub fn playlists(&self, uid: &str, load: &Load) -> Res<Vec<Playlist>> {
-        let v = load.wait(self.get_result(&format!("/users/{uid}/playlists/list"), 32 << 20))?;
-        Ok(v.as_array()
-            .map(|a| a.iter().filter_map(parse_playlist).collect())
-            .unwrap_or_default())
+        let request = self.req(Method::GET, &format!("/users/{uid}/playlists/list"));
+        catalog::playlists(load.wait(Load::get_text(request, 32 << 20))?)
     }
 
     pub fn playlist_visibility(&self, uid: &str, kind: &str, public: bool) -> Res<()> {
