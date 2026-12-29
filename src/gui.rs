@@ -5190,7 +5190,16 @@ fn register_extra(app: &App) {
     app.on_menu_playlist(|i| {
         if let Ok(i) = usize::try_from(i) { with_ctx(|c| c.menu_playlist(i)); }
     });
-    app.on_jump_queue(|i| with_ctx(|c| c.player.send(Cmd::Jump(i.max(0) as usize))));
+    app.on_jump_queue(|i| {
+        with_ctx(|c| {
+            let Ok(row) = usize::try_from(i) else { return };
+            let st = c.st.borrow();
+            let Some((tracks, source)) = &st.queue_snapshot else { return };
+            if row < tracks.len() {
+                c.player.send(Cmd::JumpUpcoming { row, tracks: tracks.clone(), source: source.clone() });
+            }
+        })
+    });
     app.on_open_plus(|| sys::open_url("https://plus.yandex.ru/"));
     app.on_open_wave_fact(|| {
         with_ctx(|c| {

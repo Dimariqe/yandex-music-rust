@@ -1385,6 +1385,29 @@ fn quick_actions_show_navigation_and_respect_the_selected_tracks_station() {
 }
 
 #[test]
+fn queue_selection_refers_to_visible_rows_even_after_the_engine_advances() {
+    let (ctx, ui, _, commands) = test_view(Api::new(""));
+    let app = ui.global::<App>();
+    let original = ctx.player.state();
+    app.invoke_jump_queue(0);
+    assert!(commands().is_empty());
+    ctx.player.set_snapshot(|s| {
+        s.upcoming = vec![view_track(11), view_track(12), view_track(13)].into();
+    });
+    let visible = ctx.player.state();
+    ctx.sync_queue(&visible);
+    ctx.player.set_snapshot(|s| {
+        s.upcoming = vec![view_track(12), view_track(13)].into();
+    });
+    app.invoke_jump_queue(-1);
+    app.invoke_jump_queue(3);
+    assert!(commands().is_empty());
+    app.invoke_jump_queue(1);
+    assert!(matches!(commands().as_slice(),
+        [Cmd::JumpUpcoming {row: 1, tracks, source}] if Arc::ptr_eq(tracks, &visible.upcoming) && source == &original.source));
+}
+
+#[test]
 fn explicit_queue_commands_follow_the_visible_profile_setting() {
     let (ctx, ui, _, commands) = test_view(Api::new(""));
     let app = ui.global::<App>();

@@ -143,6 +143,7 @@ pub enum Cmd {
     PlayList { source: Source, tracks: Arc<[Track]>, start: usize, selected: bool, after: After },
     /// Перейти к треку из очереди (индекс в `upcoming`).
     Jump(usize),
+    JumpUpcoming { row: usize, tracks: Arc<[Track]>, source: Source },
     Repeat(Repeat),
     Crossfade(u8),
     AdvancedAutomix,
@@ -230,7 +231,7 @@ impl Player {
 
     pub fn send(&self, c: Cmd) {
         if matches!(c, Cmd::PlayList { .. } | Cmd::PlayDownloads { .. } | Cmd::TrackWave(_) | Cmd::Wave(_) | Cmd::Prev | Cmd::Next
-            | Cmd::Jump(_) | Cmd::Login { .. } | Cmd::Logout | Cmd::PlayPause | Cmd::Pause | Cmd::SetWaveFilters { .. })
+            | Cmd::Jump(_) | Cmd::JumpUpcoming { .. } | Cmd::Login { .. } | Cmd::Logout | Cmd::PlayPause | Cmd::Pause | Cmd::SetWaveFilters { .. })
             || matches!(&c, Cmd::Dislike(t) if self.shared.lock().unwrap().track.as_ref().is_some_and(|s| s.id == t.id))
         {
             self.select();
@@ -2009,6 +2010,19 @@ impl Engine {
             Cmd::PlayDownloads { tracks, start } => {
                 let source = Source::List { kind: ListKind::Tracks, id: "local".into(), title: "Скачанное".into() };
                 self.play_list(source, tracks.for_playback(), start, true, After::Loop);
+            }
+            Cmd::JumpUpcoming { row, tracks, source } => {
+                if self.source != source { return; }
+                let Some(track) = tracks.get(row) else { return };
+                let index = if self.queue.get(row) == Some(track) {
+                    row
+                } else {
+                    let mut matches = self.queue.iter().enumerate().filter(|(_, t)| *t == track);
+                    let Some((index, _)) = matches.next() else { return };
+                    if matches.next().is_some() || tracks.iter().filter(|t| *t == track).count() != 1 { return; }
+                    index
+                };
+                self.cmd(Cmd::Jump(index));
             }
             Cmd::Jump(i) => {
                 if i >= self.queue.len() && !self.blocked_list() && i < self.queue.len() + self.tail_indices.len() + self.appended.len() {
@@ -4464,6 +4478,37 @@ mod tests {
         e.rules.blocked.insert("5".into(), "Артист".into());
         e.cmd(Cmd::Shuffle(false));
         assert_eq!(e.queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["3", "4", "6", "7", "9"]);
+    }
+
+    #[test]
+    fn upcoming_click_follows_a_queue_slot_and_ignores_removed_or_unrelated_rows() {
+        for step in 0..7 {
+            let mut e = test_engine();
+            e.cmd(Cmd::PlayList {
+                source: Source::List { kind: ListKind::Playlist, id: "5".into(), title: String::new() },
+                tracks: [1, 2, 3, 4, 3, 6].map(test_song).to_vec().into(),
+                start: 0,
+                selected: true,
+                after: After::Wave(Source::Wave),
+            });
+            e.sync();
+            let shown = e.sh().clone();
+            let row = match step {
+                0 => 1,
+                1 => { e.advance(End::Finished); 1 }
+                2 => { e.cmd(Cmd::Enqueue { track: test_song(8), next: true }); 1 }
+                3 => { e.queue.remove(1); 1 }
+                4 => { e.source = Source::Wave; 1 }
+                5 => { e.advance(End::Finished); 0 }
+                _ => { e.advance(End::Finished); 3 }
+            };
+            let before = e.gen;
+            e.cmd(Cmd::JumpUpcoming { row, tracks: shown.upcoming, source: shown.source });
+            let expected = [2, 2, 2, 0, 0, 1, 4][step];
+            assert_eq!(e.current.as_ref().unwrap().queue_index, Some(expected));
+            assert_eq!(e.gen == before, matches!(step, 3..=5));
+            if expected == 2 { assert_eq!(e.queue.front().unwrap().id, "4"); }
+        }
     }
 
     #[test]
