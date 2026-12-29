@@ -856,6 +856,49 @@ fn missing_tracks_are_resolved_in_pages_without_losing_duplicate_playlist_slots(
 }
 
 #[cfg(test)]
+#[test]
+fn trailer_preserves_order_duplicates_and_accepts_raw_and_wrapped_results() {
+    let server = crate::test_server::Server::new();
+    for (json, expected) in [
+        (
+            r#"{"trailer":{"tracks":[{"id":11,"title":"A"},{"track":{"id":11,"title":"B"}}]}}"#,
+            vec!["A", "B"],
+        ),
+        (
+            r#"{"result":{"trailer":{"track":{"id":12,"title":"C"}}}}"#,
+            vec!["C"],
+        ),
+        (
+            r#"{"result":{"trailer":{"tracks":[]},"track":{"id":13,"title":"D"}}}"#,
+            vec!["D"],
+        ),
+        (r#"{"trailer":{"tracks":[]}}"#, vec![]),
+    ] {
+        let api = server.api();
+        let result = std::thread::spawn(move || api.trailer("tracks/11", &Load::default()));
+        let request = server.request();
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, "/tracks/11/trailer");
+        request.respond(200, json);
+        let tracks = result.join().unwrap();
+        if expected.is_empty() {
+            assert!(tracks.is_err());
+        } else {
+            assert_eq!(
+                tracks
+                    .unwrap()
+                    .1
+                    .into_iter()
+                    .map(|t| t.title)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+    server.assert_idle();
+}
+
+#[cfg(test)]
 mod playlist_write_tests {
     use super::*;
     use crate::test_server::{Request, Server};
@@ -1870,16 +1913,29 @@ impl Api {
 
     /// Трейлер исполнителя, альбома или плейлиста: заголовок и несколько треков.
     /// `path` — `artists/<id>`, `albums/<id>` или `users/<uid>/playlists/<kind>`.
-    pub fn trailer(&self, path: &str) -> Res<(String, Vec<Track>)> {
-        let v = self.get_raw(&format!("/{path}/trailer"))?;
+    pub fn trailer(&self, path: &str, load: &Load) -> Res<(String, Vec<Track>)> {
+        let request = self.desktop_req(Method::GET, &format!("/{path}/trailer"));
+        let v = Self::parse_raw(load.response_text(request, 12 << 20)?)?;
         let t = v.get("trailer").unwrap_or(&v);
-        let title = t.get("title").and_then(|x| x.as_str()).unwrap_or("Трейлер").to_string();
-        let tracks: Vec<Track> = t
+        let title = t
+            .get("title")
+            .and_then(|x| x.as_str())
+            .unwrap_or("Трейлер")
+            .to_string();
+        let mut tracks: Vec<Track> = t
             .get("tracks")
-            .and_then(|a| a.as_array())
-            .map(|a| a.iter().filter_map(parse_track).collect())
-            .or_else(|| v.get("track").and_then(parse_track).map(|t| vec![t]))
-            .unwrap_or_default();
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| parse_track(item.get("track").unwrap_or(item)))
+            .collect();
+        if tracks.is_empty() {
+            tracks.extend(
+                t.get("track")
+                    .or_else(|| v.get("track"))
+                    .and_then(parse_track),
+            );
+        }
         if tracks.is_empty() {
             return Err("трейлер недоступен".into());
         }

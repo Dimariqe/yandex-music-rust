@@ -19,7 +19,10 @@ fn tone() -> (Arc<Buf>, Vec<f32>) {
 }
 
 fn short_audio(sample: i16) -> Audio {
-    let count = 4_800u32;
+    pcm_audio(sample, 4800)
+}
+
+fn pcm_audio(sample: i16, count: u32) -> Audio {
     let mut wav = b"RIFF".to_vec();
     wav.extend((count * 2 + 36).to_le_bytes());
     wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
@@ -31,6 +34,182 @@ fn short_audio(sample: i16) -> Audio {
     let buf = Buf::completed_bytes(wav);
     let decoder = Decoder::new(buf.reader()).unwrap();
     prime_next((buf, decoder))
+}
+
+#[test]
+fn trailer_audio_has_a_bounded_frame_count_and_soft_edges_without_changing_normal_playback() {
+    for speed in SPEEDS {
+        let mut health = output::Health::default();
+        let audio = short_audio(8192);
+        let sample_rate = audio.1.sample_rate();
+        let stream = output::Buffered::bounded(audio.1, &mut health, speed, Some(0.06));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !health.draining() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        let samples: Vec<_> = stream.collect();
+        assert_eq!(
+            samples.len(),
+            (sample_rate as f64 * 0.06 / f64::from(speed)).round() as usize
+        );
+        assert!(samples.iter().all(|v| v.is_finite()));
+        assert!(!health.failed());
+        assert_eq!(health.gap(), 0.0);
+        if speed == 1.0 {
+            assert_eq!(samples[0], 0.0);
+            assert_eq!(*samples.last().unwrap(), 0.0);
+            assert!(samples[1040..1840].iter().all(|v| *v == 0.25));
+            assert!(samples
+                .windows(2)
+                .all(|pair| (pair[0] - pair[1]).abs() < 0.001));
+        }
+    }
+    let mut health = output::Health::default();
+    let normal = output::Buffered::new(short_audio(8192).1, &mut health, 1.0);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !health.draining() {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    let samples: Vec<_> = normal.collect();
+    assert_eq!(samples.len(), 4800);
+    assert!(samples.iter().all(|s| *s == 0.25));
+}
+
+fn start_test_trailer(e: &mut Engine, count: usize) {
+    let t = tests::test_song(41);
+    e.cmd(Cmd::PlayList {
+        source: Source::List {
+            kind: ListKind::Tracks,
+            id: "trailer:artists/1".into(),
+            title: "Трейлер".into(),
+        },
+        tracks: vec![t; count].into(),
+        start: 0,
+        selected: false,
+        after: After::Trailer,
+    });
+}
+
+#[test]
+fn trailer_plays_each_occurrence_once_then_pauses_without_switching_to_radio() {
+    for repeat in [Repeat::Off, Repeat::One, Repeat::All] {
+        let mut e = tests::test_engine();
+        let (tx, rx) = mpsc::channel();
+        e.tx = tx;
+        let (input, mut mix) = mixer::<f32>(2, 48_000);
+        e.audio = Some((PlaybackOutput::Mixer(input), Sink::new_idle().0));
+        e.crossfade_seconds = 10;
+        e.repeat = repeat;
+        e.paused = false;
+        start_test_trailer(&mut e, 3);
+        e.play_loaded(short_audio(8192));
+        for i in 0..3 {
+            assert_eq!(e.current.as_ref().unwrap().queue_index, Some(i));
+            assert!(e.trailer_end.is_some());
+            if i < 2 {
+                e.handle(rx.recv_timeout(Duration::from_secs(8)).unwrap());
+                assert!(e.prefetch.is_some());
+            }
+            e.tick();
+            assert!(e.overlap.is_none() && e.mix_probe.is_none());
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !e.health.draining() {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            let samples: Vec<_> = mix.by_ref().take(12_000).collect();
+            assert!(samples.iter().filter(|v| **v > 0.02).count() > 4_000);
+            e.tick();
+            assert_eq!(e.paused, i == 2);
+        }
+        assert_eq!(e.repeat, repeat);
+        assert!(!e.sh().loading && e.trailer_end.is_none());
+        assert!(e.source.station().is_none());
+        assert!(e.prefetch_target().is_none());
+        e.cmd(Cmd::Resume);
+        assert!(!e.paused);
+        assert!(!e.sink().unwrap().empty());
+        assert!(e.trailer_end.is_none());
+    }
+}
+
+#[test]
+fn trailer_seek_cannot_change_a_full_play_of_the_same_recording() {
+    let mut e = tests::test_engine();
+    let (tx, rx) = mpsc::channel();
+    e.tx = tx;
+    let (input, _mix) = mixer::<f32>(2, 48_000);
+    e.audio = Some((PlaybackOutput::Mixer(input), Sink::new_idle().0));
+    e.paused = false;
+    start_test_trailer(&mut e, 1);
+    e.play_loaded(pcm_audio(8192, 48_000 * 20));
+    assert!(e.pending_seek.is_some());
+    let ready = rx.recv_timeout(Duration::from_secs(8)).unwrap();
+    assert!(matches!(&ready,Msg::TrailerReady{cue,..} if (*cue-6.5).abs()<0.0001));
+    e.cmd(Cmd::PlayList {
+        source: Source::List {
+            kind: ListKind::Tracks,
+            id: "search".into(),
+            title: String::new(),
+        },
+        tracks: vec![tests::test_song(41)].into(),
+        start: 0,
+        selected: true,
+        after: After::Loop,
+    });
+    e.play_loaded(short_audio(-8192));
+    e.handle(ready);
+    assert!(e.pending_seek.is_none());
+    assert!(e.trailer_end.is_none());
+    assert_eq!(e.song_cue, 0.);
+    assert_eq!(e.media_seconds, 0.1);
+}
+
+#[test]
+fn trailer_restart_uses_the_cue_and_a_wave_pending_at_the_end_does_not_pause() {
+    let (input, _mix) = mixer::<f32>(2, 48_000);
+    let mut e = tests::test_engine();
+    e.audio = Some((PlaybackOutput::Mixer(input), Sink::new_idle().0));
+    let (tx, rx) = mpsc::channel();
+    e.tx = tx;
+    e.paused = false;
+    start_test_trailer(&mut e, 1);
+    e.play_loaded(pcm_audio(8192, 48_000 * 20));
+    e.handle(rx.recv_timeout(Duration::from_secs(8)).unwrap());
+    assert_eq!(e.trailer_end, Some(19.0));
+    e.cmd(Cmd::Seek(12.0));
+    e.cmd(Cmd::Prev);
+    assert_eq!(e.pos(), 6.5);
+    e.start_wave(Source::Wave, true);
+    let end = e.trailer_end.take().unwrap();
+    e.finish_trailer_part(end);
+    assert!(!e.paused);
+    assert_eq!(e.source, Source::Wave);
+}
+
+#[test]
+fn trailer_does_not_cut_a_manual_queue_entry_or_a_previous_song_with_the_same_id() {
+    let mut e = tests::test_engine();
+    let mut previous = tests::test_song(41);
+    previous.queue_index = Some(0);
+    e.current = Some(previous.clone());
+    e.history.push(previous.clone());
+    start_test_trailer(&mut e, 1);
+    assert!(e.trailer_slot());
+    assert!(e.history.iter().all(|t| t.queue_index.is_none()));
+    e.cmd(Cmd::Enqueue {
+        track: previous,
+        next: true,
+    });
+    e.cmd(Cmd::Next);
+    assert!(!e.trailer_slot());
+    assert_eq!(e.current.as_ref().unwrap().id, "41");
+    e.cmd(Cmd::Prev);
+    assert!(e.trailer_slot());
+    e.cmd(Cmd::Prev);
+    assert!(!e.trailer_slot());
 }
 
 fn short_playlist(album: bool) -> (Engine, rodio::dynamic_mixer::DynamicMixer<f32>) {

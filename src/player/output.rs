@@ -211,11 +211,75 @@ fn stretch_stream(
     }
 }
 
+fn decode_blocks(
+    src: &mut impl Iterator<Item = f32>,
+    channels: u16,
+    rate: u32,
+    speed: f32,
+    send: &std::sync::mpsc::SyncSender<Block>,
+) {
+    let count = 1024 / usize::from(channels) * usize::from(channels);
+    if speed != 1.0 {
+        stretch_stream(src, usize::from(channels), rate, speed, |samples| {
+            for chunk in samples.chunks(count) {
+                let mut block = Block {
+                    data: [0.0; 1024],
+                    len: chunk.len(),
+                };
+                block.data[..chunk.len()].copy_from_slice(chunk);
+                if send.send(block).is_err() {
+                    return false;
+                }
+            }
+            true
+        });
+    } else {
+        loop {
+            let mut block = Block {
+                data: [0.0; 1024],
+                len: 0,
+            };
+            for x in &mut block.data[..count] {
+                let Some(v) = src.next() else { break };
+                *x = v;
+                block.len += 1;
+            }
+            let last = block.len < count;
+            if block.len == 0 || send.send(block).is_err() || last {
+                break;
+            }
+        }
+    }
+}
+
+fn excerpt_gain(frame: usize, frames: usize, rate: u32) -> f32 {
+    let ramp = (rate as usize / 50).max(1).min((frames / 2).max(1));
+    let edge = frame.min(frames.saturating_sub(frame + 1));
+    if edge >= ramp {
+        return 1.0;
+    }
+    let x = edge as f32 / ramp as f32;
+    x * x * (3.0 - 2.0 * x)
+}
+
 impl Buffered {
-    pub(super) fn new(mut src: Decoder, health: &mut Health, speed: f32) -> Self {
+    pub(super) fn new(src: Decoder, health: &mut Health, speed: f32) -> Self {
+        Self::bounded(src, health, speed, None)
+    }
+
+    pub(super) fn bounded(
+        mut src: Decoder,
+        health: &mut Health,
+        speed: f32,
+        limit: Option<f32>,
+    ) -> Self {
         let channels = src.channels();
         let rate = src.sample_rate();
-        let duration = src.total_duration().map(|d| d.div_f32(speed));
+        let frames = limit.map(|s| (f64::from(s) * f64::from(rate)).round() as usize);
+        let duration = limit
+            .map(Duration::from_secs_f32)
+            .or_else(|| src.total_duration())
+            .map(|d| d.div_f32(speed));
         *health = Health {
             interrupt: src.take_interrupt(),
             speed,
@@ -230,10 +294,18 @@ impl Buffered {
             len: 0,
         };
         let head = if speed == 1.0 {
-            let head = src.take_head();
+            let head = if frames.is_none() {
+                src.take_head()
+            } else {
+                None
+            };
             let ready = src.current_frame_len().unwrap_or_default().min(count);
+            let ready = frames.map_or(ready, |n| ready.min(n * usize::from(channels)));
             for sample in src.by_ref().take(ready) {
-                current.data[current.len] = sample;
+                current.data[current.len] = match frames {
+                    Some(n) => sample * excerpt_gain(current.len / usize::from(channels), n, rate),
+                    None => sample,
+                };
                 current.len += 1;
             }
             head
@@ -241,37 +313,18 @@ impl Buffered {
             None
         };
         let (send, queue) = sync_channel(32);
+        let filled = current.len;
         std::thread::spawn(move || {
-            if speed != 1.0 {
-                stretch_stream(&mut src, usize::from(channels), rate, speed, |samples| {
-                    for chunk in samples.chunks(count) {
-                        let mut block = Block {
-                            data: [0.0; 1024],
-                            len: chunk.len(),
-                        };
-                        block.data[..chunk.len()].copy_from_slice(chunk);
-                        if send.send(block).is_err() {
-                            return false;
-                        }
-                    }
-                    true
-                });
+            if let Some(frames) = frames {
+                let ch = usize::from(channels);
+                let mut part = src
+                    .by_ref()
+                    .take(frames * ch - filled)
+                    .enumerate()
+                    .map(|(i, x)| x * excerpt_gain((filled + i) / ch, frames, rate));
+                decode_blocks(&mut part, channels, rate, speed, &send);
             } else {
-                loop {
-                    let mut block = Block {
-                        data: [0.0; 1024],
-                        len: 0,
-                    };
-                    for x in &mut block.data[..count] {
-                        let Some(v) = src.next() else { break };
-                        *x = v;
-                        block.len += 1;
-                    }
-                    let last = block.len < count;
-                    if block.len == 0 || send.send(block).is_err() || last {
-                        break;
-                    }
-                }
+                decode_blocks(&mut src, channels, rate, speed, &send);
             }
             state.store(
                 if src.failed() { FAILED } else { DRAINING },

@@ -78,7 +78,10 @@ impl Source {
 pub enum After {
     Loop,
     Wave(Source),
+    Trailer,
 }
+
+const TRAILER_PART: f32 = 12.5;
 
 #[derive(Clone, Copy, PartialEq, Default, Debug)]
 pub enum Repeat {
@@ -162,6 +165,7 @@ enum Msg {
     WaveFilters { source: Source, res: Res<Batch>, gen: u64, finish: WaveFilterResult },
     SeekReady { gen:u64, revision:u64, result:Option<(Decoder,f32)> },
     Audio { gen: u64, res: Res<Audio>, cue: f32 },
+    TrailerReady { gen: u64, audio: Audio, cue: f32 },
     Prefetch { id: String, revision: u64, res: Res<Audio> },
     DislikeFailed(u64, String),
 }
@@ -827,6 +831,7 @@ struct Engine {
     crossfade_seconds: u8,
     song_tempo: Option<crate::crossfade::tempo::Tempo>,
     song_cue: f32,
+    trailer_end: Option<f32>,
     media_seconds: f32,
     overlap: Option<Overlap>,
     mix_probe: Option<MixProbe>,
@@ -929,6 +934,7 @@ impl Engine {
             crossfade_seconds: 0,
             song_tempo: None,
             song_cue: 0.0,
+            trailer_end: None,
             media_seconds: 0.0,
             overlap: None,
             mix_probe: None,
@@ -1117,13 +1123,26 @@ impl Engine {
     }
 
     fn apply_seek(&mut self,decoder:Decoder,at:f32)->bool{
+        let limit = self.trailer_end.map(|end| {
+            let left = end - at;
+            if left > 0.001 && left <= TRAILER_PART {
+                left
+            } else {
+                Self::trailer_length(self.media_seconds, at)
+            }
+        });
         let Some((output,current)) = &mut self.audio else { return false };
         let start = self.health.after();
         let Ok(sink) = output.connect_after(&decoder, &start) else { return false };
         sink.pause();
         sink.set_volume(self.volume * self.volume);
         self.fade = Default::default();
-        sink.append(Eq::new(output::Buffered::new(decoder,&mut self.health,self.speed), self.eq.clone(), self.fade.clone()));
+        self.trailer_end = limit.map(|s| at + s);
+        sink.append(Eq::new(
+            output::Buffered::bounded(decoder, &mut self.health, self.speed, limit),
+            self.eq.clone(),
+            self.fade.clone(),
+        ));
         *current = sink;
         if !self.paused {
             current.play();
@@ -1421,6 +1440,7 @@ impl Engine {
         self.download_ticket.cancel();
         self.health.cancel();
         self.cancel_seek();
+        self.trailer_end = None;
         self.retry_current = false;
         self.mix_probe=None;
         self.song_cue = 0.0; self.song_tempo = None;
@@ -1436,6 +1456,9 @@ impl Engine {
         self.cancel_overlap(OverlapExit::Discard);
         self.flush_feedback();
         self.queue.clear();
+        for t in self.current.iter_mut().chain(&mut self.history) {
+            t.queue_index = None;
+        }
         self.tail_indices=VecDeque::new();
         self.appended = VecDeque::new();
         self.prefetch = None;
@@ -1517,8 +1540,14 @@ impl Engine {
 
     /// Состояние движка → Shared для UI.
     fn sync(&mut self) {
-        let playing = self.loaded && !self.paused && self.sink().map(|s| !s.is_paused()).unwrap_or(false);
-        if playing && self.crossfade_seconds > 0 && self.repeat != Repeat::One && self.speed == 1.0 {
+        let playing =
+            self.loaded && !self.paused && self.sink().map(|s| !s.is_paused()).unwrap_or(false);
+        if playing
+            && self.crossfade_seconds > 0
+            && self.repeat != Repeat::One
+            && self.speed == 1.0
+            && !self.trailer_list()
+        {
             crate::crossfade::models::mark_playback();
         }
         let pos = if self.loaded { self.pos() } else { 0.0 };
@@ -1605,6 +1634,12 @@ impl Engine {
                 (self.notify)();
                 return;
             }
+            if let Some(end) = self.trailer_end.take() {
+                self.finish_trailer_part(end);
+                self.sync();
+                (self.notify)();
+                return;
+            }
             if self.repeat == Repeat::One && self.current_buf.is_some() {
                 if let Some(l) = &mut self.listen {
                     l.repeated = true;
@@ -1627,7 +1662,10 @@ impl Engine {
             return;
         }
         if self.pending_seek.is_none() && self.loaded && !self.paused {
-            if self.overlap.is_none() {
+            if let Some(end) = self.trailer_end {
+                self.next_tick =
+                    Duration::from_secs_f32(((end - self.pos()) / self.speed).clamp(0.010, 0.200));
+            } else if self.overlap.is_none() && !self.trailer_list() {
                 if self.repeat != Repeat::One && self.speed == 1.0 && self.crossfade_seconds > 0 && !self.queue.is_empty() {
                     self.plan_ahead();
                     self.begin_overlap();
@@ -1748,6 +1786,13 @@ impl Engine {
                         Err(e) => self.on_load_error(e),
                     }
                 }
+            }
+            Msg::TrailerReady { gen, audio, cue } => {
+                if gen != self.gen || self.pending_seek.take().is_none() || !self.trailer_slot() {
+                    return;
+                }
+                self.song_cue = cue;
+                self.start_audio(audio);
             }
             Msg::Prefetch { id, revision, res } => {
                 if revision != self.prefetch_revision || self.prefetching.as_deref() != Some(id.as_str()) { return; }
@@ -1938,6 +1983,7 @@ impl Engine {
                 }
                 self.stop_audio();
                 track.user_requested = true;
+                track.queue_index = None;
                 self.current = Some(track);
                 self.start_current();
                 self.fetch_batch();
@@ -2178,6 +2224,12 @@ impl Engine {
     fn start_wave(&mut self, src: Source, fetch: bool) {
         // Пропуск уходит ещё в старую волну: clear_queue отправит его туда.
         self.end_current(Some("skip"), true, "other_track");
+        if fetch && self.trailer_slot() && !self.loaded {
+            self.stop_audio();
+            self.gen += 1;
+            self.current = None;
+            self.sh().track = None;
+        }
         if fetch && !src.private_wave() && !self.source.private_wave() {
             self.cancel_overlap(OverlapExit::Resume);
         }
@@ -2409,7 +2461,7 @@ impl Engine {
     }
 
     fn list_finished(&mut self) {
-        if self.repeat == Repeat::All {
+        if self.repeat == Repeat::All && !self.trailer_list() {
             self.restart_list();
             return;
         }
@@ -2420,6 +2472,7 @@ impl Engine {
                 self.list = Some(l);
                 self.restart_list();
             }
+            After::Trailer => self.list = Some(l),
             After::Wave(src) => {
                 self.flush_feedback();
                 self.set_source(src);
@@ -2504,9 +2557,15 @@ impl Engine {
     }
 
     fn resume(&mut self) {
-        if self.current.is_none() && self.empty_batches >= 4 { self.empty_batches = 0; }
-        if self.paused && self.current.is_none() && self.queue.is_empty() && self.rules.stop_at_end
-            && self.tail_indices.is_empty() && self.list.as_ref().is_some_and(|l| l.deferred.is_empty())
+        if self.current.is_none() && self.empty_batches >= 4 {
+            self.empty_batches = 0;
+        }
+        if self.paused
+            && self.current.is_none()
+            && self.queue.is_empty()
+            && (self.rules.stop_at_end || self.trailer_list())
+            && self.tail_indices.is_empty()
+            && self.list.as_ref().is_some_and(|l| l.deferred.is_empty())
         {
             self.restart_list();
         }
@@ -2640,8 +2699,9 @@ impl Engine {
     }
 
     fn prev(&mut self) {
-        if self.loaded && self.pos() > 4.0 {
-            self.seek_track(0.0);
+        let start = self.trailer_end.map_or(0.0, |end| (end - TRAILER_PART).max(0.0));
+        if self.loaded && self.pos() > start + 4.0 {
+            self.seek_track(start);
             return;
         }
         if !crate::api::allow_explicit() {
@@ -2657,7 +2717,7 @@ impl Engine {
             self.current = Some(p);
             self.start_current();
         } else if self.loaded {
-            self.seek_track(0.0);
+            self.seek_track(start);
         }
     }
 
@@ -2674,13 +2734,18 @@ impl Engine {
             self.queue.front().is_some_and(|t|t.id==h.after && self.can_prefetch(t)))
             .and_then(|h|h.loaded.map(|audio|(h.after,audio)));
         self.song_cue = 0.0; self.song_tempo = None;
+        self.trailer_end = None;
         self.recorded_current = false;
         self.gen += 1;
         self.loaded = false;
         self.listen = None;
         self.current_buf = None;
-        let Some(t) = self.current.clone() else { return };
-        crate::crossfade::models::playback_started();
+        let Some(t) = self.current.clone() else {
+            return;
+        };
+        if !self.trailer_list() {
+            crate::crossfade::models::playback_started();
+        }
         // Как у оригинала, трек начат сразу, а не когда докачался: иначе пропуск до загрузки
         // не доходит до волны, и она отдаёт этот трек снова.
         self.begin_listen(&t, false);
@@ -2990,6 +3055,9 @@ impl Engine {
     }
 
     fn prefetch_target(&self) -> Option<&Track> {
+        if self.trailer_list() {
+            return self.queue.front();
+        }
         if self.repeat == Repeat::One && self.loaded {
             return self.current.as_ref();
         }
@@ -3005,11 +3073,14 @@ impl Engine {
     }
 
     fn prefetch_next(&mut self) {
-        if self.overlap.is_some() || self.paused || (self.repeat == Repeat::One && !self.loaded) { return; }
+        let repeating = self.repeat == Repeat::One && !self.trailer_list();
+        if self.overlap.is_some() || self.paused || (repeating && !self.loaded) {
+            return;
+        }
         // Следующий трек качаем под конец текущего: не держать в памяти два файла всё время.
         let near_end = {
             let s = self.shared.lock().unwrap();
-            let lead = if self.repeat == Repeat::One {
+            let lead = if repeating {
                 self.speed * 5.0
             } else if self.crossfade_seconds == 0 {
                 45.0
@@ -3018,8 +3089,14 @@ impl Engine {
             } else {
                 60.0
             };
-            let duration = if self.media_seconds > 0.0 { self.media_seconds } else { s.duration };
-            (duration > 0.0 && duration - s.position <= lead) || self.health.draining()
+            let duration = if self.media_seconds > 0.0 {
+                self.media_seconds
+            } else {
+                s.duration
+            };
+            self.trailer_end.is_some()
+                || (duration > 0.0 && duration - s.position <= lead)
+                || self.health.draining()
         };
         if !near_end {
             return;
@@ -3029,9 +3106,16 @@ impl Engine {
         if have || self.prefetching.is_some() {
             return;
         }
-        let replay = self.current.as_ref().filter(|t| t.id == next.id)
-            .and(self.current_buf.as_ref()).filter(|buf| buf.complete()).cloned();
-        if self.repeat == Repeat::One && replay.is_none() { return; }
+        let replay = self
+            .current
+            .as_ref()
+            .filter(|t| t.id == next.id)
+            .and(self.current_buf.as_ref())
+            .filter(|buf| buf.complete())
+            .cloned();
+        if repeating && replay.is_none() {
+            return;
+        }
         let api = self.api.clone();
         if api.is_none() && next.local.is_none() && replay.is_none() { return; }
         self.prefetching = Some(next.id.clone());
@@ -3053,7 +3137,78 @@ impl Engine {
         if local { crate::net::playback(prepare); } else { crate::net::background(prepare); }
     }
 
-    fn play_loaded(&mut self, (buf, src): Audio) {
+    fn trailer_list(&self) -> bool {
+        self.list
+            .as_ref()
+            .is_some_and(|l| matches!(l.after, After::Trailer))
+    }
+
+    fn trailer_slot(&self) -> bool {
+        let (Some(t), Some(list)) = (&self.current, &self.list) else {
+            return false;
+        };
+        matches!(list.after, After::Trailer)
+            && t.queue_index
+                .and_then(|i| list.all.get(i))
+                .is_some_and(|row| row.id == t.id)
+    }
+
+    fn trailer_length(duration: f32, at: f32) -> f32 {
+        if duration > at {
+            TRAILER_PART.min(duration - at)
+        } else {
+            TRAILER_PART
+        }
+    }
+
+    fn finish_trailer_part(&mut self, end: f32) {
+        if !self.trailer_list() {
+            self.advance(End::Finished);
+            return;
+        }
+        self.filter_queue();
+        self.fill_window(128, false);
+        if self.queue.is_empty() {
+            self.cmd(Cmd::Pause);
+            self.seek_track(if self.media_seconds > end + 0.01 {
+                end
+            } else {
+                0.0
+            });
+        } else {
+            self.advance(End::Skip);
+        }
+    }
+
+    fn play_loaded(&mut self, audio: Audio) {
+        if self.trailer_slot() && self.song_cue == 0.0 {
+            let duration = audio
+                .1
+                .total_duration()
+                .map(|d| d.as_secs_f32())
+                .unwrap_or_default();
+            let from = (duration * 0.33).min((duration - TRAILER_PART - 1.0).max(0.0));
+            if from > 0.0 {
+                let (reader, cancel) = audio.0.interruptible();
+                let (gen, tx) = (self.gen, self.tx.clone());
+                self.pending_seek = Some(PendingSeek {
+                    target: from,
+                    cancel,
+                });
+                crate::net::playback(move || {
+                    let (audio, cue) = match Self::prepare_seek(reader, from) {
+                        Some((decoder, cue)) => ((audio.0, decoder), cue),
+                        None => (audio, 0.0),
+                    };
+                    let _ = tx.send(Msg::TrailerReady { gen, audio, cue });
+                });
+                return;
+            }
+        }
+        self.start_audio(audio);
+    }
+
+    fn start_audio(&mut self, (buf, src): Audio) {
         if buf.replacement && !(self.anticensor && crate::api::allow_explicit()) {
             self.restart_original(0.0);
             return;
@@ -3069,7 +3224,15 @@ impl Engine {
         }
         self.fade = Default::default();
         let layout = src.layout();
-        let src = Eq::new(output::Buffered::new(src,&mut self.health,self.speed), self.eq.clone(), self.fade.clone());
+        let limit = self
+            .trailer_slot()
+            .then(|| Self::trailer_length(self.media_seconds, self.song_cue));
+        self.trailer_end = limit.map(|seconds| self.song_cue + seconds);
+        let src = Eq::new(
+            output::Buffered::bounded(src, &mut self.health, self.speed, limit),
+            self.eq.clone(),
+            self.fade.clone(),
+        );
         let vol = self.volume * self.volume;
         let paused = self.paused;
         if let Some((output,current)) = &mut self.audio {

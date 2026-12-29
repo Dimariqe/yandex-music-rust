@@ -179,24 +179,11 @@ struct State {
     blob_requested: Option<Instant>,
     vibe_key: Option<(bool, Option<[u8; 3]>)>,
     /// Анимация пятна: таймер есть, только пока волна играет на экране.
-    trailer: Option<Trailer>,
+    trailer: Option<(u64, crate::stream::Pending)>,
     transfers: transfers::State,
     library: library::State,
     downloads: downloads::State,
 }
-
-/// Трейлер: треки звучат по 12,5 с с середины, потом следующий.
-struct Trailer {
-    ids: Vec<String>,
-    seeked: Option<String>,
-    start: f32,
-    seek_at: Option<Instant>,
-    done: Option<String>,
-    /// Плеер уже переключился на трейлер; до этого чужой трек — не повод его сбрасывать.
-    began: bool,
-}
-
-const TRAILER_PART: f32 = 12.5;
 
 struct Ctx {
     ui: slint::Weak<AppWindow>,
@@ -430,7 +417,9 @@ impl Ctx {
             self.wave_visual.show(&ui, animate, playing_now, track_color.filter(|_| playing_now), s.volume);
         }
 
-        self.sync_trailer(&s);
+        if self.st.borrow().trailer.as_ref().is_some_and(|(id, _)| !self.player.selected(*id)) {
+            self.st.borrow_mut().trailer = None;
+        }
         if visible && app.get_fullscreen() && app.get_fs_mode() == 1 {
             self.sync_queue(&s);
         } else if self.st.borrow_mut().queue_snapshot.take().is_some() {
@@ -5015,95 +5004,35 @@ impl Ctx {
 
     fn play_trailer(self: &Rc<Self>, path: String) {
         let Some(net) = self.st.borrow().net.clone() else { return };
-        let api = net.api.clone();
         let player = self.player.clone();
         let request = player.select();
+        let mut pending = crate::stream::Pending::default();
+        let load = pending.begin();
+        self.st.borrow_mut().trailer = Some((request, pending));
         crate::net::background(move || {
-            let res = api.trailer(&path);
-            if !player.selected(request) { return; }
+            if !player.selected(request) || load.cancelled() { return; }
+            let res = net.api.trailer(&path, &load);
+            if !player.selected(request) || load.cancelled() { return; }
             let _ = slint::invoke_from_event_loop(move || {
-                with_ctx(|c| match res {
-                    _ if !c.player.selected(request) => (),
-                    Ok((title, tracks)) => {
-                        c.st.borrow_mut().trailer = Some(Trailer {
-                            ids: tracks.iter().map(|t| t.id.clone()).collect(),
-                            seeked: None,
-                            start: 0.0,
-                            seek_at: None,
-                            done: None,
-                            began: false,
-                        });
-                        c.player.send(Cmd::PlayList {
-                            source: Source::List { kind: ListKind::Tracks, id: format!("trailer:{path}"), title },
-                            tracks: tracks.into(),
-                            start: 0,
-                            selected: false,
-                            after: After::Wave(Source::Wave),
-                        });
-                        c.start();
+                with_ctx(|c| {
+                    if !c.player.selected(request) || !c.current_session(&net) { return; }
+                    c.st.borrow_mut().trailer = None;
+                    match res {
+                        Ok((title, tracks)) => {
+                            c.player.send(Cmd::PlayList {
+                                source: Source::List { kind: ListKind::Tracks, id: format!("trailer:{path}"), title },
+                                tracks: tracks.into(),
+                                start: 0,
+                                selected: false,
+                                after: After::Trailer,
+                            });
+                            c.start();
+                        }
+                        Err(e) => c.toast(format!("Трейлер недоступен: {e}")),
                     }
-                    Err(e) => c.toast(format!("Трейлер недоступен: {e}")),
                 })
             });
         });
-    }
-
-    /// Трейлер: перемотать на середину, через 12,5 с — следующий, после последнего — пауза.
-    fn sync_trailer(self: &Rc<Self>, s: &crate::player::Shared) {
-        let Some((ids, seeked, start, seek_at, done, began)) =
-            self.st.borrow().trailer.as_ref().map(|t| (t.ids.clone(), t.seeked.clone(), t.start, t.seek_at, t.done.clone(), t.began))
-        else {
-            return;
-        };
-        let Some(t) = &s.track else { return };
-        let Some(at) = ids.iter().position(|i| *i == t.id) else {
-            if began {
-                self.st.borrow_mut().trailer = None;
-            }
-            return;
-        };
-        if !began {
-            if let Some(tr) = self.st.borrow_mut().trailer.as_mut() {
-                tr.began = true;
-            }
-        }
-        // Позиция пошла — аудио загружено, перемотка дойдёт до плеера.
-        if s.loading || s.duration <= 0.0 || s.position <= 0.0 || done.as_deref() == Some(t.id.as_str()) {
-            return;
-        }
-        if seeked.as_deref() != Some(t.id.as_str()) {
-            let from = (s.duration * 0.33).min((s.duration - TRAILER_PART - 1.0).max(0.0));
-            self.player.send(Cmd::Seek(from));
-            if let Some(tr) = self.st.borrow_mut().trailer.as_mut() {
-                tr.seeked = Some(t.id.clone());
-                tr.start = from;
-                tr.seek_at = Some(Instant::now());
-            }
-            return;
-        }
-        // Перемотка не сработала (или ещё не дошла) — отсчёт от фактической позиции.
-        if s.position + 3.0 < start && seek_at.is_some_and(|a| a.elapsed() > Duration::from_millis(1500)) {
-            if let Some(tr) = self.st.borrow_mut().trailer.as_mut() {
-                tr.start = s.position;
-            }
-            return;
-        }
-        if s.position + 3.0 < start {
-            return;
-        }
-        if s.position >= start + TRAILER_PART {
-            if let Some(tr) = self.st.borrow_mut().trailer.as_mut() {
-                tr.done = Some(t.id.clone());
-            }
-            if at + 1 >= ids.len() {
-                self.st.borrow_mut().trailer = None;
-                if s.playing {
-                    self.player.send(Cmd::PlayPause);
-                }
-            } else {
-                self.player.send(Cmd::Next);
-            }
-        }
     }
 
 }
