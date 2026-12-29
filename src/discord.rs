@@ -54,27 +54,51 @@ struct Conn {
 }
 
 #[cfg(windows)]
-fn open_pipe(i: u32) -> Option<Pipe> {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(format!(r"\\.\pipe\discord-ipc-{i}"))
-        .ok()
+fn pipe_opener() -> impl FnMut(u32) -> Option<Pipe> {
+    |i| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(format!(r"\\.\pipe\discord-ipc-{i}"))
+            .ok()
+    }
 }
 
 /// Сокет лежит в XDG_RUNTIME_DIR, у Flatpak и Snap — в своих подпапках.
 #[cfg(unix)]
-fn open_pipe(i: u32) -> Option<Pipe> {
-    let dirs = ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"]
+fn pipe_opener() -> impl FnMut(u32) -> Option<Pipe> {
+    let roots = ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"]
         .into_iter()
         .filter_map(std::env::var_os)
-        .map(std::path::PathBuf::from);
-    dirs.chain([std::path::PathBuf::from("/tmp")])
-        .flat_map(|d| {
-            ["", "app/com.discordapp.Discord", "snap.discord"]
-                .map(|sub| d.join(sub).join(format!("discord-ipc-{i}")))
+        .map(std::path::PathBuf::from)
+        .chain(["/tmp".into()]);
+    unix_pipes(roots)
+}
+
+#[cfg(unix)]
+fn unix_pipes(
+    roots: impl IntoIterator<Item = std::path::PathBuf>,
+) -> impl FnMut(u32) -> Option<Pipe> {
+    let mut dirs = Vec::new();
+    for root in roots.into_iter().filter(|root| root.is_absolute()) {
+        for sub in ["", "app/com.discordapp.Discord", "snap.discord"] {
+            let dir = root.join(sub);
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    let mut pending = 0..0;
+    move |attempt| {
+        if attempt == 0 {
+            pending = 0..10 * dirs.len();
+        }
+        pending.find_map(|pos| {
+            let dir = &dirs[pos % dirs.len()];
+            let path = dir.join(format!("discord-ipc-{}", pos / dirs.len()));
+            mio::net::UnixStream::connect(path).ok().map(Pipe::from)
         })
-        .find_map(|p| Pipe::connect(p).ok())
+    }
 }
 
 fn now_ms() -> i64 {
@@ -199,7 +223,7 @@ impl std::fmt::Display for Failure {
 impl Conn {
     #[cfg(test)]
     fn connect(app_id: &str) -> Result<Conn, Failure> {
-        Self::connect_using(app_id, open_pipe, &Default::default())
+        Self::connect_using(app_id, pipe_opener(), &Default::default())
     }
 
     fn connect_using(
@@ -541,7 +565,7 @@ impl Discord {
         let control = d.control.clone();
         thread::Builder::new()
             .name("discord".into())
-            .spawn(move || control.run(&cfg.app_id, || player.state(), open_pipe))
+            .spawn(move || control.run(&cfg.app_id, || player.state(), pipe_opener()))
             .expect("discord thread");
         d
     }
@@ -1243,6 +1267,36 @@ mod tests {
         client.set_activity(&json!({"details":"test"})).unwrap();
         client.set_activity(&Value::Null).unwrap();
         peer.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn alternate_discord_directories_survive_a_stale_socket_and_reconnect() {
+        use std::os::unix::net::UnixListener;
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let base = temp.path();
+        let flatpak = base.join("app/com.discordapp.Discord");
+        let snap = base.join("snap.discord");
+        std::fs::create_dir_all(&flatpak).unwrap();
+        std::fs::create_dir_all(&snap).unwrap();
+        let paths = [
+            base.join("discord-ipc-0"),
+            flatpak.join("discord-ipc-0"),
+            snap.join("discord-ipc-0"),
+            base.join("discord-ipc-9"),
+        ];
+        let _listeners = paths.each_ref().map(|p| UnixListener::bind(p).unwrap());
+        let mut open = unix_pipes([base.to_owned(), base.to_owned()]);
+        for _ in 0..2 {
+            for (attempt, expected) in paths.iter().enumerate() {
+                let pipe = open(attempt as u32).unwrap();
+                assert_eq!(
+                    pipe.peer_addr().unwrap().as_pathname(),
+                    Some(expected.as_path())
+                );
+            }
+            assert!(open(4).is_none());
+        }
     }
 
     #[test]

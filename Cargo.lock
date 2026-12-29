@@ -3540,6 +3540,7 @@ dependencies = [
  "lewton",
  "md-5",
  "miniz_oxide 0.8.9",
+ "mio",
  "mpris-server",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
