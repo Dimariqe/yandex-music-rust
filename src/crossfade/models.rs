@@ -1,10 +1,14 @@
+mod download;
 mod tiles;
+
+use download::Job;
+use std::sync::{Arc, Weak};
 
 use ort::{session::Session, value::TensorRef};
 #[cfg(target_os = "macos")]
 use ort::value::Tensor;
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, io::{Read, Write}, path::PathBuf, sync::{Mutex, OnceLock, atomic::{AtomicBool, AtomicU64, Ordering}}, time::Duration};
+use std::{collections::HashMap, io::Read, path::PathBuf, sync::{Mutex, OnceLock, atomic::{AtomicBool, AtomicU64, Ordering}}, time::Duration};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -123,7 +127,10 @@ static READY: AtomicU64 = AtomicU64::new(0);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static STATUS: Mutex<String> = Mutex::new(String::new());
 
-pub(crate) fn ready() -> bool { ENABLED.load(Ordering::Acquire) && READY.load(Ordering::Acquire) == GENERATION.load(Ordering::Acquire) }
+pub(crate) fn ready() -> bool {
+    let generation = READY.load(Ordering::Acquire);
+    generation != 0 && ENABLED.load(Ordering::Acquire) && generation == GENERATION.load(Ordering::Acquire)
+}
 
 pub(crate) fn status() -> String { STATUS.lock().unwrap().clone() }
 
@@ -138,10 +145,15 @@ fn report(generation: u64, message: String) {
 }
 
 pub(crate) fn set_enabled(enabled: bool) {
-    if ENABLED.swap(enabled, Ordering::AcqRel) == enabled && (!enabled || ready()) { return; }
+    static REQUEST: Mutex<Weak<Job>> = Mutex::new(Weak::new());
+    let mut request = REQUEST.lock().unwrap();
+    if ENABLED.swap(enabled, Ordering::AcqRel) == enabled && (!enabled || ready() || request.strong_count() > 0) {
+        return;
+    }
     let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     READY.store(0, Ordering::Release);
     if !enabled {
+        if let Some(job) = std::mem::take(&mut *request).upgrade() { job.cancel(); }
         STATUS.lock().unwrap().clear();
         std::thread::spawn(|| {
             let mut sessions = sessions().lock().unwrap();
@@ -149,16 +161,20 @@ pub(crate) fn set_enabled(enabled: bool) {
         });
         return;
     }
+    let job = Arc::new(Job::default());
+    *request = Arc::downgrade(&job);
+    drop(request);
     report(generation, "Подготовка моделей…".into());
     std::thread::spawn(move || {
         static PREPARING: Mutex<()> = Mutex::new(());
         let result = {
             let _guard = PREPARING.lock().unwrap();
-            active(generation).and_then(|_| prepare(generation))
+            active(generation).and_then(|_| prepare(generation, &job))
         };
         match result {
             Ok(()) if active(generation).is_ok() => {
                 READY.store(generation, Ordering::Release);
+                drop(job);
                 if hybrid_ready(){report(generation, "Готово".into());}
                 while active(generation).is_ok() {
                     std::thread::sleep(Duration::from_secs(10));
@@ -236,43 +252,27 @@ fn valid_file(path: &std::path::Path, model: &Model) -> bool {
         .is_ok_and(|n| n == model.size as u64 && format!("{:x}", digest.finalize()) == model.sha)
 }
 
-fn path(model: &Model, generation: u64, completed: usize) -> Result<PathBuf> {
+fn path(model: &Model, generation: u64, completed: usize, job: &Job) -> Result<PathBuf> {
     active(generation)?;
     let root = model_dir();
     let path = root.join(model.name);
     if valid_file(&path, model) { return Ok(path); }
     std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
-    let client = reqwest::blocking::Client::builder().user_agent("music-rust")
+    active(generation)?;
+    let client = reqwest::Client::builder().user_agent("music-rust")
         .connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(180))
         .build().map_err(|error| error.to_string())?;
-    let mut response = client.get(model.url).send().and_then(|response| response.error_for_status()).map_err(|error| error.to_string())?;
-    let mut file = tempfile::NamedTempFile::new_in(&root).map_err(|error| error.to_string())?;
-    let mut digest = Sha256::new();
-    let mut received = 0;
     let total = MODELS.iter().map(|m| m.size).sum::<usize>();
     let mut progress = None;
-    let mut chunk = [0; 65536];
-    loop {
-        active(generation)?;
-        let count = response.read(&mut chunk).map_err(|error| error.to_string())?;
-        if count == 0 { break; }
-        received += count;
-        if received > model.size { return Err("Превышен размер модели".into()); }
-        file.write_all(&chunk[..count]).map_err(|e| e.to_string())?;
-        digest.update(&chunk[..count]);
+    job.receive(client.get(model.url), model, &path, |received| {
         let percent = 100 * (completed + received) / total;
         if progress != Some(percent) {
             progress = Some(percent);
             let mb = total.div_ceil(1_000_000);
             report(generation, format!("Загрузка моделей: {percent}% · {mb} МБ"));
         }
-    }
-    if received != model.size || format!("{:x}", digest.finalize()) != model.sha {
-        return Err(format!("Контрольная сумма модели {} не совпала", model.name));
-    }
+    })?;
     active(generation)?;
-    file.as_file().sync_all().map_err(|error| error.to_string())?;
-    file.persist(&path).map_err(|error| error.to_string())?;
     Ok(path)
 }
 
@@ -351,6 +351,7 @@ fn recent_cpu_win(file: &std::path::Path, now: std::time::SystemTime) -> bool {
 
 #[cfg(target_os = "macos")]
 fn remember_cpu_win(file: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
     let mut record = tempfile::NamedTempFile::new_in(file.parent().unwrap())?;
     record.write_all(b"cpu")?;
     record.persist(file)?;
@@ -497,13 +498,13 @@ fn environment() -> Result<&'static ort::environment::Environment> {
         .map_err(Clone::clone)
 }
 
-fn prepare(generation: u64) -> Result<()> {
+fn prepare(generation: u64, job: &Job) -> Result<()> {
     let environment = environment()?;
     let mut completed = 0;
     for model in MODELS {
         active(generation)?;
         if model.name==BANK.name{
-            let file=path(model,generation,completed)?;
+            let file=path(model,generation,completed,job)?;
             let bytes=std::fs::read(file).map_err(|e|e.to_string())?;
             if !verify(&bytes,model){return Err("Неверный банк частот".into());}
             FILTERS.get_or_init(||bytes.as_chunks::<512>().0.iter().map(|row|{
@@ -513,11 +514,11 @@ fn prepare(generation: u64) -> Result<()> {
                 }).collect()
             }).collect());
         } else if [VOCALS.name, BASS.name, DRUMS.name, OTHER.name].contains(&model.name) {
-            path(model, generation, completed)?;
+            path(model, generation, completed, job)?;
         }else if !sessions().lock().unwrap().contains_key(model.name) {
             #[cfg(test)]
             let started = std::time::Instant::now();
-            let load=path(model,generation,completed).and_then(|path|{
+            let load=path(model,generation,completed,job).and_then(|path|{
                 report(generation,"Подготовка моделей…".into());
                 load_session(environment,&path,model,generation,model.name == TRACKER.name,2)
             });
@@ -715,7 +716,7 @@ mod tests {
             let accelerated = sessions().lock().unwrap()[TRACKER.name].fallback.is_some();
             assert!(!accelerated);
             let generation=GENERATION.load(Ordering::Acquire);
-            let file=path(&TRACKER,generation,0).unwrap();
+            let file=path(&TRACKER,generation,0,&Job::default()).unwrap();
             let candidate=load_session(environment().unwrap(),&file,&TRACKER,generation,false,2).unwrap();
             let accelerated=candidate.fallback.is_some();
             if accelerated { sessions().lock().unwrap().insert(TRACKER.name,candidate); }

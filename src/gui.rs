@@ -2670,6 +2670,7 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
     }
     let result = slint::run_event_loop_until_quit();
     ctx.player.shutdown();
+    crate::crossfade::models::set_enabled(false);
     ctx.discord.set_enabled(false);
     ctx.st.borrow().transfers.stop();
     if ctx.volume_save.running() || ctx.eq_save.running() {
