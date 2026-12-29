@@ -287,6 +287,7 @@ pub struct Session {
     window: HWND,
     controls: Option<Controls>,
     retry: Option<Instant>,
+    retry_keys: Option<Instant>,
 }
 
 impl Session {
@@ -296,9 +297,15 @@ impl Session {
             window: HWND(window),
             controls: None,
             retry: None,
+            retry_keys: None,
         };
         session.connect();
         session
+    }
+
+    fn sync_keys(&mut self) {
+        self.retry_keys = (!crate::tray::fallback_media_keys(self.controls.is_none()))
+            .then(|| Instant::now() + Duration::from_secs(5));
     }
 
     fn fallback(&mut self, error: windows::core::Error) {
@@ -308,18 +315,18 @@ impl Session {
                 "Системные медиаклавиши недоступны ({:?}). Используем управление окна",
                 error.code()
             ));
-            crate::tray::fallback_media_keys(true);
         }
+        self.sync_keys();
         self.retry = Some(Instant::now() + Duration::from_secs(60));
     }
 
     fn connect(&mut self) {
         match Controls::open(self.window, &self.player) {
             Ok(controls) => {
-                if self.retry.take().is_some() {
-                    crate::tray::fallback_media_keys(false);
-                }
                 self.controls = Some(controls);
+                if self.retry.take().is_some() {
+                    self.sync_keys();
+                }
             }
             Err(error) => self.fallback(error),
         }
@@ -329,6 +336,8 @@ impl Session {
         let now = Instant::now();
         if state.track.is_some() && self.retry.is_some_and(|due| now >= due) {
             self.connect();
+        } else if self.retry_keys.is_some_and(|due| now >= due) {
+            self.sync_keys();
         }
         if let Some(controls) = &mut self.controls {
             if let Err(error) = controls.update(state, now) {
