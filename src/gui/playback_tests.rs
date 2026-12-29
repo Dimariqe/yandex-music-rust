@@ -783,6 +783,27 @@ fn view_track(id: usize) -> Track {
 }
 
 #[test]
+fn audio_settings_notify_playback_only_when_changed() {
+    let (ctx, ui, _, commands) = test_view(Api::new(""));
+    let app = ui.global::<App>();
+    let quality = ctx.st.borrow().cfg.quality as i32;
+    let seconds = ctx.st.borrow().cfg.crossfade_seconds as i32;
+    for _ in 0..5 {
+        app.invoke_set_crossfade_seconds(seconds);
+        app.invoke_set_quality(quality);
+    }
+    assert!(commands().is_empty() && !ctx.eq_save.running());
+    for _ in 0..5 {
+        app.invoke_set_quality((quality + 1) % 3);
+    }
+    assert!(matches!(commands().as_slice(), [Cmd::StreamQualityChanged]));
+    assert_eq!(app.get_quality(), (quality + 1) % 3);
+    app.invoke_set_quality(quality);
+    assert!(matches!(commands().as_slice(), [Cmd::StreamQualityChanged]));
+    ctx.eq_save.stop();
+}
+
+#[test]
 fn unchanged_equalizer_controls_keep_the_preset_and_skip_writes() {
     let (ctx, ui, _, _) = test_view(Api::new(""));
     let app = ui.global::<App>();

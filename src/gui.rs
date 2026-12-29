@@ -5243,14 +5243,23 @@ fn music_dir(cfg: &Config) -> std::path::PathBuf {
 
 /// Колбэки новых экранов: поиск, исполнитель, полноэкранный плеер, меню, настройки звука.
 fn register_extra(app: &App) {
-    app.on_set_crossfade_seconds(|seconds| with_ctx(|ctx| {
-        let mut st = ctx.st.borrow_mut();
-        let seconds = seconds.clamp(1, 24) as u8;
-        st.cfg.crossfade_seconds = seconds;
-        ctx.ui().global::<App>().set_crossfade_seconds(i32::from(seconds));
-        if st.cfg.crossfade { ctx.player.send(Cmd::Crossfade(seconds)); }
-        st.cfg.save();
-    }));
+    app.on_set_crossfade_seconds(|seconds| {
+        with_ctx(|ctx| {
+            let mut st = ctx.st.borrow_mut();
+            let seconds = seconds.clamp(1, 24) as u8;
+            if seconds == st.cfg.crossfade_seconds {
+                return;
+            }
+            st.cfg.crossfade_seconds = seconds;
+            ctx.ui()
+                .global::<App>()
+                .set_crossfade_seconds(i32::from(seconds));
+            if st.cfg.crossfade {
+                ctx.player.send(Cmd::Crossfade(seconds));
+            }
+            st.cfg.save();
+        })
+    });
     app.on_quick_toggle(|| with_ctx(|c| c.quick_toggle()));
     app.on_quick_edited(|text| with_ctx(|c| c.quick_edited(&text)));
     app.on_quick_pick(|i, next| with_ctx(|c| c.quick_pick(i, next)));
@@ -5538,6 +5547,7 @@ fn register_extra(app: &App) {
             }
             c.st.borrow_mut().cfg.quality = next;
             c.apply_eq();
+            c.player.send(Cmd::StreamQualityChanged);
         })
     });
     app.on_eq_toggle(|| {

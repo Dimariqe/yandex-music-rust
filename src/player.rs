@@ -217,6 +217,7 @@ pub enum Cmd {
     Repeat(Repeat),
     CycleRepeat,
     Crossfade(u8),
+    StreamQualityChanged,
     AdvancedAutomix,
     Shuffle(bool),
     ToggleShuffle,
@@ -1594,12 +1595,7 @@ impl Engine {
         }
         self.tail_indices=VecDeque::new();
         self.appended = VecDeque::new();
-        self.prefetch = None;
-        self.prefetching = None;
-        self.horizon=None;
-        self.prefetch_ticket.cancel();
-        self.prefetch_revision += 1;
-        self.prefetch_failure = None;
+        self.clear_preparation();
         self.invalidate_wave();
     }
 
@@ -2282,8 +2278,13 @@ impl Engine {
                     self.cancel_overlap(OverlapExit::Resume);
                 }
             }
+            Cmd::StreamQualityChanged => self.stream_quality_changed(),
             Cmd::Crossfade(seconds) => {
-                self.crossfade_seconds = seconds.min(24);
+                let seconds = seconds.min(24);
+                if seconds != 0 && seconds == self.crossfade_seconds {
+                    return;
+                }
+                self.crossfade_seconds = seconds;
                 self.mix_probe = None;
                 if seconds == 0 {
                     self.horizon = None;
@@ -2334,12 +2335,7 @@ impl Engine {
             }
             Cmd::CatalogUpdated => {
                 if self.loaded && self.overlap.is_none() {
-                    self.prefetch = None;
-                    self.prefetching = None;
-                    self.horizon=None;
-                    self.prefetch_ticket.cancel();
-                    self.prefetch_revision += 1;
-                    self.mix_probe = None;
+                    self.clear_preparation();
                 }
             }
             Cmd::AllowExplicit(allow) => self.set_allow_explicit(allow),
@@ -2804,15 +2800,34 @@ impl Engine {
         }
     }
 
-    fn reset_replacements(&mut self, skip_current: bool) {
-        self.cancel_overlap(if skip_current { OverlapExit::Discard } else { OverlapExit::Resume });
+    fn clear_preparation(&mut self) {
         self.mix_probe = None;
+        self.prefetch_ticket.cancel();
+        self.prefetch_revision = self.prefetch_revision.wrapping_add(1);
         self.prefetch = None;
         self.prefetching = None;
-        self.horizon=None;
-        self.prefetch_ticket.cancel();
-        self.prefetch_revision += 1;
+        self.horizon = None;
         self.prefetch_failure = None;
+        self.horizon_retry = None;
+    }
+
+    fn stream_quality_changed(&mut self) {
+        let remote = |track: &Track| track.local.is_none() && !track.catalog_only;
+        if self.overlap.is_none()
+            && self.loaded
+            && self.prefetch_target().is_some_and(remote)
+            && (self.repeat != Repeat::One || self.trailer_list())
+        {
+            self.clear_preparation();
+        } else if self.queue.get(1).is_some_and(remote) {
+            self.horizon = None;
+            self.horizon_retry = None;
+        }
+    }
+
+    fn reset_replacements(&mut self, skip_current: bool) {
+        self.cancel_overlap(if skip_current { OverlapExit::Discard } else { OverlapExit::Resume });
+        self.clear_preparation();
         if skip_current { return; }
         if !self.loaded && self.current.is_some() {
             self.gen += 1;

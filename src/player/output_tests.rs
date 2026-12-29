@@ -491,6 +491,98 @@ fn changing_the_next_track_discards_the_armed_stream() {
 }
 
 #[test]
+fn stream_quality_changes_cancel_future_audio_without_disturbing_the_playing_track() {
+    let mut e = paused_mixer();
+    let next = tests::test_song(2);
+    e.queue.push_back(next.clone());
+    e.prefetching = Some(next.id.clone());
+    let original = e.current_buf.clone().unwrap();
+    let pending = e.prefetch_ticket.begin();
+    let revision = e.prefetch_revision;
+    e.cmd(Cmd::StreamQualityChanged);
+    assert!(pending.cancelled() && e.prefetching.is_none());
+    e.prefetching = Some(next.id.clone());
+    e.handle(Msg::Prefetch {
+        id: next.id.clone(),
+        revision,
+        res: Ok(short_audio(8192)),
+    });
+    assert!(e.prefetch.is_none() && e.prefetching.is_some());
+    e.handle(Msg::Prefetch {
+        id: next.id,
+        revision: e.prefetch_revision,
+        res: Ok(short_audio(-8192)),
+    });
+    assert!(e.prefetch.is_some());
+    e.cmd(Cmd::StreamQualityChanged);
+    assert!(e.prefetch.is_none());
+    assert!(e.paused && e.loaded && Arc::ptr_eq(&original, e.current_buf.as_ref().unwrap()));
+    assert_eq!(e.pos(), 1.25);
+}
+
+#[test]
+fn stream_quality_changes_preserve_local_tracks_and_pending_playback() {
+    let mut e = tests::test_engine();
+    e.current = Some(tests::test_song(1));
+    e.prefetching = Some("1".into());
+    e.queue.push_back(tests::test_song(2));
+    let active = e.prefetch_ticket.begin();
+    e.cmd(Cmd::StreamQualityChanged);
+    assert!(!active.cancelled());
+    assert_eq!(e.prefetching.as_deref(), Some("1"));
+    e.loaded = true;
+    e.prefetching = None;
+    let local = Track::on_device("abc.wav".into(), "title".into(), "artist".into());
+    e.prefetch = Some((local.id.clone(), short_audio(8192)));
+    e.horizon = Some(Horizon {
+        next: local.id.clone(),
+        after: "2".into(),
+        revision: e.prefetch_revision,
+        audio: mpsc::channel().1,
+        loaded: Some(short_audio(8192)),
+        following: Default::default(),
+        _request: Pending::default(),
+    });
+    e.queue.push_front(local);
+    e.cmd(Cmd::StreamQualityChanged);
+    assert!(e.prefetch.is_some() && e.horizon.is_none());
+}
+
+#[test]
+fn stream_quality_changes_keep_the_next_stream_connected_once_armed() {
+    let (mut e, mut mix) = short_playlist(false);
+    assert!(e.joining());
+    e.cmd(Cmd::StreamQualityChanged);
+    assert!(e.joining());
+    e.cmd(Cmd::Next);
+    assert_eq!(e.current.as_ref().unwrap().id, "2");
+    let samples: Vec<_> = mix.by_ref().take(4800).collect();
+    assert_eq!(samples.len(), 4800);
+    assert!(samples[512..].iter().all(|s| *s < -0.22));
+}
+
+#[test]
+fn unchanged_mix_duration_keeps_the_planner_running() {
+    let mut e = tests::test_engine();
+    e.cmd(Cmd::Crossfade(6));
+    let (sender, receiver) = mpsc::channel();
+    e.mix_probe = Some(MixProbe {
+        gen: e.gen,
+        next: "2".into(),
+        seconds: 6,
+        advanced: true,
+        clock: Arc::default(),
+        started: Instant::now(),
+        pending: Some(receiver),
+        prepared: None,
+    });
+    e.cmd(Cmd::Crossfade(6));
+    assert!(sender.send(None).is_ok());
+    e.cmd(Cmd::Crossfade(12));
+    assert!(sender.send(None).is_err());
+}
+
+#[test]
 fn user_skip_releases_the_next_stream_even_before_track_end() {
     let (mut e, mut mix) = short_playlist(false);
     assert!(e.joining());
@@ -944,6 +1036,17 @@ fn active_render() -> Engine {
         rendered: true,
     });
     engine
+}
+
+#[test]
+fn stream_quality_changes_keep_the_active_studio_render_at_its_audible_position() {
+    let mut e = active_render();
+    e.cmd(Cmd::StreamQualityChanged);
+    assert!(e.overlap.as_ref().is_some_and(|o| o.rendered));
+    assert_eq!(e.pos(), 2.75);
+    assert_eq!(e.sh().mix_transition, "mix");
+    assert!(e.loaded && !e.paused);
+    assert!(e.sh().error.is_none());
 }
 
 #[test]
