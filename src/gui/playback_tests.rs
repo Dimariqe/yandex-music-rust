@@ -956,6 +956,205 @@ fn normal_and_quick_search_release_the_socket_only_after_both_leave_the_query() 
 }
 
 #[test]
+fn landing_artist_tabs_keep_independent_selections_and_grid_history() {
+    use crate::landing::{BlockDef, LBlock as DataBlock, LCard, Skeleton, Tab};
+    let (ctx, ui, net, _) = test_view(Api::local("127.0.0.1:1".parse().unwrap()));
+    let app = ui.global::<App>();
+    landing_ui::register(&app);
+    let tabs = ["a", "b"]
+        .into_iter()
+        .map(|name| {
+            let artists = (1..=2)
+                .map(|k| {
+                    let title = format!("{name}{k}");
+                    let card = LCard {
+                        title: title.clone(),
+                        target: format!("artist:{title}"),
+                        covers: vec![format!("avatars.mds.yandex.net/test/{title}/%%")],
+                        ..Default::default()
+                    };
+                    (title, None, vec![card])
+                })
+                .collect();
+            net.seed(
+                &format!("lblock:IN_STYLE|/{name}"),
+                Some(Ok(Data::Block(DataBlock {
+                    tabs: artists,
+                    ..Default::default()
+                }))),
+            );
+            Tab {
+                title: name.into(),
+                subtitle: String::new(),
+                covers: vec![],
+                blocks: vec![BlockDef {
+                    id: "same".into(),
+                    kind: "IN_STYLE".into(),
+                    title: name.into(),
+                    desc: String::new(),
+                    uri: Some(format!("/{name}")),
+                    more: true,
+                }],
+            }
+        })
+        .collect();
+    net.seed(
+        "skeleton:main",
+        Some(Ok(Data::Skeleton(Skeleton {
+            tabs,
+            ..Default::default()
+        }))),
+    );
+    let title = || {
+        app.get_landing_blocks()
+            .row_data(1)
+            .unwrap()
+            .cards
+            .row_data(0)
+            .unwrap()
+            .title
+    };
+    let grid = || ctx.st.borrow().grid[0].1[0].title.clone();
+    ctx.navigate(Page::Trends, None, true);
+    assert_eq!(title(), "a1");
+    app.invoke_landing_subtab(1, 1);
+    assert_eq!(title(), "a2");
+    let previous = app.get_landing_blocks().row_data(1).unwrap().revision;
+    app.invoke_landing_more(1);
+    assert_eq!(grid(), "a2");
+    ctx.navigate(Page::Trends, None, true);
+    app.invoke_landing_select_tab(1);
+    assert_eq!(title(), "b1");
+    app.invoke_visible_landing(1, previous, 0, 1);
+    ctx.images.paint_pending();
+    let row = || app.get_landing_blocks().row_data(1).unwrap();
+    assert_eq!(row().cards.row_data(0).unwrap().cover.size().width, 0);
+    app.invoke_visible_landing(1, row().revision, 0, 1);
+    ctx.images.paint_pending();
+    assert_eq!(row().cards.row_data(0).unwrap().cover.size().width, 1);
+    app.invoke_landing_more(1);
+    assert_eq!(grid(), "b1");
+    ctx.go_back();
+    ctx.go_back();
+    assert_eq!(grid(), "a2");
+    ctx.go_forward();
+    ctx.go_forward();
+    assert_eq!(grid(), "b1");
+}
+
+#[test]
+fn landing_carousel_releases_skipped_covers_and_keeps_artist_and_album_images_together() {
+    use crate::landing::{BlockDef, LBlock as DataBlock, LCard, Skeleton};
+    let (ctx, ui, net, _) = test_view(Api::local("127.0.0.1:1".parse().unwrap()));
+    let app = ui.global::<App>();
+    landing_ui::register(&app);
+    let mut head = Vec::new();
+    for (i, kind) in [
+        "RECOMMENDED_PLAYLISTS",
+        "NEW_RELEASES",
+        "CHART_ALBUMS",
+        "PERSONAL_ARTISTS",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        head.push(BlockDef {
+            id: format!("b{i}"),
+            kind: kind.into(),
+            title: format!("Блок {i}"),
+            desc: String::new(),
+            uri: Some(format!("/art{i}")),
+            more: false,
+        });
+        let cards = (0..27)
+            .map(|id| LCard {
+                title: format!("Карточка {i} - {id}"),
+                target: format!("album:{i}{id}"),
+                covers: vec![
+                    format!("avatars.mds.yandex.net/test/b{i}/card{id}/%%"),
+                    format!("avatars.mds.yandex.net/test/b{i}/second{id}/%%"),
+                ],
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let block = DataBlock {
+            cards,
+            ..Default::default()
+        };
+        net.seed(
+            &format!("lblock:{kind}|/art{i}"),
+            Some(Ok(Data::Block(block))),
+        );
+    }
+    net.seed(
+        "skeleton:main",
+        Some(Ok(Data::Skeleton(Skeleton {
+            head,
+            ..Default::default()
+        }))),
+    );
+    app.set_motion(false);
+    app.set_windows(true);
+    ui.window().set_size(slint::LogicalSize::new(1170., 756.));
+    ctx.navigate(Page::Trends, None, true);
+    ui.show().unwrap();
+    let position = slint::LogicalPosition::new(1108., 119.);
+    let frame = || {
+        for _ in 0..4 {
+            view_time(22);
+            ui.window()
+                .dispatch_event(WindowEvent::PointerMoved { position });
+            slint::platform::update_timers_and_animations();
+        }
+    };
+    let painted = |i, k| {
+        let c = app
+            .get_landing_blocks()
+            .row_data(i)
+            .unwrap()
+            .cards
+            .row_data(k)
+            .unwrap();
+        (c.cover.size().width > 0, c.cover2.size().width > 0)
+    };
+    frame();
+    ctx.images.paint_pending();
+    assert_eq!(painted(0, 0), (true, false));
+    assert_eq!(painted(0, 15), (false, false));
+    assert_eq!(painted(1, 0), (true, true));
+    assert_eq!(painted(1, 20), (false, false));
+    assert_eq!(painted(3, 0), (false, false));
+    for _ in 0..8 {
+        frame();
+        ui.window().dispatch_event(WindowEvent::PointerPressed {
+            position,
+            button: PointerEventButton::Left,
+        });
+        view_time(44);
+        ui.window().dispatch_event(WindowEvent::PointerReleased {
+            position,
+            button: PointerEventButton::Left,
+        });
+        view_time(360);
+    }
+    frame();
+    ctx.images.paint_pending();
+    assert_eq!(painted(0, 0), (false, false));
+    assert_eq!(painted(0, 26), (true, false));
+    ui.window().dispatch_event(WindowEvent::PointerScrolled {
+        position,
+        delta_x: 0.,
+        delta_y: -2500.,
+    });
+    view_time(300);
+    frame();
+    ctx.images.paint_pending();
+    assert_eq!(painted(0, 26), (false, false));
+    assert_eq!(painted(3, 0), (true, false));
+    ui.hide().unwrap();
+}
+
+#[test]
 fn visible_feed_covers_follow_scrolling_and_clear_when_the_page_changes() {
     use crate::landing::{LBlock as DataBlock, LCard};
     let (ctx, ui, net, _) = test_view(Api::local("127.0.0.1:1".parse().unwrap()));

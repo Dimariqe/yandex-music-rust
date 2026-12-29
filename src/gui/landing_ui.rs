@@ -14,7 +14,7 @@ struct LandingState {
     defs: Vec<BlockDef>,
     shown: Vec<Option<Arc<Data>>>,
     /// Карточки и треки, которые сейчас на экране, — по ним открываются клики.
-    cards: Vec<Vec<Card2>>,
+    cards: Vec<CardSelection>,
     windows: Vec<Rc<ImageWindow>>,
     revision: i32,
     /// Выбранная вкладка внутри блока («топ / по жанру»), по id блока.
@@ -31,7 +31,25 @@ thread_local! {
     static LS: RefCell<LandingState> = RefCell::new(LandingState::default());
 }
 
+#[derive(Clone, Default)]
+struct CardSelection {
+    tab: usize,
+    indices: Vec<usize>,
+}
+
+impl CardSelection {
+    fn source<'a>(&self, block: &'a Block) -> &'a [Card2] {
+        block.tabs.get(self.tab).map_or(&block.cards, |entry| &entry.2)
+    }
+}
+
 impl LandingState {
+    fn card(&self, block: usize, index: usize) -> Option<&Card2> {
+        let Data::Block(data) = self.shown.get(block)?.as_deref()? else { return None };
+        let selection = self.cards.get(block)?;
+        selection.source(data).get(*selection.indices.get(index)?)
+    }
+
     fn tracks(&self, block: Option<usize>) -> &[Track] {
         let data = match block {
             Some(i) => self.shown.get(i).and_then(Option::as_deref),
@@ -52,35 +70,41 @@ impl Ctx {
         ModelRc::from(Rc::new(VecModel::from(items)))
     }
 
-    fn set_artwork_range<T: Clone + 'static>(
+    fn set_artwork_range<T: Clone + 'static, const N: usize>(
         &self,
         view: &Rc<ImageWindow>,
         rows: ModelRc<T>,
         range: (i32, i32),
-        source: impl Fn(usize) -> Option<(String, u32)>,
-        image: fn(&mut T) -> &mut Image,
+        source: impl Fn(usize) -> [Option<(String, u32)>; N],
+        images: fn(&mut T) -> [&mut Image; N],
     ) {
         let Some((old, new)) = view.update(range.0, range.1, rows.row_count()) else { return };
         if !old.is_empty() {
             self.images.prune();
             for index in old.clone().filter(|i| !new.contains(i)) {
                 if let Some(mut item) = rows.row_data(index) {
-                    if image(&mut item).size().width > 0 {
-                        *image(&mut item) = Image::default();
-                        rows.set_row_data(index, item);
+                    let mut changed = false;
+                    for image in images(&mut item) {
+                        if image.size().width > 0 {
+                            *image = Image::default();
+                            changed = true;
+                        }
                     }
+                    if changed { rows.set_row_data(index, item); }
                 }
             }
         }
         for index in new.filter(|i| !old.contains(i)) {
-            let Some((url, px)) = source(index) else { continue };
-            let model = rows.clone();
-            self.images.visible(view, index, &url, px, move |img| {
-                if let Some(mut item) = model.row_data(index) {
-                    *image(&mut item) = img.clone();
-                    model.set_row_data(index, item);
-                }
-            });
+            for (slot, job) in source(index).into_iter().enumerate() {
+                let Some((url, px)) = job else { continue };
+                let model = rows.clone();
+                self.images.visible(view, index, &url, px, move |img| {
+                    if let Some(mut item) = model.row_data(index) {
+                        *images(&mut item)[slot] = img.clone();
+                        model.set_row_data(index, item);
+                    }
+                });
+            }
         }
     }
 
@@ -91,24 +115,46 @@ impl Ctx {
             if row.revision != revision || !row.ready { return None; }
             Some((l.windows.get(block)?.clone(), row))
         }) else { return };
-        if row.kind == "CONCERTS_GRID" {
-            let px = (265.0 * self.ui().window().scale_factor()).round() as u32;
-            let source = |i| LS.with(|l| {
-                let l = l.borrow();
-                let card: &Card2 = l.cards.get(block)?.get(i)?;
-                let uri = card.covers.first().filter(|s| !s.is_empty())?;
-                Some((crate::api::pic(uri, afisha_size(px)), px))
-            });
-            self.set_artwork_range(&view, row.cards, (first, last), source, |c| &mut c.cover);
-        } else {
+        if matches!(row.kind.as_str(), "CHART_TRACKS" | "SMART_OPEN_PLAYLIST" | "OPEN_PLAYLIST" | "NON_MUSIC_OPEN_PLAYLIST") {
             let px = self.size_for(40.0);
-            let source = |i| track_artwork(Some(block), i, px);
+            let source = |i| [track_artwork(Some(block), i, px)];
             if row.kind == "CHART_TRACKS" {
-                self.set_artwork_range(&view, row.chart, (first, last), source, |c| &mut c.item.cover);
+                self.set_artwork_range(&view, row.chart, (first, last), source, |c| [&mut c.item.cover]);
             } else {
-                self.set_artwork_range(&view, row.tracks, (first, last), source, |t| &mut t.cover);
+                self.set_artwork_range(&view, row.tracks, (first, last), source, |t| [&mut t.cover]);
             }
+            return;
         }
+        let kind = row.kind.as_str();
+        let concert = kind.starts_with("CONCERTS") || kind == "VIEWED_CONCERTS";
+        let release = matches!(kind, "NEW_RELEASES" | "EDITORIAL_NEW_RELEASES");
+        let sizes = match kind {
+            "LIKES_AND_HISTORY" => [58.0, 48.0, 48.0],
+            "ALBUM_PROMO" => [80.0, 321.0, 0.0],
+            "SIMPLE_ALBUM_PROMO" => [64.0, 0.0, 0.0],
+            "NEW_RELEASES" | "EDITORIAL_NEW_RELEASES" => [64.0, 282.0, 0.0],
+            "SETS_BY_WAVES" | "WAVES" => [321.0, 0.0, 0.0],
+            "CONCERTS_BIG" => [333.0, 0.0, 0.0],
+            "CONCERTS_PERSONAL" | "CONCERTS_TOP" | "VIEWED_CONCERTS" | "CONCERTS_GRID" => [265.0, 0.0, 0.0],
+            "DONATIONS" => [156.0, 0.0, 0.0],
+            "MIXES_MUSIC" | "MIXES_GRID" => [115.0, 99.0, 0.0],
+            "EDITORIAL_PROMOTIONS" => [356.0, 0.0, 0.0],
+            "CONTINUE_LISTEN" => [58.0, 0.0, 0.0],
+            "IN_STYLE" => [186.0, 0.0, 0.0],
+            _ => [191.0, 0.0, 0.0],
+        }.map(|css| if css > 0.0 { self.size_for(css) } else { 0 });
+        let source = |i: usize| LS.with(|l| {
+            let l = l.borrow();
+            let Some(card) = l.card(block, i) else { return Default::default() };
+            std::array::from_fn(|slot| {
+                let px = sizes[slot];
+                if px == 0 { return None; }
+                let index = if release && slot < 2 { 1 - slot } else { slot };
+                let uri = card.covers.get(index).filter(|s| !s.is_empty())?;
+                Some((crate::api::pic(uri, if concert { afisha_size(px) } else { px }), px))
+            })
+        });
+        self.set_artwork_range(&view, row.cards, (first, last), source, |c| [&mut c.cover, &mut c.cover2, &mut c.cover3]);
     }
 
     fn visible_chart(&self, first: i32, last: i32) {
@@ -118,7 +164,7 @@ impl Ctx {
         let view = LS.with(|l| l.borrow().chart_window.clone());
         let px = self.size_for(40.0);
         self.set_artwork_range(&view, app.get_chart_rows(), (first, last),
-            |i| track_artwork(None, i, px), |c| &mut c.item.cover);
+            |i| [track_artwork(None, i, px)], |c| [&mut c.item.cover]);
     }
 
     fn release_block_images(&self, block: &LBlock) {
@@ -192,6 +238,10 @@ fn city_options(cities: &[String], query: &str) -> ModelRc<SharedString> {
 }
 
 impl Ctx {
+    fn selector_key(def: &BlockDef) -> String {
+        format!("{}:{}:{}:{}", def.kind, def.id.len(), def.id, def.uri.as_deref().unwrap_or_default())
+    }
+
     fn landing_key(def: &BlockDef) -> Option<String> {
         let kind = if def.kind == "CONCERTS_GRID" { "CONCERTS_BIG" } else { &def.kind };
         def.uri.as_ref().map(|u| format!("lblock:{kind}|{u}"))
@@ -351,7 +401,7 @@ impl Ctx {
                 l.page = Some(page);
                 l.skeleton = sk_data.clone();
                 l.shown = vec![None; defs.len()];
-                l.cards = vec![Vec::new(); defs.len()];
+                l.cards = vec![CardSelection::default(); defs.len()];
                 l.windows = (0..defs.len()).map(|_| Rc::default()).collect();
                 l.defs = defs.clone();
                 l.model = Some(model);
@@ -404,7 +454,7 @@ impl Ctx {
         let empty = || {
             LS.with(|l| {
                 let mut l = l.borrow_mut();
-                l.cards[i] = Vec::new();
+                l.cards[i] = CardSelection::default();
             });
             LBlock::default()
         };
@@ -413,45 +463,46 @@ impl Ctx {
             return;
         };
         let mut kind = view_kind(&def.kind).to_string();
-        let mut cards: Vec<Card2> = b.cards.clone();
+        let tab = if b.tabs.is_empty() {
+            0
+        } else {
+            LS.with(|l| l.borrow().sub.get(&Self::selector_key(def)).copied()).unwrap_or(0).min(b.tabs.len() - 1)
+        };
+        let mut selection = CardSelection { tab, indices: Vec::new() };
+        let source = selection.source(b);
         if matches!(def.kind.as_str(), "CONCERTS_BIG" | "CONCERTS_GRID") {
             let app = self.ui();
             let app = app.global::<App>();
             let (selected, options) = LS.with(|l| {
                 let mut l = l.borrow_mut();
-                let mut cities: Vec<String> = cards.iter().map(|card| card.sub2.clone()).filter(|city| !city.is_empty()).collect();
+                let mut cities: Vec<&str> = source.iter().map(|card| card.sub2.as_str()).filter(|city| !city.is_empty()).collect();
                 cities.sort_unstable();
                 cities.dedup();
                 let options = if l.concert_cities != cities {
-                    if !cities.contains(&l.concert_city) { l.concert_city.clear(); }
-                    l.concert_cities = cities;
+                    if !cities.contains(&l.concert_city.as_str()) { l.concert_city.clear(); }
+                    l.concert_cities = cities.into_iter().map(String::from).collect();
                     Some(city_options(&l.concert_cities, &l.concert_query))
                 } else {
                     None
                 };
                 (l.concert_city.clone(), options)
             });
-            if !selected.is_empty() {
-                cards.retain(|card| card.sub2 == selected);
-            }
+            let matching = source.iter().enumerate()
+                .filter(|(_, c)| selected.is_empty() || c.sub2 == selected)
+                .map(|(i, _)| i);
+            selection.indices = if def.kind == "CONCERTS_BIG" {
+                matching.take(5).collect()
+            } else {
+                matching.skip(5).collect()
+            };
             app.set_concert_city(selected.into());
             if let Some(options) = options {
                 app.set_concert_cities(options);
             }
+        } else {
+            selection.indices = (0..source.len()).collect();
         }
-        let mut tabs = Vec::new();
-        let mut tab = 0;
-        if !b.tabs.is_empty() {
-            tab = LS.with(|l| l.borrow().sub.get(&def.id).copied()).unwrap_or(0).min(b.tabs.len() - 1);
-            cards = b.tabs[tab].2.clone();
-            tabs = b.tabs.iter().map(|t| (t.0.clone(), t.1.clone())).collect();
-        }
-        match def.kind.as_str() {
-            "CONCERTS_BIG" => cards.truncate(5),
-            "CONCERTS_GRID" => cards = cards.into_iter().skip(5).collect(),
-            _ => {}
-        }
-        if cards.is_empty() && b.tracks.is_empty() && b.banner.is_none() {
+        if selection.indices.is_empty() && b.tracks.is_empty() && b.banner.is_none() {
             model.set_row_data(i, empty());
             return;
         }
@@ -459,26 +510,10 @@ impl Ctx {
             kind = String::new();
         }
 
-        // Размер картинки по типу блока.
-        let (css, css2): (f32, f32) = match kind.as_str() {
-            "LIKES_AND_HISTORY" => (58.0, 48.0),
-            "ALBUM_PROMO" => (80.0, 321.0),
-            "SIMPLE_ALBUM_PROMO" => (64.0, 64.0),
-            "NEW_RELEASES" | "EDITORIAL_NEW_RELEASES" => (64.0, 282.0),
-            "SETS_BY_WAVES" | "WAVES" => (321.0, 0.0),
-            "CONCERTS_BIG" => (333.0, 0.0),
-            "CONCERTS_PERSONAL" | "CONCERTS_TOP" | "VIEWED_CONCERTS" | "CONCERTS_GRID" => (265.0, 0.0),
-            "DONATIONS" => (156.0, 0.0),
-            "MIXES_MUSIC" | "MIXES_GRID" => (115.0, 99.0),
-            "EDITORIAL_PROMOTIONS" => (356.0, 0.0),
-            "CONTINUE_LISTEN" => (58.0, 0.0),
-            "IN_STYLE" => (186.0, 0.0),
-            _ => (191.0, 0.0),
-        };
-        let concert = def.kind.starts_with("CONCERTS") || def.kind == "VIEWED_CONCERTS";
-        let rows: Vec<LCard> = cards
+        let rows: Vec<LCard> = selection.indices
             .iter()
-            .map(|c| {
+            .map(|&index| {
+                let c = &source[index];
                 let (month, day, weekday) = c.date.clone().unwrap_or_default();
                 LCard {
                     title: c.title.clone().into(),
@@ -502,44 +537,8 @@ impl Ctx {
             })
             .collect();
         let cards_model = Rc::new(VecModel::from(rows));
-        for (k, c) in cards.iter().enumerate() {
-            let main = match def.kind.as_str() {
-                // Новый релиз: [фото исполнителя, обложка альбома].
-                "NEW_RELEASES" | "EDITORIAL_NEW_RELEASES" => c.covers.get(1),
-                _ => c.covers.first(),
-            };
-            if concert {
-                if def.kind == "CONCERTS_GRID" { break; }
-                if let Some(u) = main.filter(|u| !u.is_empty()) {
-                    let px = (css * self.ui().window().scale_factor()).round() as u32;
-                    let size = afisha_size(px);
-                    let weak = Rc::downgrade(&cards_model);
-                    self.images.for_model(&cards_model, &crate::api::pic(u, size), px, move |img| {
-                        let Some(m) = weak.upgrade() else { return };
-                        if let Some(mut r) = m.row_data(k) {
-                            r.cover = img.clone();
-                            m.set_row_data(k, r);
-                        }
-                    });
-                }
-                continue;
-            }
-            self.load_cover(&cards_model, k, main.map(|s| s.as_str()).filter(|s| !s.is_empty()), css, |r, img| r.cover = img);
-            let second = match kind.as_str() {
-                "NEW_RELEASES" | "EDITORIAL_NEW_RELEASES" => c.covers.first(),
-                "ALBUM_PROMO" | "LIKES_AND_HISTORY" | "MIXES_MUSIC" | "MIXES_GRID" => c.covers.get(1),
-                _ => None,
-            };
-            if css2 > 0.0 {
-                self.load_cover(&cards_model, k, second.map(|s| s.as_str()).filter(|s| !s.is_empty()), css2, |r, img| r.cover2 = img);
-            }
-            if def.kind == "LIKES_AND_HISTORY" {
-                self.load_cover(&cards_model, k, c.covers.get(2).map(|s| s.as_str()), css2, |r, img| r.cover3 = img);
-            }
-        }
-
-        let tabs_model = Rc::new(VecModel::from(tabs.iter().map(|t| LTab { title: t.0.clone().into(), ..Default::default() }).collect::<Vec<_>>()));
-        for (k, t) in tabs.iter().enumerate() {
+        let tabs_model = Rc::new(VecModel::from(b.tabs.iter().map(|t| LTab { title: t.0.as_str().into(), ..Default::default() }).collect::<Vec<_>>()));
+        for (k, t) in b.tabs.iter().enumerate() {
             self.load_cover(&tabs_model, k, t.1.as_deref(), 32.0, |r, img| r.cover = img);
         }
 
@@ -582,8 +581,11 @@ impl Ctx {
             ad: banner.ad,
             ..Default::default()
         };
-        LS.with(|l| l.borrow_mut().cards[i] = cards);
+        LS.with(|l| l.borrow_mut().cards[i] = selection);
         model.set_row_data(i, row);
+        if matches!(def.kind.as_str(), "LIKES_AND_HISTORY" | "CONTINUE_LISTEN" | "NEUROMUSIC") {
+            self.visible_landing(i, revision, 0, cards_model.row_count() as i32);
+        }
         // Обложка в заголовке блока и картинка баннера.
         let cover = if def.kind == "SPECIAL" { banner.image.clone() } else { b.cover.clone() };
         if let Some(uri) = cover {
@@ -660,13 +662,13 @@ impl Ctx {
         };
         if let Data::Block(blk) = &*data {
             if k >= blk.tabs.len() { return; }
-            LS.with(|l| l.borrow_mut().sub.insert(def.id.clone(), k));
+            LS.with(|l| l.borrow_mut().sub.insert(Self::selector_key(&def), k));
             self.landing_set(b, &def, Some(blk));
         }
     }
 
     fn landing_card(&self, b: usize, i: usize) -> Option<Card2> {
-        LS.with(|l| l.borrow().cards.get(b)?.get(i).cloned())
+        LS.with(|l| l.borrow().card(b, i).cloned())
     }
 
     pub(super) fn open_landing_target(self: &Rc<Self>, target: &str, title: &str, play: bool) {
@@ -745,11 +747,17 @@ impl Ctx {
             return self.open_target(t, &def.title);
         }
         // «Смотреть всё»: карточки блока сеткой.
-        let cards: Vec<Card> = LS.with(|l| l.borrow().cards.get(b).cloned()).unwrap_or_default()
-            .into_iter()
-            .map(|c| Card { title: c.title, subtitle: c.subtitle, year: c.sub2, likes: c.likes, covers: c.covers, round: c.round, explicit: c.explicit, target: c.target })
-            .collect();
-        let key = format!("landing-{}", def.id);
+        let Some((tab, cards)) = LS.with(|l| {
+            let l = l.borrow();
+            let selection = l.cards.get(b)?;
+            let source = selection.source(blk);
+            let cards = selection.indices.iter().filter_map(|&i| source.get(i)).map(|c| Card {
+                title: c.title.clone(), subtitle: c.subtitle.clone(), year: c.sub2.clone(), likes: c.likes,
+                covers: c.covers.clone(), round: c.round, explicit: c.explicit, target: c.target.clone(),
+            }).collect::<Vec<_>>();
+            Some((selection.tab, cards))
+        }) else { return };
+        let key = format!("landing-{tab}:{}", Self::selector_key(&def));
         self.st.borrow_mut().grids.insert(key.clone(), GridPage {
             title: def.title.clone(), cards: Some(cards.into()),
         });
