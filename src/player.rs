@@ -3915,17 +3915,24 @@ mod tests {
     #[test]
     fn quick_like_changes_commit_only_the_last_confirmed_preference_to_the_wave() {
         let limit = Duration::from_secs(5);
-        for (initial, toggles, statuses, saved) in [
-            (false, 1, &[200][..], true),
-            (false, 2, &[200, 200], false),
-            (true, 2, &[200, 200], true),
-            (false, 15, &[200], true),
-            (true, 20, &[200, 200], true),
-            (false, 1, &[503], false),
-            (false, 2, &[503], false),
-            (false, 2, &[200, 503], true),
-            (true, 2, &[200, 503], false),
-            (true, 1, &[503], true),
+        const ACCEPT: (u16, &str) = (200, "{}");
+        const REJECT: (u16, &str) = (503, "{}");
+        const DECLINE: (u16, &str) = (200, r#"{"result":{"success":false}}"#);
+        for (initial, toggles, replies, saved) in [
+            (false, 1, &[ACCEPT][..], true),
+            (false, 2, &[ACCEPT, ACCEPT], false),
+            (true, 2, &[ACCEPT, ACCEPT], true),
+            (false, 15, &[ACCEPT], true),
+            (true, 20, &[ACCEPT, ACCEPT], true),
+            (false, 1, &[REJECT], false),
+            (false, 2, &[REJECT], false),
+            (false, 2, &[ACCEPT, REJECT], true),
+            (true, 2, &[ACCEPT, REJECT], false),
+            (true, 1, &[REJECT], true),
+            (false, 1, &[DECLINE], false),
+            (true, 1, &[DECLINE], true),
+            (false, 2, &[ACCEPT, DECLINE], true),
+            (true, 2, &[ACCEPT, DECLINE], false),
         ] {
             let server = crate::test_server::Server::new();
             let (tx, rx) = mpsc::channel();
@@ -3942,12 +3949,12 @@ mod tests {
             let desired = initial ^ (toggles % 2 == 1);
             assert_eq!(e.likes.lock().unwrap().contains("10"), desired);
             e.session = "new".into();
-            for (i, &status) in statuses.iter().enumerate() {
+            for (i, &(status, reply)) in replies.iter().enumerate() {
                 let req = server.request();
                 let action = if initial ^ (i == 1) { "remove" } else { "add-multiple" };
                 assert_eq!(req.path, format!("/users/local/likes/tracks/{action}"));
                 assert_eq!(req.body, "track-ids=10");
-                req.respond(status, "{}");
+                req.respond(status, reply);
                 e.handle(rx.recv_timeout(limit).unwrap());
             }
             assert!(e.pending_likes.is_empty());

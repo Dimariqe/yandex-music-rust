@@ -1103,6 +1103,47 @@ mod playlist_write_tests {
     }
 
     #[test]
+    fn library_changes_distinguish_accepted_and_declined_replies_with_successful_http_status() {
+        let server = Server::new();
+        for (status, reply, success) in [
+            (204, "", true),
+            (200, r#"{"result":{"revision":17},"error":null}"#, true),
+            (200, r#"{"result":"ok"}"#, true),
+            (200, r#"{"error":{"message":"denied"}}"#, false),
+            (200, r#"{"result":{"error":"denied"}}"#, false),
+            (200, r#"{"result":false}"#, false),
+            (200, r#"{"result":{"success":false}}"#, false),
+            (200, r#"{"ok":false}"#, false),
+            (200, "<html></html>", false),
+            (200, r#"{"result":{"version":9}"#, false),
+            (503, r#"{"result":true}"#, false),
+        ] {
+            for op in [
+                "clip",
+                "preferences",
+                "artist",
+                "pin",
+                "dislike",
+                "settings",
+            ] {
+                let api = server.api();
+                let work = std::thread::spawn(move || match op {
+                    "clip" => api.clip_like("42", "19", false),
+                    "preferences" => api.save_preferences("rock", &["22".into()], &[]),
+                    "artist" => api.like_entity("42", "artists", "19", false),
+                    "pin" => api.pin("album:19", true),
+                    "dislike" => api.dislike("42", "19:5"),
+                    "settings" => api.set_account_setting("value", "true"),
+                    _ => unreachable!(),
+                });
+                server.request().respond(status, reply);
+                assert_eq!(work.join().unwrap().is_ok(), success, "{op}: {reply}");
+                server.assert_idle();
+            }
+        }
+    }
+
+    #[test]
     fn playlist_insert_retries_only_a_confirmed_conflict_once_and_preserves_every_slot() {
         for status in [200, 412, 503] {
             let server = Server::new();
@@ -1204,6 +1245,10 @@ mod playlist_write_tests {
             r#"{"result":{"tracks":[{"id":13}"#,
             r#"{"error":{"name":"denied"}}"#,
             "{} trailing",
+            r#"{"result":false}"#,
+            r#"{"result":{"success":false}}"#,
+            r#"{"result":{"error":{"name":"denied"}}}"#,
+            r#"{"success":false,"result":{"revision":65}}"#,
         ] {
             let server = Server::new();
             let response = start_insert(&server);
@@ -1522,12 +1567,12 @@ fn wheel_keeps_all_reshuffle_seeds_and_card_actions() {
 #[test]
 fn shared_wave_changes_accept_empty_success_and_reject_errors_inside_http_success() {
     for reply in ["", "ok", "true", r#"{"result":true}"#, r#"{"error":null,"result":{}}"#] {
-        assert!(Api::wave_room_result(reply).is_ok(), "{reply}");
+        assert!(Api::simple_change_result(reply).is_ok(), "{reply}");
     }
     for reply in ["false", "{", r#"{"result":false}"#, r#"{"result":{"success":false}}"#,
         r#"{"error":{"name":"denied"}}"#, r#"{"result":{"error":"denied"}}"#]
     {
-        assert!(Api::wave_room_result(reply).is_err(), "{reply}");
+        assert!(Api::simple_change_result(reply).is_err(), "{reply}");
     }
 }
 
@@ -2047,6 +2092,63 @@ fn short(s: &str) -> String {
     s.chars().take(200).collect()
 }
 
+struct ChangeResult(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for ChangeResult {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Read;
+        impl<'de> serde::de::Visitor<'de> for Read {
+            type Value = ChangeResult;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("подтверждение изменения")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, ok: bool) -> Result<Self::Value, E> {
+                Ok(ChangeResult(
+                    (!ok).then(|| "Сервер отклонил изменение".into()),
+                ))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
+                self.visit_bool(
+                    ["ok", "success", "true"]
+                        .iter()
+                        .any(|token| text.eq_ignore_ascii_case(token)),
+                )
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                #[derive(serde::Deserialize)]
+                struct Reply {
+                    error: Option<Value>,
+                    success: Option<bool>,
+                    ok: Option<bool>,
+                    result: Option<ChangeResult>,
+                }
+                let reply: Reply = serde::Deserialize::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
+                if let Some(error) = reply.error.filter(|v| v != false) {
+                    let msg = s(error.get("message"))
+                        .or_else(|| s(error.get("name")))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Сервер отклонил изменение".into());
+                    return Ok(ChangeResult(Some(short(&msg))));
+                }
+                if reply.success == Some(false) || reply.ok == Some(false) {
+                    return self.visit_bool(false);
+                }
+                Ok(reply.result.unwrap_or(ChangeResult(None)))
+            }
+        }
+        deserializer.deserialize_any(Read)
+    }
+}
+
 impl Api {
     pub fn new(token: &str) -> Self {
         let http = Client::builder()
@@ -2080,7 +2182,10 @@ impl Api {
     }
 
     pub fn set_account_setting(&self, key: &str, value: &str) -> Res<()> {
-        self.send(self.req(Method::POST, "/account/settings").form(&[(key, value)])).map(|_| ())
+        self.send_change(
+            self.req(Method::POST, "/account/settings")
+                .form(&[(key, value)]),
+        )
     }
 
     /// Запрос к API или по адресу из ответа сервера. Токен добавляется, только если адрес
@@ -2371,21 +2476,15 @@ impl Api {
         } else {
             self.desktop_req(Method::POST,&format!("{path}/{id}/remove"))
         };
-        let (status,text) = self.send_text(request)?;
-        if !status.is_success() || serde_json::from_str::<Value>(&text).ok().is_some_and(|v| v.get("error").is_some()) {
-            return Err("Не удалось обновить коллекцию".into());
-        }
-        Ok(())
+        self.simple_change(request)
+            .map_err(|_| "Не удалось обновить коллекцию".into())
     }
 
     pub fn save_preferences(&self, genre: &str, liked: &[String], removed: &[String]) -> Res<()> {
         let request = self.desktop_req(Method::POST, "/feed/wizard2-new/finish")
             .json(&json!({"genre":genre,"likedArtists":liked,"unlikedArtists":removed}));
-        let (status, text) = self.send_text(request)?;
-        if !status.is_success() || serde_json::from_str::<Value>(&text).ok().is_some_and(|v| v.get("error").is_some()) {
-            return Err("Не удалось сохранить предпочтения".into());
-        }
-        Ok(())
+        self.simple_change(request)
+            .map_err(|_| "Не удалось сохранить предпочтения".into())
     }
 
     pub fn search_suggestions(&self, load: &Load) -> Res<Vec<String>> {
@@ -2516,12 +2615,7 @@ impl Api {
                 _ => return Err(format!("нельзя закрепить {target}")),
             }
         };
-        let (status, text) = self.send_text(self.desktop_req(method, path).query(&query).json(&body))?;
-        if status.is_success() {
-            Ok(())
-        } else {
-            Err(format!("HTTP {status}: {}", short(&text)))
-        }
+        self.simple_change(self.desktop_req(method, path).query(&query).json(&body))
     }
 
     /// Лайк альбома или исполнителя: `kind` — albums или artists.
@@ -2532,8 +2626,10 @@ impl Api {
             "playlists" => "playlist-ids",
             _ => "artist-ids",
         };
-        self.send(self.req(Method::POST, &format!("/users/{uid}/likes/{kind}/{action}")).form(&[(field, id)]))
-            .map(|_| ())
+        self.send_change(
+            self.req(Method::POST, &format!("/users/{uid}/likes/{kind}/{action}"))
+                .form(&[(field, id)]),
+        )
     }
 
     /// Вкладки «Смотреть всё» коллекции: block — playlists-liked-and-playlists-created или albums-liked-and-albums-presaved.
@@ -2635,22 +2731,24 @@ impl Api {
             .map_err(|error| error.to_string())
     }
 
-    fn playlist_commit((status, text): (reqwest::StatusCode, String)) -> Res<()> {
+    fn send_change(&self, request: RequestBuilder) -> Res<()> {
+        Self::commit_result(self.send_text(request)?)
+    }
+
+    fn commit_result((status, text): (reqwest::StatusCode, String)) -> Res<()> {
         if !status.is_success() {
             return Self::parse_result(status, &text).map(drop);
         }
-        #[derive(serde::Deserialize)]
-        struct Answer {
-            error: Option<Value>,
+        if status == reqwest::StatusCode::NO_CONTENT && text.trim().is_empty() {
+            return Ok(());
         }
-        let response = serde_json::from_str::<Answer>(&text)
-            .map_err(|_| format!("HTTP {status}: {}", short(&text)))?;
-        if let Some(error) = response.error {
-            return Err(s(error.get("message"))
-                .or_else(|| s(error.get("name")))
-                .unwrap_or_else(|| "Сервер отклонил изменение".into()));
-        }
-        Ok(())
+        Self::check_change(&text)
+    }
+
+    fn check_change(text: &str) -> Res<()> {
+        let reply = serde_json::from_str::<ChangeResult>(text)
+            .map_err(|_| "Сервер не подтвердил изменение".to_owned())?;
+        reply.0.map_or(Ok(()), Err)
     }
 
     async fn favorites<T: serde::de::DeserializeOwned>(&self, uid: &str, kind: &str) -> Res<T> {
@@ -2889,29 +2987,27 @@ impl Api {
     }
 
     pub fn rename_wave_room(&self, id: &str, name: &str) -> Res<()> {
-        self.wave_room_change(self.desktop_req(Method::PUT, &format!("/wave/rooms/{id}")).json(&json!({ "name": name })))
+        self.simple_change(
+            self.desktop_req(Method::PUT, &format!("/wave/rooms/{id}"))
+                .json(&json!({ "name": name })),
+        )
     }
 
     pub fn leave_wave_room(&self, id: &str) -> Res<()> {
-        self.wave_room_change(self.desktop_req(Method::PUT, &format!("/wave/rooms/{id}/exit")))
+        self.simple_change(self.desktop_req(Method::PUT, &format!("/wave/rooms/{id}/exit")))
     }
 
-    fn wave_room_change(&self, request: RequestBuilder) -> Res<()> {
+    fn simple_change(&self, request: RequestBuilder) -> Res<()> {
         let (status, text) = self.send_text(request)?;
         if !status.is_success() { return Err(format!("HTTP {status}")); }
-        Self::wave_room_result(&text)
+        Self::simple_change_result(&text)
     }
 
-    fn wave_room_result(text: &str) -> Res<()> {
-        if text.trim().is_empty() || text.trim().eq_ignore_ascii_case("ok") { return Ok(()); }
-        let response: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
-        let failed = |value: &Value| value == false
-            || value.get("success").is_some_and(|ok| ok == false)
-            || value.get("error").is_some_and(|error| !error.is_null() && error != false);
-        if failed(&response) || response.get("result").is_some_and(failed) {
-            return Err("Не удалось изменить совместную волну".into());
+    fn simple_change_result(text: &str) -> Res<()> {
+        if text.trim().is_empty() || text.trim().eq_ignore_ascii_case("ok") {
+            return Ok(());
         }
-        Ok(())
+        Self::check_change(text)
     }
 
     /// История прослушиваний: оригинал шлёт её при каждой смене трека. Без неё сервер не знает,
@@ -3000,16 +3096,17 @@ impl Api {
 
     pub fn like(&self, uid: &str, track_full_id: &str, remove: bool) -> Res<()> {
         let action = if remove { "remove" } else { "add-multiple" };
-        self.send(self.req(Method::POST, &format!("/users/{uid}/likes/tracks/{action}")).form(&[("track-ids", track_full_id)]))
-            .map(|_| ())
+        self.send_change(
+            self.req(Method::POST, &format!("/users/{uid}/likes/tracks/{action}"))
+                .form(&[("track-ids", track_full_id)]),
+        )
     }
 
     pub fn dislike(&self, uid: &str, track_full_id: &str) -> Res<()> {
-        self.send(
+        self.send_change(
             self.req(Method::POST, &format!("/users/{uid}/dislikes/tracks/add-multiple"))
                 .form(&[("track-ids", track_full_id)]),
         )
-        .map(|v| crate::config::log(format!("dislike {track_full_id}: {v}")))
     }
 
     // ---------- каталог ----------
@@ -3182,9 +3279,9 @@ impl Api {
         let response = insert()?;
         if response.0.as_u16() == 412 {
             drop(response);
-            Self::playlist_commit(insert()?)
+            Self::commit_result(insert()?)
         } else {
-            Self::playlist_commit(response)
+            Self::commit_result(response)
         }
     }
 
@@ -3204,8 +3301,7 @@ impl Api {
         }
         let diff =
             json!([{ "op": "delete", "from": at, "to": at + 1, "tracks": [item] }]).to_string();
-        Self::playlist_commit(
-            self.send_text(
+        self.send_change(
                 self.req(
                     Method::POST,
                     &format!("/users/{uid}/playlists/{kind}/change-relative"),
@@ -3215,28 +3311,25 @@ impl Api {
                     ("revision", revision.as_str()),
                     ("diff", diff.as_str()),
                 ]),
-            )?,
         )
     }
 
     /// Название (`name`) или описание (`description`) плейлиста.
     pub fn set_playlist_field(&self, uid: &str, kind: &str, field: &str, value: &str) -> Res<()> {
-        Self::playlist_commit(
-            self.send_text(
+        self.send_change(
                 self.req(
                     Method::POST,
                     &format!("/users/{uid}/playlists/{kind}/{field}"),
                 )
                 .query(&[("value", value)]),
-            )?,
         )
     }
 
     pub fn delete_playlist(&self, uid: &str, kind: &str) -> Res<()> {
-        Self::playlist_commit(self.send_text(self.req(
+        self.send_change(self.req(
             Method::POST,
             &format!("/users/{uid}/playlists/{kind}/delete"),
-        ))?)
+        ))
     }
 
     fn playlist_cover_body(file: &str, boundary: &str) -> Res<Vec<u8>> {
