@@ -50,6 +50,6 @@ impl Ticket {
         }
         let mut bytes = Vec::new();
         resp.take(MAX + 1).read_to_end(&mut bytes).ok()?;
-        (bytes.len() as u64 <= MAX && image::guess_format(&bytes).is_ok()).then_some(bytes)
+        (bytes.len() as u64 <= MAX && crate::images::valid_cover(&bytes)).then_some(bytes)
     }
 }

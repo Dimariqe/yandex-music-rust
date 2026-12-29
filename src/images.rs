@@ -2,6 +2,7 @@
 //! Последний запрос обслуживается первым — при прокрутке видимые обложки приходят раньше.
 
 use crate::config::log;
+use crate::downloads::{Artwork, FolderCovers};
 use reqwest::blocking::Client;
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use std::cell::{Cell, RefCell};
@@ -21,7 +22,7 @@ struct Request {
     key: String,
     px: u32,
     cancel: bool,
-    file: Option<Arc<std::path::PathBuf>>,
+    file: Option<Artwork>,
 }
 
 type Queue = Arc<(Mutex<Vec<Request>>, Condvar)>;
@@ -41,6 +42,7 @@ struct Inner {
     waiting: HashMap<String, Vec<Waiter>>,
     files: u64,
     missing: HashSet<String>,
+    covers: Arc<FolderCovers>,
 }
 
 #[derive(Clone)]
@@ -54,12 +56,88 @@ thread_local! {
     static CURRENT: RefCell<Option<Images>> = const { RefCell::new(None) };
 }
 
+const MAX_PIXELS: u64 = 4096 * 4096;
+static ACTIVE_PIXELS: (Mutex<u64>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+
+struct Pixels(u64);
+
+impl Pixels {
+    fn reserve(count: u64) -> Option<Self> {
+        if count == 0 || count > MAX_PIXELS {
+            return None;
+        }
+        let (used, available) = &ACTIVE_PIXELS;
+        let mut active = used.lock().unwrap();
+        while *active + count > MAX_PIXELS {
+            active = available.wait(active).unwrap();
+        }
+        *active += count;
+        Some(Self(count))
+    }
+}
+
+impl Drop for Pixels {
+    fn drop(&mut self) {
+        let (used, available) = &ACTIVE_PIXELS;
+        *used.lock().unwrap() -= self.0;
+        available.notify_all();
+    }
+}
+
+struct Picture {
+    image: image::DynamicImage,
+    _pixels: Pixels,
+}
+
+type SharedPicture = std::sync::OnceLock<Option<Picture>>;
+
+fn picture(bytes: &[u8]) -> Arc<SharedPicture> {
+    use sha2::{Digest, Sha256};
+    use std::sync::{LazyLock, Weak};
+    static LOADING: LazyLock<Mutex<HashMap<[u8; 32], Weak<SharedPicture>>>> = LazyLock::new(Default::default);
+    let key: [u8; 32] = Sha256::digest(bytes).into();
+    let shared = {
+        let mut loading = LOADING.lock().unwrap();
+        loading.retain(|_, entry| entry.strong_count() > 0);
+        if let Some(value) = loading.get(&key).and_then(Weak::upgrade) {
+            value
+        } else {
+            let value = Arc::new(SharedPicture::new());
+            loading.insert(key, Arc::downgrade(&value));
+            value
+        }
+    };
+    shared.get_or_init(|| {
+        use image::ImageDecoder;
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+        if !matches!(reader.format(), Some(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP)) {
+            return None;
+        }
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(128 << 20);
+        reader.limits(limits);
+        let decoder = reader.into_decoder().ok()?;
+        let (width, height) = decoder.dimensions();
+        let pixels = Pixels::reserve(u64::from(width) * u64::from(height))?;
+        let image = image::DynamicImage::from_decoder(decoder).ok()?;
+        Some(Picture { image, _pixels: pixels })
+    });
+    shared
+}
+
+pub(crate) fn valid_cover(bytes: &[u8]) -> bool {
+    picture(bytes).get().is_some_and(Option::is_some)
+}
+
 fn decode(bytes: &[u8], px: u32) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
-    let (width,height)=image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
-    if px==0 || width==0 || height==0 || u64::from(width)*u64::from(height)>16_777_216 {return None;}
-    let img=image::load_from_memory(bytes).ok()?;
-    let img=if width>px || height>px {img.resize(px,px,image::imageops::FilterType::Triangle)}else{img};
-    let img=img.into_rgba8();
+    if px == 0 { return None; }
+    let loaded = picture(bytes);
+    let image = &loaded.get()?.as_ref()?.image;
+    let img = if image.width() > px || image.height() > px {
+        image.resize(px, px, image::imageops::FilterType::Triangle).into_rgba8()
+    } else {
+        image.to_rgba8()
+    };
     Some(SharedPixelBuffer::clone_from_slice(img.as_raw(), img.width(), img.height()))
 }
 
@@ -76,7 +154,7 @@ fn worker(http: Client, queue: Queue) {
             if turns.is_multiple_of(8) { q.remove(0) } else { q.pop().unwrap() }
         };
         let buf = match file {
-            Some(path) => crate::downloads::artwork(&path).and_then(|bytes| decode(&bytes, px)),
+            Some(file) => file.read(|bytes| decode(bytes, px)),
             None => fetch_cover(&http, &url, px),
         };
         let _ = slint::invoke_from_event_loop(move || {
@@ -134,9 +212,14 @@ impl Images {
     pub fn track(&self, track: &crate::api::Track, px: u32, cancellable: bool, f: impl FnOnce(&Image) + 'static) {
         if let Some(path) = track.local.as_ref() {
             let files = self.inner.borrow().files;
-            let key = format!("disk:{files}:{}", track.id);
+            let Some(file) = self.inner.borrow().covers.for_track(track) else { return };
+            let key = if track.folder_art_only {
+                format!("disk:{files}:album:{:?}", path.parent())
+            } else {
+                format!("disk:{files}:{}", track.id)
+            };
             if !self.inner.borrow().missing.contains(&key) {
-                self.enqueue(&key, px, cancellable, Some(path.clone()), f);
+                self.enqueue(&key, px, cancellable, Some(file), f);
             }
         } else if let Some(url) = track.cover_url(px) {
             self.request(&url, px, cancellable, f);
@@ -147,7 +230,7 @@ impl Images {
         self.enqueue(url, px, cancellable, None, f);
     }
 
-    fn enqueue(&self, url: &str, px: u32, cancellable: bool, file: Option<Arc<std::path::PathBuf>>, f: impl FnOnce(&Image) + 'static) {
+    fn enqueue(&self, url: &str, px: u32, cancellable: bool, file: Option<Artwork>, f: impl FnOnce(&Image) + 'static) {
         if url.trim_start_matches("https://").is_empty() {
             return;
         }
@@ -198,6 +281,13 @@ impl Images {
         for u in dropped {
             inner.waiting.remove(&u);
         }
+    }
+
+    pub fn set_library(&self, catalog: &crate::downloads::Catalog) {
+        if !catalog.retains_artwork {
+            self.refresh_files();
+        }
+        self.inner.borrow_mut().covers = catalog.covers.clone();
     }
 
     pub fn refresh_files(&self) {
@@ -275,6 +365,64 @@ impl Images {
             w(&image);
         }
     }
+}
+
+#[test]
+fn simultaneous_sizes_share_only_live_decoded_pixels() {
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(322, 184).write_to(&mut buffer, image::ImageFormat::Png).unwrap();
+    let data = buffer.into_inner();
+    let reference = picture(&data);
+    assert!(reference.get().unwrap().is_some());
+    std::thread::scope(|scope| {
+        for size in [48, 96, 188, 512] {
+            let (bytes, live) = (&data, &reference);
+            scope.spawn(move || {
+                let other = picture(bytes);
+                assert!(Arc::ptr_eq(&other, live));
+                assert_eq!(decode(bytes, size).unwrap().width(), size.min(322));
+            });
+        }
+    });
+    let released = Arc::downgrade(&reference);
+    drop(reference);
+    assert!(released.upgrade().is_none());
+    assert!(Pixels::reserve(MAX_PIXELS + 1).is_none());
+    assert!(Pixels::reserve(0).is_none());
+}
+
+#[test]
+fn one_folder_cover_is_shared_by_the_album_at_each_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut frame = vec![0u8; 417];
+    frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0]);
+    for i in 1..=8 {
+        std::fs::write(dir.path().join(format!("{i}.mp3")), frame.repeat(20)).unwrap();
+    }
+    let cover = image::RgbImage::from_pixel(20, 20, image::Rgb([7, 81, 3]));
+    cover.save(dir.path().join("Folder.PNG")).unwrap();
+    std::fs::write(dir.path().join("cover.jpg"), [0xff, 0xd8, 0xff]).unwrap();
+    let catalog = crate::downloads::Catalog::scan(
+        dir.path().to_owned(), &Default::default(), &Default::default(), |_, _| {},
+    ).unwrap();
+    assert_eq!(catalog.tracks.len(), 8);
+    let images = Images { inner: Default::default(), queue: Default::default(), lite: Default::default() };
+    images.set_library(&catalog);
+    let received = Rc::new(Cell::new(0));
+    for track in &*catalog.tracks {
+        for size in [40, 100] {
+            let count = received.clone();
+            images.track(track, size, true, move |_| count.set(count.get() + 1));
+        }
+    }
+    let requests = std::mem::take(&mut *images.queue.0.lock().unwrap());
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        let buf = request.file.unwrap().read(|b| decode(b, request.px)).unwrap();
+        assert_eq!(&buf.as_bytes()[..4], &[7, 81, 3, 255]);
+        images.done(request.key, Some(buf));
+    }
+    assert_eq!(received.get(), 16);
 }
 
 #[test]

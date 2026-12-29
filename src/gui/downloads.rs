@@ -227,9 +227,7 @@ impl Ctx {
                     c.st.borrow_mut().downloads.next_check = Some(Instant::now() + pause);
                     match result {
                         Ok(catalog) => {
-                            if !catalog.retains_artwork {
-                                c.images.refresh_files();
-                            }
+                            c.images.set_library(&catalog);
                             c.st.borrow_mut().downloads.catalog = Arc::new(catalog);
                             c.download_filter(false);
                         }

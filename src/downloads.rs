@@ -92,8 +92,8 @@ fn embedded(meta: &MetadataRevision) -> Option<Vec<u8>> {
         .map(|v| v.data.to_vec())
 }
 
-pub(crate) fn artwork(path: &Path) -> Option<Vec<u8>> {
-    let bytes = match probe(path)? {
+fn artwork(path: &Path) -> Option<Vec<u8>> {
+    match probe(path)? {
         Probe::Standard(mut input, _) => input
             .metadata
             .get()
@@ -105,30 +105,12 @@ pub(crate) fn artwork(path: &Path) -> Option<Vec<u8>> {
             .filter(|p| !p.data.is_empty() && p.data.len() <= MAX_ART)
             .max_by_key(|p| p.picture_type == PictureType::FrontCover)
             .map(|p| p.data.clone()),
-    };
-    if bytes.is_some() {
-        return bytes;
     }
-    let dir = path.parent()?;
-    for name in ["cover.jpg", "cover.png", "folder.jpg", "folder.png"] {
-        let p = dir.join(name);
-        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file() && m.len() <= MAX_ART as u64) {
-            let mut bytes = Vec::new();
-            if File::open(&p)
-                .and_then(|f| f.take(MAX_ART as u64 + 1).read_to_end(&mut bytes))
-                .is_ok()
-                && !bytes.is_empty()
-                && bytes.len() <= MAX_ART
-            {
-                return Some(bytes);
-            }
-        }
-    }
-    None
 }
 
 #[derive(Default)]
 struct Tags {
+    has_picture: bool,
     artist: Option<String>,
     album_artist: Option<String>,
     title: Option<String>,
@@ -138,6 +120,7 @@ struct Tags {
 
 impl Tags {
     fn add(&mut self, meta: &MetadataRevision) {
+        self.has_picture |= meta.visuals().iter().any(|v| !v.data.is_empty() && v.data.len() <= MAX_ART);
         for tag in meta.tags() {
             let Some(key) = tag.std_key else { continue };
             if matches!(
@@ -214,6 +197,8 @@ fn details(mut input: Probe) -> Option<(Tags, u64)> {
     let (input, size) = match &mut input {
         Probe::Standard(input, size) => (input, *size),
         Probe::Wide(flac) => {
+            tags.has_picture = flac.metadata().get_all::<Picture>()
+                .any(|p| !p.data.is_empty() && p.data.len() <= MAX_ART);
             if let Some(fields) = flac.metadata().get::<VorbisComment>() {
                 for (key, field) in [
                     (Key::Artist, "ARTIST"),
@@ -291,6 +276,7 @@ fn local_track(path: PathBuf, root: &Path) -> Option<Track> {
     if replacement && !track.title.ends_with("(без цензуры)") {
         track.version = "без цензуры".to_owned();
     }
+    track.folder_art_only = !tags.has_picture;
     track.album_title = album;
     track.position = tags.number;
     track.duration_ms = duration_ms;
@@ -303,9 +289,75 @@ struct Stamp {
     bytes: u64,
 }
 
+#[derive(PartialEq, Eq)]
 struct FileEntry {
     path: PathBuf,
     stamp: Stamp,
+}
+
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct FolderCovers {
+    groups: HashMap<PathBuf, Arc<[FileEntry]>>,
+}
+
+pub(crate) struct Artwork {
+    embedded: Option<Arc<PathBuf>>,
+    files: Option<Arc<[FileEntry]>>,
+}
+
+impl Artwork {
+    pub(crate) fn read<T>(&self, mut decode: impl FnMut(&[u8]) -> Option<T>) -> Option<T> {
+        if let Some(img) = self.embedded.as_deref().and_then(|path| artwork(path))
+            .and_then(|bytes| decode(&bytes))
+        {
+            return Some(img);
+        }
+        for file in self.files.as_deref()? {
+            if !std::fs::symlink_metadata(&file.path)
+                .is_ok_and(|m| m.is_file() && m.len() <= MAX_ART as u64)
+            {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            if File::open(&file.path)
+                .and_then(|f| f.take(MAX_ART as u64 + 1).read_to_end(&mut bytes))
+                .is_ok()
+                && !bytes.is_empty()
+                && bytes.len() <= MAX_ART
+            {
+                if let Some(img) = decode(&bytes) {
+                    return Some(img);
+                }
+            }
+        }
+        None
+    }
+}
+
+impl FolderCovers {
+    pub(crate) fn for_track(&self, t: &Track) -> Option<Artwork> {
+        let path = t.local.as_ref()?;
+        let files = path.parent().and_then(|dir| self.groups.get(dir)).cloned();
+        let embedded = (!t.folder_art_only).then(|| path.clone());
+        (embedded.is_some() || files.is_some()).then_some(Artwork { embedded, files })
+    }
+
+    fn unchanged(&self, old: &Self) -> bool {
+        self == old && self.groups.values().all(|album| album.iter().all(|item| item.stamp.modified.is_some()))
+    }
+
+    fn footprint(&self) -> usize {
+        self.groups.iter().map(|(dir, files)| {
+            std::mem::size_of::<(PathBuf, Arc<[FileEntry]>)>() + dir.capacity()
+                + std::mem::size_of_val(&**files) + files.iter().map(|f| f.path.capacity()).sum::<usize>()
+        }).sum()
+    }
+}
+
+fn cover_rank(path: &Path) -> Option<usize> {
+    let name = path.file_name()?.to_str()?;
+    ["cover.jpg", "cover.jpeg", "cover.png", "cover.webp", "folder.jpg", "folder.jpeg", "folder.png", "folder.webp"]
+        .iter().position(|v| v.eq_ignore_ascii_case(name))
 }
 
 fn supported(p: &Path) -> bool {
@@ -324,7 +376,8 @@ fn check(stop: &AtomicBool) -> Result<(), String> {
     Ok(())
 }
 
-fn files(root: &Path, stop: &AtomicBool) -> Result<(Vec<FileEntry>, usize), String> {
+fn files(root: &Path, stop: &AtomicBool) -> Result<(Vec<FileEntry>, FolderCovers, usize), String> {
+    let mut covers = FolderCovers::default();
     let mut pending = vec![(root.to_owned(), 0u8)];
     let mut entries = Vec::new();
     let mut skipped = 0;
@@ -341,6 +394,8 @@ fn files(root: &Path, stop: &AtomicBool) -> Result<(Vec<FileEntry>, usize), Stri
                 continue;
             }
         };
+        let start = entries.len();
+        let mut pictures = Vec::new();
         for item in items {
             check(stop)?;
             let Ok(item) = item else {
@@ -374,7 +429,18 @@ fn files(root: &Path, stop: &AtomicBool) -> Result<(Vec<FileEntry>, usize), Stri
                 } else {
                     skipped += 1;
                 }
-            } else if kind.is_file() && supported(&path) {
+            } else if kind.is_file() {
+                if !supported(&path) {
+                    if let Some(rank) = cover_rank(&path) {
+                        if let Ok(meta) = item.metadata() {
+                            if (1..=MAX_ART as u64).contains(&meta.len()) {
+                                let stamp = Stamp { bytes: meta.len(), modified: meta.modified().ok() };
+                                pictures.push((rank, FileEntry { path, stamp }));
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let Ok(meta) = item.metadata() else {
                     skipped += 1;
                     continue;
@@ -392,6 +458,10 @@ fn files(root: &Path, stop: &AtomicBool) -> Result<(Vec<FileEntry>, usize), Stri
                 });
             }
         }
+        if entries.len() > start && !pictures.is_empty() {
+            pictures.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.path.cmp(&b.1.path)));
+            covers.groups.insert(dir, pictures.into_iter().map(|(_, f)| f).collect());
+        }
     }
     entries.sort_unstable_by(|a, b| {
         b.stamp
@@ -399,7 +469,7 @@ fn files(root: &Path, stop: &AtomicBool) -> Result<(Vec<FileEntry>, usize), Stri
             .cmp(&a.stamp.modified)
             .then_with(|| a.path.cmp(&b.path))
     });
-    Ok((entries, skipped))
+    Ok((entries, covers, skipped))
 }
 
 fn normalized(text: &str) -> String {
@@ -426,6 +496,7 @@ pub(crate) struct Catalog {
     details: Arc<[Details]>,
     footprint: usize,
     pub(crate) retains_artwork: bool,
+    pub(crate) covers: Arc<FolderCovers>,
     pub(crate) skipped: usize,
     pub(crate) bytes: u64,
 }
@@ -461,13 +532,16 @@ impl Catalog {
         stop: &AtomicBool,
         mut progress: impl FnMut(usize, usize),
     ) -> Result<Self, String> {
-        let (entries, mut skipped) = files(&root, stop)?;
+        let (entries, folders, mut skipped) = files(&root, stop)?;
+        let same_covers = old.root == root && folders.unchanged(&old.covers);
+        let covers = if same_covers { old.covers.clone() } else { Arc::new(folders) };
         let count = entries.len();
         if old.root == root && old.unchanged(&entries, stop)? {
             check(stop)?;
             return Ok(Self {
                 skipped: skipped + count - old.tracks.len(),
-                retains_artwork: true,
+                retains_artwork: same_covers,
+                covers,
                 ..old.clone()
             });
         }
@@ -535,7 +609,8 @@ impl Catalog {
         }
         check(stop)?;
         Ok(Self {
-            retains_artwork: root == old.root && reused == old.tracks.len(),
+            retains_artwork: same_covers && reused == old.tracks.len(),
+            covers,
             root,
             tracks: tracks.into(),
             details: details.into(),
@@ -546,7 +621,7 @@ impl Catalog {
     }
 
     pub(crate) fn cacheable(&self, lite: bool) -> bool {
-        self.footprint <= if lite { 3 << 20 } else { 12 << 20 }
+        self.footprint.saturating_add(self.covers.footprint()) <= if lite { 3 << 20 } else { 12 << 20 }
     }
 
     pub(crate) fn select(&self, query: &str, order: i32) -> Arc<[Track]> {
@@ -756,6 +831,32 @@ mod tests {
         assert_eq!(changed.tracks[0].title, "Новая запись");
         assert_eq!(changed.tracks[0].id, t.id);
         assert_eq!(changed.bytes, first.metadata().unwrap().len());
+    }
+
+    #[test]
+    fn album_cover_changes_invalidate_only_artwork() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let refresh = |old: &Catalog| {
+            Catalog::scan(base.to_owned(), old, &AtomicBool::new(false), |_, _| {}).unwrap()
+        };
+        std::fs::write(base.join("one.mp3"), mp3()).unwrap();
+        let initial = scan(base);
+        let path = base.join("Cover.JPG");
+        std::fs::write(&path, [1; 32]).unwrap();
+        let added = refresh(&initial);
+        assert!(Arc::ptr_eq(&initial.tracks, &added.tracks));
+        assert!(!added.retains_artwork);
+        assert!(refresh(&added).retains_artwork);
+        std::fs::write(&path, [2; 54]).unwrap();
+        let changed = refresh(&added);
+        assert!(!changed.retains_artwork);
+        std::fs::remove_file(path).unwrap();
+        let removed = refresh(&changed);
+        assert!(!removed.retains_artwork);
+        assert!(refresh(&removed).retains_artwork);
+        assert_eq!(removed.bytes, initial.bytes);
+        assert_eq!(removed.skipped, 0);
     }
 
     #[test]

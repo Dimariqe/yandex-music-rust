@@ -70,6 +70,8 @@ pub fn id3(t: &Tags) -> Vec<u8> {
 fn mime(img: &[u8]) -> &'static [u8] {
     if img.starts_with(&[0x89, b'P', b'N', b'G']) {
         b"image/png"
+    } else if img.starts_with(b"RIFF") && img.get(8..12) == Some(b"WEBP") {
+        b"image/webp"
     } else {
         b"image/jpeg"
     }
@@ -123,6 +125,22 @@ pub fn existing_id3_len(head: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webp_artwork_keeps_its_mime_in_mp3_and_flac() {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(16, 16).write_to(&mut bytes, image::ImageFormat::WebP).unwrap();
+        let t = Tags {
+            title: "Test", artist: "", album: "", year: None, track: None,
+            cover: Some(bytes.get_ref()),
+        };
+        let check = |tag: &[u8]| {
+            assert!(tag.windows(10).any(|s| s == b"image/webp"));
+            assert!(tag.ends_with(bytes.get_ref()));
+        };
+        check(&id3(&t));
+        check(&flac_blocks(&t)[1].1);
+    }
 
     #[test]
     fn roundtrip_len() {

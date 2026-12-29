@@ -939,6 +939,25 @@ mod tests {
     }
 
     #[test]
+    fn rejects_damaged_cover_bytes_and_keeps_complete_pictures() {
+        let fetch = |data: Vec<u8>| {
+            let size = data.len();
+            let (url, stop, task) = http_audio(data, size as u64);
+            let result = Ticket::default().cover(&url);
+            drop(stop);
+            task.join().unwrap();
+            result
+        };
+        let mut bytes = io::Cursor::new(Vec::new());
+        image::RgbImage::new(16, 16).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let data = bytes.into_inner();
+        assert_eq!(fetch(data.clone()), Some(data.clone()));
+        assert!(fetch(data[..36].to_vec()).is_none());
+        assert!(fetch(b"GIF89a".to_vec()).is_none());
+        assert!(fetch(vec![0xff, 0xd8, 0xff, 0xe0, 0, 16]).is_none());
+    }
+
+    #[test]
     fn cancellation_closes_both_remux_files_while_the_producer_is_idle() {
         let dir = tempfile::tempdir().unwrap();
         let ticket = Ticket::default();

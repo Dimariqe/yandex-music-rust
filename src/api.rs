@@ -53,6 +53,7 @@ struct PlaylistSlot {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Track {
     pub local: Option<std::sync::Arc<std::path::PathBuf>>,
+    pub(crate) folder_art_only: bool,
     pub queue_index: Option<usize>,
     pub revisiting: bool,
     /// Ревизия и серверная позиция строки, выбранной пользователем.
@@ -497,6 +498,7 @@ pub(crate) fn parse_track(v: &Value) -> Option<Track> {
     let flag = |k: &str| li.and_then(|l| l.get(k)).and_then(|x| x.as_bool()).unwrap_or(false);
     Some(Track {
         local: None,
+        folder_art_only: false,
         playlist_slot: None,
         queue_index: None,
         revisiting: false,
