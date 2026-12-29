@@ -232,7 +232,8 @@ struct State {
     entity_changes: HashMap<&'static str, HashMap<String, bool>>,
     blob_src: Option<SharedPixelBuffer<Rgba8Pixel>>,
     blob_requested: Option<Instant>,
-    vibe_key: Option<(bool, Option<[u8; 3]>)>,
+    vibe_key: Option<(bool, &'static str)>,
+    blob_key: Option<(bool, &'static str)>,
     /// Анимация пятна: таймер есть, только пока волна играет на экране.
     trailer: Option<(u64, crate::stream::Pending)>,
     transfers: transfers::State,
@@ -474,16 +475,16 @@ impl Ctx {
         let track_color = s.track.as_ref().and_then(|t| t.color);
         let wave_visible = visible && app.get_page() == Page::Wave && !app.get_mini()
             && !app.get_logged_out() && !app.get_fullscreen();
-        if wave_visible {
-            if self.st.borrow_mut().account_reads.wheel_retry.due() {
-                self.load_wheel();
-            }
-            self.sync_vibe(playing_now, track_color);
+        if wave_visible && self.st.borrow_mut().account_reads.wheel_retry.due() {
+            self.load_wheel();
         }
         #[cfg(any(windows, target_os = "macos"))]
         {
             let animate = wave_visible && app.get_motion() && sys::animations_enabled();
             self.wave_visual.show(&ui, animate, playing_now, track_color.filter(|_| playing_now), s.volume);
+        }
+        if wave_visible && !app.get_wave_fact_open() {
+            self.sync_vibe(playing_now, track_color);
         }
 
         if self.st.borrow().trailer.as_ref().is_some_and(|(id, _)| !self.player.selected(*id)) {
@@ -2600,6 +2601,7 @@ fn context(
             blob_src: None,
             blob_requested: None,
             vibe_key: None,
+            blob_key: None,
             trailer: None,
             transfers: Default::default(),
             library: Default::default(),
@@ -5182,51 +5184,73 @@ impl Ctx {
 
     /// Пятно и фон волны: в паузе — исходная картинка и чёрный фон, во время игры — цвета трека.
     fn sync_vibe(self: &Rc<Self>, playing: bool, color: Option<[u8; 3]>) {
-        let key = (playing, if playing { color } else { None });
-        let needs_image = {
-            let st = self.st.borrow();
-            st.blob_src.is_none() && st.blob_requested.is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
-        };
-        if !needs_image && self.st.borrow().vibe_key == Some(key) {
-            return;
-        }
-        self.st.borrow_mut().vibe_key = Some(key);
         let ui = self.ui();
         let app = ui.global::<App>();
-        let bucket = vibe_bucket(color);
-        let stops: Vec<Color> = if playing {
-            bucket.4.iter().map(|c| rgb(*c)).collect()
-        } else {
-            vec![Color::from_rgb_u8(0, 0, 0); 16]
-        };
-        app.set_vibe_edge(stops[11]);
-        app.set_vibe_stops(ModelRc::from(Rc::new(VecModel::from(stops))));
-        let Some(src) = self.st.borrow().blob_src.clone() else {
-            if !needs_image {
+        let bucket = vibe_bucket(color.filter(|_| playing));
+        let key = (playing, bucket.0);
+        if self.st.borrow().vibe_key != Some(key) {
+            self.st.borrow_mut().vibe_key = Some(key);
+            let stops: Vec<Color> = if playing {
+                bucket.4.iter().map(|c| rgb(*c)).collect()
+            } else {
+                vec![Color::from_rgb_u8(0, 0, 0); 16]
+            };
+            app.set_vibe_edge(stops[11]);
+            app.set_vibe_stops(ModelRc::from(Rc::new(VecModel::from(stops))));
+        }
+        if app.get_wave_frame().size().width > 0 {
+            if self.st.borrow_mut().blob_key.take().is_some() {
+                app.set_blob(Image::default());
+            }
+            return;
+        }
+        let src = {
+            let mut st = self.st.borrow_mut();
+            if st.blob_key == Some(key) {
                 return;
             }
-            self.st.borrow_mut().blob_requested = Some(Instant::now());
-            let w = self.ui.clone();
-            self.images.get(BLOB_URL, 400, move |img| {
-                with_ctx(|c| {
-                    c.st.borrow_mut().blob_src = img.to_rgba8();
-                    c.st.borrow_mut().vibe_key = None;
-                    if let Some(ui) = w.upgrade() {
-                        ui.global::<App>().set_blob(img.clone());
-                    }
+            if let Some(src) = st.blob_src.clone() {
+                st.blob_key = Some(key);
+                Some(src)
+            } else {
+                if st
+                    .blob_requested
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+                {
+                    return;
+                }
+                st.blob_requested = Some(Instant::now());
+                None
+            }
+        };
+        if let Some(src) = src {
+            app.set_blob(if playing {
+                recolor(&src, bucket.4[2])
+            } else {
+                Image::from_rgba8(src)
+            });
+            return;
+        }
+        self.images.get(BLOB_URL, 400, move |img| {
+            with_ctx(|c| {
+                let Some(src) = img.to_rgba8() else { return };
+                c.st.borrow_mut().blob_src = Some(src);
+                let ui = c.ui();
+                let app = ui.global::<App>();
+                if app.get_page() == Page::Wave
+                    && !app.get_logged_out()
+                    && !app.get_mini()
+                    && !app.get_fullscreen()
+                    && !app.get_wave_fact_open()
+                    && c.window_visible(&ui)
+                {
                     let s = c.player.state();
                     let color = s.track.as_ref().and_then(|t| t.color);
                     let playing = s.playing && c.st.borrow().started;
                     c.sync_vibe(playing, color);
-                })
-            });
-            return;
-        };
-        if playing {
-            app.set_blob(recolor(&src, bucket.4[2]));
-        } else {
-            app.set_blob(Image::from_rgba8(src));
-        }
+                }
+            })
+        });
     }
 
     // ---------- настройки звука ----------
@@ -5391,7 +5415,7 @@ impl Ctx {
         if t.local.is_some() { self.toast("Трек хранится на устройстве"); return; }
         #[cfg(any(windows, target_os = "macos"))]
         if !self.player.is_liked(&t.id) && self.st.borrow().displayed_track.as_ref().is_some_and(|shown| shown.id == t.id) {
-            self.wave_visual.like();
+            self.wave_visual.like(&self.ui());
         }
         self.player.send(Cmd::LikeTrack(t));
     }

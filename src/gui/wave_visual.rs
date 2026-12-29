@@ -59,23 +59,42 @@ impl WaveVisual {
             let weak = Rc::downgrade(&state);
             let window = ui.as_weak();
             let mut animation = Animation::new();
-            let mut cadence=Duration::from_millis(33);
-            state.fallback.start(slint::TimerMode::Repeated, Duration::from_millis(33), move || {
-                let (Some(wave), Some(ui)) = (weak.upgrade(), window.upgrade()) else { return };
-                let style = wave.style.get();
-                if !wave.enabled.get() || !style.playing { return; }
-                let gpu = wave.last_gpu.get().is_some_and(|at| at.elapsed() < Duration::from_millis(350));
-                let interval = Duration::from_millis(if gpu { 400 } else { cadence.as_millis() as u64 });
-                if wave.fallback.interval() != interval { wave.fallback.set_interval(interval); }
-                if !gpu {
-                    wave.spectrum.active.store(style.volume > 0.0, Ordering::Relaxed);
-                    let start=Instant::now();
-                    let frame = software_frame(&animation.advance(style, &wave.spectrum));
-                    let target=(start.elapsed().as_millis()*5).clamp(16,66) as u64;
-                    cadence=Duration::from_millis((cadence.as_millis() as u64*7+target)/8);
-                    ui.global::<App>().set_wave_frame(Image::from_rgba8(frame));
-                }
-            });
+            let mut cadence = Duration::from_millis(33);
+            state.fallback.start(
+                slint::TimerMode::Repeated,
+                Duration::from_millis(33),
+                move || {
+                    let (Some(wave), Some(ui)) = (weak.upgrade(), window.upgrade()) else {
+                        return;
+                    };
+                    let style = wave.style.get();
+                    if !wave.enabled.get() || !style.animated() {
+                        wave.fallback.stop();
+                        wave.spectrum.active.store(false, Ordering::Relaxed);
+                        return;
+                    }
+                    let gpu = wave
+                        .last_gpu
+                        .get()
+                        .is_some_and(|at| at.elapsed() < Duration::from_millis(350));
+                    let interval =
+                        Duration::from_millis(if gpu { 400 } else { cadence.as_millis() as u64 });
+                    if wave.fallback.interval() != interval {
+                        wave.fallback.set_interval(interval);
+                    }
+                    if !gpu {
+                        wave.spectrum
+                            .active
+                            .store(style.playing && style.volume > 0.0, Ordering::Relaxed);
+                        let start = Instant::now();
+                        let frame = software_frame(&animation.advance(style, &wave.spectrum));
+                        let target = (start.elapsed().as_millis() * 5).clamp(16, 66) as u64;
+                        cadence =
+                            Duration::from_millis((cadence.as_millis() as u64 * 7 + target) / 8);
+                        ui.global::<App>().set_wave_frame(Image::from_rgba8(frame));
+                    }
+                },
+            );
             state.fallback.stop();
         }
         let wave = state.clone();
@@ -161,11 +180,8 @@ impl WaveVisual {
         let liked_at = self.style.get().liked_at.filter(|at| enabled && at.elapsed() < Duration::from_millis(1650));
         let previous = self.style.replace(Style { color, playing, volume, liked_at });
         #[cfg(windows)]
-        if enabled && playing {
-            if !self.fallback.running() {
-                self.fallback.set_interval(Duration::from_millis(33));
-                self.fallback.restart();
-            }
+        if enabled && self.style.get().animated() {
+            self.ensure_fallback();
         } else {
             self.fallback.stop();
             self.last_gpu.set(None);
@@ -181,9 +197,20 @@ impl WaveVisual {
         }
     }
 
-    pub(super) fn like(&self) {
-        if self.enabled.get() {
+    #[cfg(windows)]
+    fn ensure_fallback(&self) {
+        if !self.fallback.running() {
+            self.fallback.set_interval(Duration::from_millis(33));
+            self.fallback.restart();
+        }
+    }
+
+    pub(super) fn like(&self, ui: &AppWindow) {
+        if self.enabled.get() && !ui.global::<App>().get_wave_fact_open() {
             self.style.set(Style { liked_at: Some(Instant::now()), ..self.style.get() });
+            #[cfg(windows)]
+            self.ensure_fallback();
+            ui.window().request_redraw();
         }
     }
 }
@@ -454,6 +481,19 @@ mod tests {
         assert!(!wave.fallback.running());
         assert!(!spectrum.active.load(Ordering::Relaxed));
         assert_eq!(app.get_wave_frame(), frame);
+        wave.like(&ui);
+        tick(36);
+        assert!(wave.fallback.running());
+        assert!(!spectrum.active.load(Ordering::Relaxed));
+        let reaction = app.get_wave_frame();
+        assert_ne!(reaction, frame);
+        wave.style.set(Style {
+            liked_at: Some(Instant::now() - Duration::from_secs(2)),
+            ..wave.style.get()
+        });
+        tick(450);
+        assert!(!wave.fallback.running());
+        assert_eq!(app.get_wave_frame(), reaction);
         wave.show(&ui, true, true, Some([25, 70, 180]), 0.0);
         tick(36);
         assert!(wave.fallback.running());
@@ -463,6 +503,8 @@ mod tests {
         tick(450);
         assert!(!wave.fallback.running());
         assert_eq!(app.get_wave_frame().size().width, 0);
+        wave.like(&ui);
+        assert!(!wave.fallback.running());
     }
 
     #[test]

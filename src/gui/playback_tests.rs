@@ -3228,6 +3228,52 @@ fn changing_editions_and_closing_artwork_cannot_leave_the_old_image_or_song_deta
 }
 
 #[test]
+fn animated_wave_uses_only_the_live_frame_and_restores_the_current_static_palette() {
+    let (ctx, ui, _net, commands) = test_view(Api::new(""));
+    let app = ui.global::<App>();
+    app.set_page(Page::Wave);
+    let frame = Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::new(112, 112));
+    app.set_wave_frame(frame.clone());
+    ctx.sync_vibe(true, Some([255, 0, 0]));
+    assert!(ctx.st.borrow().blob_requested.is_none());
+    assert_eq!(app.get_blob().size().width, 0);
+    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(4, 4);
+    buffer.make_mut_bytes().fill(128);
+    ctx.st.borrow_mut().blob_src = Some(buffer.clone());
+    let current = [36, 56, 213];
+    ctx.sync_vibe(true, Some(current));
+    let bucket = vibe_bucket(Some(current));
+    assert_eq!(app.get_vibe_edge(), rgb(bucket.4[11]));
+    assert_eq!(app.get_blob().size().width, 0);
+    assert_eq!(app.get_wave_frame(), frame);
+    app.set_wave_frame(Image::default());
+    ctx.sync_vibe(true, Some(current));
+    let fallback = app.get_blob();
+    assert_eq!(
+        fallback.to_rgba8().unwrap().as_bytes(),
+        recolor(&buffer, bucket.4[2]).to_rgba8().unwrap().as_bytes()
+    );
+    let nearby = [36, 56, 214];
+    assert_eq!(vibe_bucket(Some(nearby)).0, bucket.0);
+    ctx.sync_vibe(true, Some(nearby));
+    assert_eq!(app.get_blob(), fallback);
+    app.set_wave_frame(frame);
+    ctx.sync_vibe(true, Some(nearby));
+    assert_eq!(app.get_blob().size().width, 0);
+    app.set_wave_frame(Image::default());
+    ctx.sync_vibe(false, Some(nearby));
+    assert_eq!(
+        app.get_blob().to_rgba8().unwrap().as_bytes(),
+        buffer.as_bytes()
+    );
+    assert!(app
+        .get_vibe_stops()
+        .iter()
+        .all(|c| c == Color::from_rgb_u8(0, 0, 0)));
+    assert!(commands().is_empty());
+}
+
+#[test]
 fn wave_retries_back_off_once_per_failure_and_expire_with_the_song() {
     let (ctx, ui, _, _) = test_view(Api::new(""));
     let app = ui.global::<App>();
