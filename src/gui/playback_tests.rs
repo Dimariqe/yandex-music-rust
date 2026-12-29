@@ -729,8 +729,8 @@ fn retrying_saved_login_and_requesting_a_new_code_are_distinct() {
     app.on_login_start(move |fresh| calls.borrow_mut().push(fresh));
     ui.window().set_size(slint::LogicalSize::new(960.0, 640.0));
     ui.show().unwrap();
-    let click = |x| {
-        let position = slint::LogicalPosition::new(x, 377.0);
+    let click = |x: i32, y: i32| {
+        let position = slint::LogicalPosition::new(x as f32, y as f32);
         let button = PointerEventButton::Left;
         ui.window()
             .dispatch_event(WindowEvent::PointerMoved { position });
@@ -738,22 +738,51 @@ fn retrying_saved_login_and_requesting_a_new_code_are_distinct() {
             .dispatch_event(WindowEvent::PointerPressed { position, button });
         ui.window()
             .dispatch_event(WindowEvent::PointerReleased { position, button });
+        let hits = actions.take();
+        assert!(hits.len() <= 1, "{x} {y} {hits:?}");
+        hits.first().copied()
+    };
+    let button_row = |first| {
+        let rows: Vec<_> = (320..430)
+            .step_by(5)
+            .filter(|&y| click(304, y) == Some(first))
+            .collect();
+        assert!(rows.len() >= 7, "{rows:?}");
+        rows[rows.len() / 2]
     };
     view_time(50);
-    click(335.0);
-    click(490.0);
-    assert_eq!(actions.take(), [false, true]);
+    let y = button_row(false);
+    let mut retry = Vec::new();
+    let mut fresh = Vec::new();
+    for x in (288..672).step_by(5) {
+        match click(x, y) {
+            Some(false) => retry.push(x),
+            Some(true) => fresh.push(x),
+            None => (),
+        }
+    }
+    assert!(retry.len() >= 6 && fresh.len() >= 6, "{retry:?} {fresh:?}");
+    assert!(retry.last().unwrap() < fresh.first().unwrap());
+    let left = retry[retry.len() / 2];
+    let right = fresh[fresh.len() / 2];
+    assert_eq!(click(left, y), Some(false));
+    assert_eq!(click(right, y), Some(true));
     app.set_restoring_login(true);
     view_time(50);
-    click(335.0);
-    click(490.0);
-    assert!(actions.borrow().is_empty());
+    assert_eq!(click(left, y), None);
+    assert_eq!(click(right, y), None);
     app.set_restoring_login(false);
     app.set_login_retry(false);
     view_time(50);
-    click(335.0);
-    click(490.0);
-    assert_eq!(actions.take(), [true]);
+    let y = button_row(true);
+    assert_eq!(click(304, y), Some(true));
+    let single = (293..672)
+        .step_by(5)
+        .map(|x| click(x, y))
+        .collect::<Vec<_>>();
+    let width = single.iter().take_while(|hit| **hit == Some(true)).count();
+    assert!(width >= 6 && width < single.len(), "{single:?}");
+    assert!(single[width..].iter().all(Option::is_none));
     ui.hide().unwrap();
 }
 
