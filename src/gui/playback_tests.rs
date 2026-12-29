@@ -892,6 +892,68 @@ fn track_menu_and_ratings_stay_on_the_song_the_listener_saw() {
 }
 
 #[test]
+fn space_toggles_playback_once_and_keeps_spaces_in_the_search_field() {
+    use winit::event::Ime;
+    use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+
+    let (_ctx, ui, _, _) = test_view(Api::local("127.0.0.1:1".parse().unwrap()));
+    let app = ui.global::<App>();
+    app.set_page(Page::Wave);
+    app.set_has_track(true);
+    app.set_motion(false);
+    let plays = Rc::new(Cell::new(0));
+    let count = plays.clone();
+    app.on_play_pause(move || count.set(count.get() + 1));
+    ui.window().set_size(slint::LogicalSize::new(1170., 756.));
+    ui.show().unwrap();
+    view_time(200);
+    let keys = shortcuts::Shortcuts::default();
+    let space = |repeat| keys.pressed(&ui, PhysicalKey::Code(KeyCode::Space), repeat);
+    assert!(space(false));
+    for _ in 0..15 {
+        assert!(space(true));
+    }
+    assert_eq!(plays.get(), 1);
+    keys.modifiers.set(ModifiersState::CONTROL);
+    assert!(!space(false));
+    keys.reset();
+    keys.ime(&Ime::Preedit("т".to_string(), Some((0, 0))));
+    assert!(!space(false));
+    keys.reset();
+    app.set_quick_open(true);
+    assert!(!space(false));
+    app.set_quick_open(false);
+    app.set_fullscreen(true);
+    assert!(space(false));
+    assert_eq!(plays.get(), 2);
+    app.set_fullscreen(false);
+    app.set_macos(true);
+    app.set_windows(false);
+    app.set_page(Page::Search);
+    view_time(240);
+    let position = slint::LogicalPosition::new(628., 44.);
+    let button = PointerEventButton::Left;
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    ui.window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    ui.window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+    view_time(50);
+    assert!(ui.get_editing_text());
+    assert!(!space(false));
+    for text in ["а", " ", "б"] {
+        ui.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.into() });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: text.into() });
+    }
+    assert_eq!(app.get_search_text(), "а б");
+    assert_eq!(plays.get(), 2);
+    ui.hide().unwrap();
+}
+
+#[test]
 fn search_replaces_actions_immediately_and_allows_retrying_the_same_query() {
     let (ctx, ui, net, commands) = test_view(Api::new(""));
     let app = ui.global::<App>();

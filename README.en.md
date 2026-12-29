@@ -164,7 +164,7 @@ Press <kbd>Ctrl</kbd> + <kbd>K</kbd> on Windows and Linux or <kbd>⌘</kbd> + <k
 | Enter | Open an item or play a track |
 | Alt + Enter on Windows and Linux or ⌥ + Enter on Mac | Play next |
 | Esc | Close the menu or full-screen player |
-| K | Play or pause |
+| Space or K | Play or pause |
 | N / P | Next or previous track |
 | J / L or ← / → | Seek back or forward by 2 seconds |
 | ↑ / ↓ | Increase or decrease volume |

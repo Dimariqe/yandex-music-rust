@@ -91,7 +91,7 @@ impl Shortcuts {
                 };
                 app.set_download_offset(offset.clamp(bottom, 0.0));
             }
-            KeyK => app.invoke_play_pause(),
+            KeyK | Space => app.invoke_play_pause(),
             KeyN if track => app.invoke_next(),
             KeyP if track && app.get_can_prev() => app.invoke_prev(),
             KeyL | ArrowRight if track => app.invoke_seek_by(2.0),
