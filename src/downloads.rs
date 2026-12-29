@@ -1,4 +1,6 @@
 use crate::api::Track;
+use crate::audio_decoder::flac32::{self, WideFlac};
+use flac_codec::metadata::{Picture, PictureType, VorbisComment};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -46,7 +48,12 @@ impl Seek for ProbeFile {
     }
 }
 
-fn probe(path: &Path) -> Option<ProbeResult> {
+enum Probe {
+    Standard(ProbeResult),
+    Wide(Box<WideFlac>),
+}
+
+fn probe(path: &Path) -> Option<Probe> {
     let file = File::open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() == 0 {
@@ -57,7 +64,12 @@ fn probe(path: &Path) -> Option<ProbeResult> {
         size: meta.len(),
         remaining: MAX_PROBE,
     };
-    let stream = MediaSourceStream::new(Box::new(source), Default::default());
+    let mut stream = MediaSourceStream::new(Box::new(source), Default::default());
+    if flac32::detected(&mut stream).ok()? {
+        let mut flac = WideFlac::new(stream).ok()?;
+        flac.fill().ok()?;
+        return Some(Probe::Wide(Box::new(flac)));
+    }
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
         hint.with_extension(ext);
@@ -69,6 +81,7 @@ fn probe(path: &Path) -> Option<ProbeResult> {
     symphonia::default::get_probe()
         .format(&hint, stream, &Default::default(), &options)
         .ok()
+        .map(Probe::Standard)
 }
 
 fn embedded(meta: &MetadataRevision) -> Option<Vec<u8>> {
@@ -80,14 +93,21 @@ fn embedded(meta: &MetadataRevision) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn artwork(path: &Path) -> Option<Vec<u8>> {
-    let mut input = probe(path)?;
-    if let Some(bytes) = input
-        .metadata
-        .get()
-        .and_then(|m| m.current().and_then(embedded))
-        .or_else(|| input.format.metadata().current().and_then(embedded))
-    {
-        return Some(bytes);
+    let bytes = match probe(path)? {
+        Probe::Standard(mut input) => input
+            .metadata
+            .get()
+            .and_then(|m| m.current().and_then(embedded))
+            .or_else(|| input.format.metadata().current().and_then(embedded)),
+        Probe::Wide(flac) => flac
+            .metadata()
+            .get_all::<Picture>()
+            .filter(|p| !p.data.is_empty() && p.data.len() <= MAX_ART)
+            .max_by_key(|p| p.picture_type == PictureType::FrontCover)
+            .map(|p| p.data.clone()),
+    };
+    if bytes.is_some() {
+        return bytes;
     }
     let dir = path.parent()?;
     for name in ["cover.jpg", "cover.png", "folder.jpg", "folder.png"] {
@@ -120,28 +140,29 @@ impl Tags {
     fn add(&mut self, meta: &MetadataRevision) {
         for tag in meta.tags() {
             let Some(key) = tag.std_key else { continue };
-            let slot = match key {
-                Key::Artist => &mut self.artist,
-                Key::AlbumArtist => &mut self.album_artist,
-                Key::TrackTitle => &mut self.title,
-                Key::Album => &mut self.album,
-                Key::TrackNumber => {
-                    self.number = tag
-                        .value
-                        .to_string()
-                        .split('/')
-                        .next()
-                        .and_then(|s| s.trim().parse().ok());
-                    continue;
-                }
-                _ => continue,
-            };
-            if slot.is_some() {
-                continue;
+            if matches!(
+                key,
+                Key::Artist | Key::AlbumArtist | Key::TrackTitle | Key::Album | Key::TrackNumber
+            ) {
+                self.assign(key, &tag.value.to_string());
             }
-            let value: String = tag
-                .value
-                .to_string()
+        }
+    }
+
+    fn assign(&mut self, key: Key, value: &str) {
+        let slot = match key {
+            Key::Artist => &mut self.artist,
+            Key::AlbumArtist => &mut self.album_artist,
+            Key::TrackTitle => &mut self.title,
+            Key::Album => &mut self.album,
+            Key::TrackNumber => {
+                self.number = value.split('/').next().and_then(|s| s.trim().parse().ok());
+                return;
+            }
+            _ => return,
+        };
+        if slot.is_none() {
+            let value: String = value
                 .chars()
                 .filter(|c| !c.is_control())
                 .take(512)
@@ -170,8 +191,28 @@ fn file_label(stem: &str) -> (&str, &str, bool) {
     (artist, title, base != stem)
 }
 
-fn local_track(path: PathBuf, root: &Path) -> Option<Track> {
-    let mut input = probe(&path)?;
+fn details(mut input: Probe) -> Option<(Tags, u64)> {
+    let mut tags = Tags::default();
+    let input = match &mut input {
+        Probe::Standard(input) => input,
+        Probe::Wide(flac) => {
+            if let Some(fields) = flac.metadata().get::<VorbisComment>() {
+                for (key, field) in [
+                    (Key::Artist, "ARTIST"),
+                    (Key::AlbumArtist, "ALBUMARTIST"),
+                    (Key::TrackTitle, "TITLE"),
+                    (Key::Album, "ALBUM"),
+                    (Key::TrackNumber, "TRACKNUMBER"),
+                ] {
+                    if let Some(value) = fields.get(field) {
+                        tags.assign(key, value);
+                    }
+                }
+            }
+            let ms = flac.duration().map_or(0, |time| time.as_millis() as u64);
+            return Some((tags, ms));
+        }
+    };
     let params = &input
         .format
         .tracks()
@@ -193,7 +234,6 @@ fn local_track(path: PathBuf, root: &Path) -> Option<Track> {
         })
         .filter(|&n| n <= 31_536_000_000)
         .unwrap_or_default();
-    let mut tags = Tags::default();
     if let Some(meta) = input.metadata.get() {
         if let Some(current) = meta.current() {
             tags.add(current);
@@ -202,6 +242,11 @@ fn local_track(path: PathBuf, root: &Path) -> Option<Track> {
     if let Some(meta) = input.format.metadata().current() {
         tags.add(meta);
     }
+    Some((tags, duration_ms))
+}
+
+fn local_track(path: PathBuf, root: &Path) -> Option<Track> {
+    let (tags, duration_ms) = details(probe(&path)?)?;
     let stem = path.file_stem()?.to_string_lossy();
     let (artist, title, replacement) = file_label(&stem);
     let artist = tags
@@ -541,6 +586,40 @@ mod tests {
             |_, _| {},
         )
         .unwrap()
+    }
+
+    #[test]
+    fn wide_flac_keeps_its_tags_and_cover_and_requires_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = crate::audio_decoder::test_flac32();
+        let file = dir.path().join("wide.flac");
+        let blank = dir.path().join("empty.flac");
+        let cover = b"\xff\xd8\xff\xe0\x00\x10JFIF\0";
+        let tags = crate::tags::Tags {
+            title: "Тишина",
+            artist: "Группа",
+            album: "Сборник",
+            track: Some(2),
+            year: Some(2026),
+            cover: Some(cover),
+        };
+        let mut song = data[..42].to_vec();
+        song[4] = 0;
+        for (kind, body) in crate::tags::flac_blocks(&tags) {
+            song.push(if kind == 6 { 128 | kind } else { kind });
+            song.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+            song.extend_from_slice(&body);
+        }
+        std::fs::write(&blank, &song).unwrap();
+        song.extend_from_slice(&data[42..]);
+        std::fs::write(&file, song).unwrap();
+        let lib = scan(dir.path());
+        assert_eq!(lib.skipped, 1);
+        let selected = lib.select("группа тишина сборник", 0);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].duration_ms, 30);
+        assert_eq!(selected[0].position, Some(2));
+        assert_eq!(artwork(&file).as_deref(), Some(cover.as_slice()));
     }
 
     #[test]
