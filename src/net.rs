@@ -66,6 +66,11 @@ pub(crate) fn interactive(task:impl FnOnce()+Send+'static){
     let _=POOL.send(Box::new(task));
 }
 
+pub(crate) fn transfer(task: impl FnOnce() + Send + 'static) {
+    static POOL: std::sync::LazyLock<std::sync::mpsc::Sender<Work>> = std::sync::LazyLock::new(|| pool(2));
+    let _ = POOL.send(Box::new(task));
+}
+
 pub(crate) fn playback(task:impl FnOnce()+Send+'static){
     static POOL:std::sync::LazyLock<std::sync::mpsc::Sender<Work>>=std::sync::LazyLock::new(||pool(3));
     let _=POOL.send(Box::new(task));

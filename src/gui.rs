@@ -314,6 +314,7 @@ impl Ctx {
         app.set_playing(s.playing);
         app.set_loading(s.loading);
         let visible = self.window_visible(&ui);
+        if visible { self.refresh_saved_tracks(&app); }
         if visible && started && s.playing && !s.loading && s.status == Status::Ready
             && self.st.borrow().cfg.star_prompt_due(crate::config::now_secs())
             && ui.get_can_show_star_prompt()

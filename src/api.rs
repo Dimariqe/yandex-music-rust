@@ -2311,16 +2311,6 @@ let mp3 = || arr.iter().filter(|x| x.get("codec").and_then(|c| c.as_str()) == So
         Ok((str_of(di, "codec"), url.to_string()))
     }
 
-    pub fn cover_bytes(&self, url: &str) -> Option<Vec<u8>> {
-        use std::io::Read;
-        const MAX: u64 = 8 << 20;
-        let resp = self.open(url).ok()?;
-        if resp.content_length().is_some_and(|n| n > MAX) { return None; }
-        let mut bytes = Vec::new();
-        resp.take(MAX + 1).read_to_end(&mut bytes).ok()?;
-        (bytes.len() as u64 <= MAX && image::guess_format(&bytes).is_ok()).then_some(bytes)
-    }
-
     /// Ответ без чтения тела: трек дальше качается по кусочкам.
     pub fn open(&self, url: &str) -> Res<reqwest::blocking::Response> {
         let resp = self.http.get(url).send().map_err(|e| format!("сеть: {}", crate::config::chain(&e)))?;

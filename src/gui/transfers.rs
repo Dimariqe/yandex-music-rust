@@ -1,3 +1,5 @@
+mod http;
+
 use super::*;
 use crate::{audio_decoder::Decoder, stream::Buf};
 use std::collections::VecDeque;
@@ -36,6 +38,11 @@ enum Origin {
 #[derive(Default)]
 struct Ticket {
     stopped: AtomicBool,
+    client: std::sync::OnceLock<Result<http::Client, String>>,
+    completed: std::sync::Mutex<Completed>,
+    changed: AtomicBool,
+    wake: tokio::sync::Notify,
+    reader: std::sync::Mutex<Option<crate::stream::ReadCancel>>,
     files: std::sync::Mutex<Vec<TempPath>>,
 }
 
@@ -46,6 +53,10 @@ impl Ticket {
 
     fn cancel(&self) {
         self.stopped.store(true, Ordering::Release);
+        self.wake.notify_one();
+        if let Some(reader) = self.reader.lock().unwrap().take() {
+            reader.cancel();
+        }
         self.files.lock().unwrap().clear();
     }
 
@@ -57,12 +68,13 @@ impl Ticket {
     }
 
     fn stage(&self, dir: &Path) -> Result<(std::fs::File, Part<'_>), String> {
-        let mut files = self.files.lock().unwrap();
         self.check()?;
         let (file, temp) = NamedTempFile::new_in(dir)
             .map_err(|e| format!("Нет доступа к папке: {e}"))?
             .into_parts();
         let path = temp.to_path_buf();
+        let mut files = self.files.lock().unwrap();
+        self.check()?;
         files.push(temp);
         Ok((file, Part { owner: self, path }))
     }
@@ -214,7 +226,6 @@ fn reusable_audio(buf: &Arc<Buf>, flac: bool, catalog_only: bool) -> bool {
 }
 
 struct Destination<'a> {
-    api: &'a Api,
     dir: &'a Path,
     track: &'a Track,
     stem: String,
@@ -252,7 +263,7 @@ impl Destination<'_> {
         let t = self.track;
         progress.check()?;
         let cover = if remux || add_tag {
-            t.cover_url(400).and_then(|u| self.api.cover_bytes(&u))
+            t.cover_url(400).and_then(|u| progress.stop.cover(&u))
         } else {
             None
         };
@@ -315,15 +326,22 @@ impl Destination<'_> {
 
     fn save_buffer(&self, buf: &Arc<Buf>, progress: &mut Progress<'_>) -> Result<PathBuf, String> {
         use symphonia::core::io::MediaSource;
-        let reader = buf.reader();
+        let reader = {
+            let mut active = progress.stop.reader.lock().unwrap();
+            progress.check()?;
+            let (reader, cancel) = buf.interruptible();
+            *active = Some(cancel);
+            reader
+        };
         let size = reader.byte_len();
         let origin = if buf.replacement {
             Origin::Replacement
         } else {
             Origin::Playback
         };
-        self.write(reader, size, origin, progress)
-            .map_err(Failure::message)
+        let result = self.write(reader, size, origin, progress);
+        progress.stop.reader.lock().unwrap().take();
+        result.map_err(Failure::message)
     }
 }
 
@@ -342,7 +360,6 @@ fn save_track(
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("Нет доступа к папке: {e}"))?;
     let dest = Destination {
-        api,
         dir,
         track: t,
         stem: track_file_stem(t),
@@ -402,7 +419,7 @@ fn save_track(
             (api.stream_url(&t.id), Origin::Stream)
         };
         progress.check()?;
-        let mut response = match url.and_then(|url| api.open(&url)) {
+        let mut response = match url.and_then(|url| progress.stop.open(&url)) {
             Ok(r) => r,
             Err(e) => {
                 last = e;
@@ -416,6 +433,13 @@ fn save_track(
         }
     }
     Err(last)
+}
+
+#[derive(Default)]
+struct Completed {
+    saved: usize,
+    failed: Vec<usize>,
+    problem: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -438,8 +462,6 @@ impl Batch {
         mut save: impl FnMut(&Track, &mut Progress<'_>) -> Result<PathBuf, String>,
         mut notify: impl FnMut(usize, f32, &str),
     ) -> Outcome {
-        let mut result = Outcome::default();
-        let mut errors = Vec::new();
         let mut last_update = None;
         for (i, t) in self.tracks.iter().enumerate().skip(self.offset) {
             let mut report = |fraction| {
@@ -457,30 +479,41 @@ impl Batch {
                 report: &mut report,
             };
             match progress.check().and_then(|_| save(t, &mut progress)) {
-                Ok(_) => result.saved += 1,
-                Err(_) if stop.cancelled() => {
-                    result.remaining = Some(Self {
-                        offset: i,
-                        ..self.clone()
-                    });
-                    break;
+                Ok(_) => {
+                    stop.completed.lock().unwrap().saved += 1;
+                    stop.changed.store(true, Ordering::Release);
                 }
+                Err(_) if stop.cancelled() => break,
                 Err(e) => {
-                    if result.problem.is_none() {
-                        result.problem = Some(problem_label(&e));
-                    }
-                    errors.push(t.clone());
+                    let mut done = stop.completed.lock().unwrap();
+                    done.problem.get_or_insert_with(|| problem_label(&e));
+                    done.failed.push(i);
                 }
             }
         }
-        if !errors.is_empty() {
-            result.failed = Some(Self {
-                tracks: errors.into(),
+        self.outcome(stop)
+    }
+
+    fn outcome(&self, ticket: &Ticket) -> Outcome {
+        let done = ticket.completed.lock().unwrap();
+        let offset = self.offset + done.saved + done.failed.len();
+        Outcome {
+            saved: done.saved,
+            problem: done.problem,
+            remaining: (offset < self.tracks.len()).then(|| Self {
+                offset,
+                ..self.clone()
+            }),
+            failed: (!done.failed.is_empty()).then(|| Self {
+                tracks: done
+                    .failed
+                    .iter()
+                    .map(|&i| self.tracks[i].clone())
+                    .collect(),
                 offset: 0,
                 ..self.clone()
-            });
+            }),
         }
-        result
     }
 }
 
@@ -537,6 +570,18 @@ impl State {
         *self = Self::default();
     }
 
+    pub(super) fn take_changes(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|t| t.changed.swap(false, Ordering::AcqRel))
+    }
+
+    fn interrupt(&self) -> Option<Outcome> {
+        let ticket = self.active.as_ref()?;
+        ticket.cancel();
+        Some(self.queue.front()?.outcome(ticket))
+    }
+
     fn owns(&self, flag: &Arc<Ticket>) -> bool {
         self.active
             .as_ref()
@@ -545,7 +590,10 @@ impl State {
 
     fn add(&mut self, job: Batch) {
         if !self.running() && self.queue.is_empty() {
-            self.reset();
+            self.total = 0;
+            self.saved = 0;
+            self.failed = 0;
+            self.problem = None;
         }
         self.total += job.len();
         self.queue.push_back(job);
@@ -566,7 +614,7 @@ impl State {
         if self.running() {
             return None;
         }
-        let job = self.queue.pop_front()?;
+        let job = self.queue.front()?.clone();
         let flag = Arc::new(Ticket::default());
         self.active = Some(flag.clone());
         Some((job, flag))
@@ -574,6 +622,7 @@ impl State {
 
     fn complete(&mut self, outcome: Outcome) -> bool {
         let stopped = self.active.take().is_some_and(|v| v.cancelled());
+        self.queue.pop_front();
         self.saved += outcome.saved;
         if let Some(job) = outcome.failed {
             self.failed += job.len();
@@ -601,7 +650,13 @@ impl State {
                 failed_count(self.failed)
             )
         } else {
-            format!("Сохранено {} из {}", self.saved, self.total)
+            let saved = format!("Сохранено {} из {}", self.saved, self.total);
+            if self.retry.is_empty() {
+                saved
+            } else {
+                let pending = self.retry.iter().map(Batch::len).sum::<usize>();
+                format!("{saved} · В ожидании {pending}")
+            }
         }
     }
 }
@@ -647,6 +702,13 @@ impl Ctx {
         } else {
             self.toast(format!("Скачиваем · {count}"));
             self.start_transfer();
+        }
+    }
+
+    pub(super) fn cancel_transfer(self: &Rc<Self>) {
+        let partial = self.st.borrow().transfers.interrupt();
+        if let Some(partial) = partial {
+            self.finish_transfer(partial);
         }
     }
 
@@ -731,7 +793,7 @@ impl Ctx {
                 })
             });
         };
-        crate::net::background(work);
+        crate::net::transfer(work);
     }
 
     fn finish_transfer(self: &Rc<Self>, outcome: Outcome) {
@@ -739,12 +801,18 @@ impl Ctx {
         let tx = &mut st.transfers;
         let stopped = tx.complete(outcome);
         if !tx.queue.is_empty() {
+            let saved = tx.saved;
             drop(st);
             self.start_transfer();
+            if saved > 0 {
+                if let Some(ticket) = &self.st.borrow().transfers.active {
+                    ticket.changed.store(true, Ordering::Release);
+                }
+            }
             return;
         }
         let message = tx.summary(stopped);
-        let retry = if stopped {
+        let retry = if stopped || (tx.failed == 0 && !tx.retry.is_empty()) {
             "Продолжить"
         } else if tx.failed > 0 {
             "Повторить"
@@ -760,7 +828,7 @@ impl Ctx {
         app.set_transfer_retry(retry.into());
         app.set_downloads_status(message.as_str().into());
         if app.get_page() == Page::Downloads {
-            if saved > 0 {
+            if saved > 0 || stopped {
                 self.refresh_downloads();
             }
         } else {
@@ -835,10 +903,8 @@ mod tests {
         let bytes = sample_mp3();
         let (url, close, server) = http_audio(bytes.clone(), bytes.len() as u64 * 2);
         let ticket = Ticket::default();
-        let api = Api::new("");
         let track = task(1);
         let dest = Destination {
-            api: &api,
             dir: dir.path(),
             track: &track,
             stem: track_file_stem(&track),
@@ -846,7 +912,7 @@ mod tests {
         let (started, ready) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             let handle = scope.spawn(|| {
-                let resp = api.open(&url).unwrap();
+                let resp = ticket.open(&url).unwrap();
                 let len = resp.content_length();
                 dest.write(
                     resp,
@@ -873,10 +939,90 @@ mod tests {
             ticket.cancel();
             assert!(std::fs::File::open(&part).is_err());
             assert!(ticket.stage(dir.path()).is_err());
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !handle.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let released = handle.is_finished();
             let _ = close.send(());
             assert!(handle.join().unwrap().is_err());
+            assert!(released, "worker waited for the server to close");
         });
         server.join().unwrap();
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn cancellation_interrupts_response_headers_and_partial_playback_buffers() {
+        use std::{io::BufRead, net::TcpListener, sync::mpsc::channel};
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = server.local_addr().unwrap();
+        let (seen, arrived) = channel();
+        let (close, hold) = channel();
+        let (ended, finished) = channel();
+        let ticket = Ticket::default();
+        std::thread::scope(|scope| {
+            let peer = scope.spawn(move || {
+                let (socket, _) = server.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut lines = io::BufReader::new(&socket).lines();
+                assert!(lines.any(|l| l.unwrap().is_empty()));
+                seen.send(()).unwrap();
+                let _ = hold.recv_timeout(Duration::from_secs(5));
+            });
+            let work = scope.spawn(|| {
+                let url = format!("http://{addr}/delayed-headers");
+                assert!(ticket.open(&url).is_err());
+                ended.send(()).unwrap();
+            });
+            arrived.recv_timeout(Duration::from_secs(4)).unwrap();
+            ticket.cancel();
+            let stopped = finished.recv_timeout(Duration::from_secs(1));
+            let _ = close.send(());
+            work.join().unwrap();
+            peer.join().unwrap();
+            assert!(stopped.is_ok());
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = sample_mp3();
+        let buf = Buf::receiving(bytes.clone(), 2 * bytes.len() as u64);
+        let t = task(1);
+        let dest = Destination {
+            dir: dir.path(),
+            track: &t,
+            stem: track_file_stem(&t),
+        };
+        let (seen, arrived) = channel();
+        let (ended, finished) = channel();
+        let ticket = Ticket::default();
+        std::thread::scope(|scope| {
+            let work = scope.spawn(|| {
+                let result = dest.save_buffer(
+                    &buf,
+                    &mut Progress {
+                        stop: &ticket,
+                        report: &mut |_| {
+                            let _ = seen.send(());
+                        },
+                    },
+                );
+                ended.send(result).unwrap();
+            });
+            arrived.recv_timeout(Duration::from_secs(2)).unwrap();
+            ticket.cancel();
+            assert!(finished
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .is_err());
+            work.join().unwrap();
+        });
+        assert!(!buf.failed());
+        let mut read = vec![0; bytes.len()];
+        buf.reader().read_exact(&mut read).unwrap();
+        assert_eq!(read, bytes);
         assert_eq!(dir.path().read_dir().unwrap().count(), 0);
     }
 
@@ -885,10 +1031,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bytes = sample_mp3();
         let ticket = Ticket::default();
-        let api = Api::new("");
         let track = task(1);
         let dest = Destination {
-            api: &api,
             dir: dir.path(),
             track: &track,
             stem: track_file_stem(&track),
@@ -896,7 +1040,7 @@ mod tests {
         for size in [bytes.len() / 2, bytes.len()] {
             let (url, close, server) = http_audio(bytes[..size].to_vec(), bytes.len() as u64);
             drop(close);
-            let resp = api.open(&url).unwrap();
+            let resp = ticket.open(&url).unwrap();
             let len = resp.content_length();
             let result = dest.write(
                 resp,
@@ -964,6 +1108,88 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_returns_the_remaining_queue_before_a_lookup_finishes() {
+        let mut state = State::default();
+        state.add(batch(1, 6));
+        let (job, flag) = state.next().unwrap();
+        state.add(batch(7, 9));
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let (release, stalled) = std::sync::mpsc::channel();
+        let worker = flag.clone();
+        let thread = std::thread::spawn(move || {
+            job.run(
+                &worker,
+                |t, p| match t.id.as_str() {
+                    "2" => Err("HTTP 403".into()),
+                    "5" => {
+                        ready.send(()).unwrap();
+                        let _ = stalled.recv_timeout(Duration::from_secs(3));
+                        p.check().map(|_| PathBuf::new())
+                    }
+                    _ => Ok(PathBuf::new()),
+                },
+                |_, _, _| {},
+            )
+        });
+        waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(state.take_changes());
+        assert!(!state.take_changes());
+        let interrupted = state.interrupt().unwrap();
+        assert!(state.complete(interrupted));
+        assert_eq!((state.saved, state.failed, state.total), (3, 1, 9));
+        assert!(flag.cancelled());
+        assert!(!state.running());
+        assert!(!state.owns(&flag));
+        state.add(batch(10, 10));
+        let (job, new_flag) = state.next().unwrap();
+        release.send(()).unwrap();
+        let late = thread.join().unwrap();
+        assert_eq!(late.saved, 3);
+        assert!(state.owns(&new_flag));
+        assert!(!state.owns(&flag));
+        assert!(!state.complete(job.run(&new_flag, |_, _| Ok(PathBuf::new()), |_, _, _| {})));
+        assert_eq!(state.summary(false), "Сохранено 1 из 1 · В ожидании 6");
+        assert!(state.resume());
+        let mut ids = Vec::new();
+        while let Some((job, flag)) = state.next() {
+            let outcome = job.run(
+                &flag,
+                |t, _| {
+                    ids.push(t.id.clone());
+                    Ok(PathBuf::new())
+                },
+                |_, _, _| {},
+            );
+            assert!(!state.complete(outcome));
+        }
+        assert_eq!(ids, ["2", "5", "6", "7", "8", "9"]);
+        assert_eq!(state.summary(false), "Сохранено 6 из 6");
+        assert!(!state.resume());
+    }
+
+    #[test]
+    fn cancelling_queued_work_before_it_starts_keeps_the_whole_selection() {
+        let mut state = State::default();
+        state.add(batch(15, 16));
+        let (old_job, old_flag) = state.next().unwrap();
+        let outcome = state.interrupt().unwrap();
+        assert!(state.complete(outcome));
+        assert!(state.resume());
+        let (new_job, new_flag) = state.next().unwrap();
+        assert_eq!(new_job.len(), 2);
+        old_job.run(
+            &old_flag,
+            |_, _| panic!("cancelled job started"),
+            |_, _, _| {},
+        );
+        assert!(state.owns(&new_flag));
+        assert!(!state.owns(&old_flag));
+        let outcome = new_job.run(&new_flag, |_, _| Ok(PathBuf::new()), |_, _, _| {});
+        assert!(!state.complete(outcome));
+        assert_eq!(state.summary(false), "Сохранено 2 из 2");
+    }
+
+    #[test]
     fn signout_invalidates_inflight_transfers_and_clears_retry() {
         let mut state = State::default();
         state.add(batch(1, 10));
@@ -981,9 +1207,7 @@ mod tests {
     fn failed_cancelled_and_mislabeled_responses_leave_no_files() {
         let dir = tempfile::tempdir().unwrap();
         let track = task(1);
-        let api = Api::new("");
         let dest = Destination {
-            api: &api,
             dir: dir.path(),
             track: &track,
             stem: track_file_stem(&track),
@@ -1048,9 +1272,7 @@ mod tests {
         let mut t = task(1);
         t.version = "Live".into();
         let raw = sample_mp3();
-        let api = Api::new("");
         let dest = Destination {
-            api: &api,
             dir: dir.path(),
             track: &t,
             stem: track_file_stem(&t),

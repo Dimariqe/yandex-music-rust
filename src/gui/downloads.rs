@@ -10,6 +10,7 @@ pub(super) struct State {
     revision: u64,
     filters: Option<(SharedString, i32)>,
     timer: Option<Timer>,
+    next_check: Option<Instant>,
 }
 
 #[test]
@@ -101,6 +102,7 @@ impl Ctx {
         }
         d.view = Default::default();
         d.filters = None;
+        d.next_check = None;
         drop(st);
         let ui = self.ui();
         let app = ui.global::<App>();
@@ -110,6 +112,26 @@ impl Ctx {
         app.set_download_scan(SharedString::new());
         app.set_download_error(SharedString::new());
         app.set_download_summary(SharedString::new());
+    }
+
+    pub(super) fn refresh_saved_tracks(self: &Rc<Self>, app: &App<'_>) {
+        if app.get_page() != Page::Downloads
+            || !app.get_transfer_active()
+            || !app.get_download_scan().is_empty()
+        {
+            return;
+        }
+        let st = self.st.borrow();
+        if st
+            .downloads
+            .next_check
+            .is_some_and(|at| Instant::now() < at)
+            || !st.transfers.take_changes()
+        {
+            return;
+        }
+        drop(st);
+        self.refresh_downloads();
     }
 
     pub(super) fn refresh_downloads(self: &Rc<Self>) {
@@ -135,6 +157,7 @@ impl Ctx {
         app.set_download_error(SharedString::new());
         app.set_download_scan("Проверяем папку…".into());
         let work = move || {
+            let started = Instant::now();
             let result = Catalog::scan(root, &old, &stop, |i, n| {
                 let cancel = stop.clone();
                 let _ = slint::invoke_from_event_loop(move || {
@@ -158,6 +181,11 @@ impl Ctx {
                     let ui = c.ui();
                     let app = ui.global::<App>();
                     app.set_download_scan(SharedString::new());
+                    let pause = started
+                        .elapsed()
+                        .saturating_mul(5)
+                        .clamp(Duration::from_secs(2), Duration::from_secs(15));
+                    c.st.borrow_mut().downloads.next_check = Some(Instant::now() + pause);
                     match result {
                         Ok(catalog) => {
                             if !Arc::ptr_eq(
@@ -348,10 +376,7 @@ impl Ctx {
             return;
         }
         match action {
-            "cancel" if app.get_transfer_active() => {
-                self.st.borrow().transfers.stop();
-                app.set_downloads_status("Останавливаем скачивание…".into());
-            }
+            "cancel" if app.get_transfer_active() => self.cancel_transfer(),
             "retry" => self.resume_transfer(),
             "dismiss" if !app.get_transfer_active() => {
                 self.st.borrow_mut().transfers.reset();
