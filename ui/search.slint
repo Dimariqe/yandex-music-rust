@@ -159,7 +159,6 @@ export component SearchPage inherits Rectangle {
                         x: floor(i / 4) * (col-w + 24px);
                         y: 44px + mod(i, 4) * 56px;
                         width: col-w;
-                        visible: i < 8;
                         line: r;
                         index: i;
                         play => { App.play-chart(i); }

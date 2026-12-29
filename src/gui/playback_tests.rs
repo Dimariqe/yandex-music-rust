@@ -1883,6 +1883,98 @@ fn artist_preview_plays_the_full_list_and_an_older_selection_cannot_replace_the_
 }
 
 #[test]
+fn artists_reuse_the_monthly_top_without_loading_the_album_tab() {
+    use crate::api::{Artist, TopArtist};
+    let (ctx, ui, net, _) = test_view(Api::new(""));
+    let app = ui.global::<App>();
+    let catalogue = |id: &str| {
+        Data::Collection(Collection {
+            top_artists: vec![TopArtist {
+                artist: Artist {
+                    id: id.into(),
+                    name: id.into(),
+                    cover: Some(format!("test/top/{id}/%%")),
+                    color: None,
+                },
+                seconds: 1250,
+                position: 1,
+                progress: "same".into(),
+            }],
+            album_tabs: vec![(
+                "Альбомы".into(),
+                vec![crate::api::parse_album(
+                    &serde_json::json!({"id":33,"title":"Альбом","coverUri":"test/album/33/%%"}),
+                )
+                .unwrap()],
+            )],
+            ..Default::default()
+        })
+    };
+    net.seed("collection", Some(Ok(catalogue("12"))));
+    app.set_page(Page::Artists);
+    ctx.show_my_top();
+    let top = app.get_top_artists();
+    for _ in 0..15 {
+        ctx.refresh();
+    }
+    assert!(std::ptr::eq(top.as_any(), app.get_top_artists().as_any()));
+    assert_eq!(app.get_albums().row_count(), 0);
+    net.seed("collection", Some(Ok(catalogue("19"))));
+    ctx.refresh();
+    ctx.images.paint_pending();
+    let shown = app.get_top_artists().row_data(0).unwrap();
+    assert_eq!(shown.name, "19");
+    assert!(shown.cover.size().width > 0);
+    assert_eq!(top.row_data(0).unwrap().cover.size().width, 0);
+    ctx.navigate(Page::Collection, None, true);
+    ctx.images.paint_pending();
+    assert_eq!(app.get_albums().row_data(0).unwrap().title, "Альбом");
+    assert!(app.get_albums().row_data(0).unwrap().cover.size().width > 0);
+}
+
+#[test]
+fn search_chart_previews_eight_rows_but_continues_through_the_entire_list() {
+    use crate::api::{ChartTrack, SearchLanding};
+    let (ctx, ui, net, commands) = test_view(Api::new(""));
+    let app = ui.global::<App>();
+    let chart = (1..=100)
+        .map(|id| {
+            let mut track = view_track(id);
+            track.cover = Some(format!("test/chart/{id}/%%"));
+            ChartTrack {
+                track,
+                position: id as u32,
+                progress: "up".into(),
+            }
+        })
+        .collect();
+    net.seed(
+        "search-landing",
+        Some(Ok(Data::SearchLanding(SearchLanding {
+            chart,
+            ..Default::default()
+        }))),
+    );
+    ctx.refresh_search();
+    ctx.images.paint_pending();
+    let rows = app.get_search_chart();
+    assert_eq!(rows.row_count(), 8);
+    assert!(rows.iter().all(|r| r.item.cover.size().width > 0));
+    app.invoke_play_chart(7);
+    let Some(Cmd::PlayList {
+        tracks, start: 7, ..
+    }) = commands().pop()
+    else {
+        panic!()
+    };
+    assert_eq!(tracks.len(), 100);
+    assert_eq!(tracks[8].id, "9");
+    ctx.release_page(Page::Search);
+    assert!(ctx.st.borrow().chart.is_empty());
+    assert_eq!(app.get_search_chart().row_count(), 0);
+}
+
+#[test]
 fn history_reusing_one_song_in_different_groups_loads_the_chosen_queue() {
     use crate::history::{Day, Group, Kind};
     let (ctx, ui, net, commands) = test_view(Api::new(""));

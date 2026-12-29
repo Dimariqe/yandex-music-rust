@@ -958,6 +958,7 @@ impl Ctx {
                         let mut st = self.st.borrow_mut();
                         st.list_key = Some(k);
                         st.list_shown = None;
+                        st.cards.remove("familiar-albums");
                         drop(st);
                         self.tracks.clear();
                         app.set_list_current(-1);
@@ -987,6 +988,8 @@ impl Ctx {
                         let mut st = self.st.borrow_mut();
                         st.artist_key = Some(k);
                         st.artist_shown = None;
+                        st.artist_tracks.clear();
+                        st.cards.retain(|name, _| !name.starts_with("ar-"));
                         drop(st);
                         app.set_ar_name(SharedString::new());
                         app.set_ar_listeners(SharedString::new());
@@ -1124,8 +1127,23 @@ impl Ctx {
     }
 
     fn show_my_top(self: &Rc<Self>) {
-        let Some(data) = self.collection() else { return };
+        let Some(net) = self.st.borrow().net.clone() else {
+            return;
+        };
+        let Some(Ok(data)) = net.get("collection") else {
+            return;
+        };
+        if self
+            .st
+            .borrow()
+            .coll_shown
+            .as_ref()
+            .is_some_and(|shown| Arc::ptr_eq(shown, &data))
+        {
+            return;
+        }
         if let Data::Collection(c) = &*data {
+            self.st.borrow_mut().coll_shown = Some(data.clone());
             self.set_top_artists(c);
         }
     }
@@ -1228,6 +1246,7 @@ impl Ctx {
         app.set_playlist_tabs(names(c.playlist_tabs.iter().map(|t| SharedString::from(t.0.as_str())).collect()));
         app.set_album_tabs(names(c.album_tabs.iter().map(|t| SharedString::from(t.0.as_str())).collect()));
         self.show_playlist_tab();
+        self.show_album_tab();
     }
 
     fn set_top_artists(self: &Rc<Self>, c: &crate::api::Collection) {
@@ -1251,11 +1270,12 @@ impl Ctx {
                 })
                 .collect::<Vec<_>>(),
         ));
+        self.images
+            .release_models(&[app.get_top_artists().as_any()]);
         app.set_top_artists(ModelRc::from(top.clone()));
         for (i, a) in c.top_artists.iter().enumerate() {
             self.load_cover(&top, i, a.artist.cover.as_deref(), 191.0, |r, img| r.cover = img);
         }
-        self.show_album_tab();
     }
 
     fn show_playlist_tab(self: &Rc<Self>) {
@@ -1271,6 +1291,7 @@ impl Ctx {
                 .map(|p| CardItem { title: p.title.clone().into(), ..Default::default() })
                 .collect::<Vec<_>>(),
         ));
+        self.images.release_models(&[app.get_playlists().as_any()]);
         app.set_playlists(ModelRc::from(model.clone()));
         for (i, p) in pls.iter().enumerate() {
             self.load_cover(&model, i, p.covers.first().map(|s| s.as_str()), 186.0, |r, img| r.cover = img);
@@ -1292,6 +1313,7 @@ impl Ctx {
                 .map(|a| CardItem { title: a.title.clone().into(), subtitle: a.artists.clone().into(), ..Default::default() })
                 .collect::<Vec<_>>(),
         ));
+        self.images.release_models(&[app.get_albums().as_any()]);
         app.set_albums(ModelRc::from(model.clone()));
         for (i, a) in albums.iter().enumerate() {
             self.load_cover(&model, i, a.cover.as_deref(), 186.0, |r, img| r.cover = img);
@@ -3665,6 +3687,7 @@ impl Ctx {
                 let rows = Rc::new(VecModel::from(
                     l.chart
                         .iter()
+                        .take(8)
                         .map(|c| ChartRow {
                             item: self.track_item(&c.track),
                             pos: c.position.to_string().into(),
@@ -3677,8 +3700,12 @@ impl Ctx {
                         })
                         .collect::<Vec<_>>(),
                 ));
-                for (i, t) in tracks.iter().enumerate() {
-                    let Some(uri) = t.cover.as_deref() else { continue };
+                self.images
+                    .release_models(&[app.get_search_chart().as_any()]);
+                for (i, t) in tracks.iter().take(rows.row_count()).enumerate() {
+                    let Some(uri) = t.cover.as_deref() else {
+                        continue;
+                    };
                     let size = self.size_for(40.0);
                     let weak = Rc::downgrade(&rows);
                     self.images.for_model(&rows, &crate::api::pic(uri, size), size, move |img| {
@@ -5090,6 +5117,7 @@ impl Ctx {
             }
             Page::List => {
                 st.list_shown = None;
+                st.cards.remove("familiar-albums");
                 app.set_familiar_albums(ModelRc::default());
                 app.set_list_current(-1);
                 drop(st);
@@ -5099,6 +5127,8 @@ impl Ctx {
             }
             Page::Artist => {
                 st.artist_shown = None;
+                st.artist_tracks.clear();
+                st.cards.retain(|name, _| !name.starts_with("ar-"));
                 drop(st);
                 app.set_ar_cover(Image::default());
                 app.set_ar_popular(ModelRc::default());
@@ -5108,6 +5138,8 @@ impl Ctx {
             }
             Page::Search => {
                 st.search_shown = None;
+                st.chart = Arc::default();
+                st.cards.retain(|name, _| !name.starts_with("search-"));
                 drop(st);
                 self.clear_results(&app);
                 self.retain_searches();
@@ -5118,6 +5150,8 @@ impl Ctx {
             }
             Page::Collection => {
                 st.coll_shown = None;
+                st.playlists.clear();
+                st.albums.clear();
                 drop(st);
                 app.set_likes_cover(Image::default());
                 app.set_likes_preview(ModelRc::default());
@@ -5145,6 +5179,7 @@ impl Ctx {
                 app.set_grid_tabs(ModelRc::default());
             }
             Page::Artists => {
+                st.coll_shown = None;
                 st.tiles = None;
                 drop(st);
                 app.set_top_artists(ModelRc::default());
