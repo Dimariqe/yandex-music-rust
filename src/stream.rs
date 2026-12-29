@@ -2,7 +2,8 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 /// Сколько ждать следующих байтов, прежде чем считать загрузку оборвавшейся.
@@ -174,6 +175,17 @@ impl Buf {
     }
 
     #[cfg(test)]
+    pub(crate) fn receiving(bytes: Vec<u8>, total: u64) -> Arc<Self> {
+        let state = State {
+            len: Some(total),
+            data: Storage::Memory(bytes),
+            probe_until: Some(Instant::now() + Duration::from_secs(8)),
+            ..Default::default()
+        };
+        Arc::new(Self { state: Mutex::new(state), ..Default::default() })
+    }
+
+    #[cfg(test)]
     pub(crate) fn interrupted(bytes:Vec<u8>)->Arc<Self>{
         let state=State{len:Some(bytes.len() as u64*5),data:Storage::Memory(bytes),err:Some("disconnect".into()),done:true,..Default::default()};
         Arc::new(Self{state:Mutex::new(state),..Default::default()})
@@ -193,14 +205,21 @@ impl Buf {
     }
 
     pub fn reader(self: &Arc<Self>) -> Reader {
-        Reader { buf: self.clone(), pos: 0 }
+        Reader { buf: self.clone(), pos: 0, cancelled: None }
+    }
+
+    pub(crate) fn interruptible(self: &Arc<Self>) -> (Reader, ReadCancel) {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let reader = Reader { buf: self.clone(), pos: 0, cancelled: Some(cancelled.clone()) };
+        (reader, ReadCancel { buf: Arc::downgrade(self), cancelled })
     }
 
     /// Ждёт, пока придёт больше `pos` байтов или загрузка закончится.
-    fn wait_past(&self, pos: u64) -> io::Result<MutexGuard<'_, State>> {
+    fn wait_past(&self, pos: u64, cancelled: Option<&AtomicBool>) -> io::Result<MutexGuard<'_, State>> {
         let mut st = self.state.lock().unwrap();
         let deadline=Instant::now()+STALL;
         while st.data.len() <= pos && !st.done {
+            check_read(cancelled)?;
             let timeout=st.probe_until.unwrap_or(deadline).min(deadline).saturating_duration_since(Instant::now());
             if timeout.is_zero(){return Err(io::Error::new(io::ErrorKind::TimedOut,"истекло время загрузки"));}
             let (next, t) = self.cv.wait_timeout(st, timeout).unwrap();
@@ -213,9 +232,36 @@ impl Buf {
     }
 }
 
+pub(crate) struct ReadCancel {
+    buf: Weak<Buf>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl ReadCancel {
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn cancel(&self) {
+        if self.cancelled.swap(true, Ordering::AcqRel) { return; }
+        if let Some(buf) = self.buf.upgrade().filter(|b| b.finished.get().is_none()) {
+            let _guard = buf.state.lock().unwrap();
+            buf.cv.notify_all();
+        }
+    }
+}
+
+fn check_read(cancelled: Option<&AtomicBool>) -> io::Result<()> {
+    if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(io::ErrorKind::ConnectionAborted.into());
+    }
+    Ok(())
+}
+
 pub struct Reader {
     buf: Arc<Buf>,
     pos: u64,
+    cancelled: Option<Arc<AtomicBool>>,
 }
 
 impl symphonia::core::io::MediaSource for Reader {
@@ -232,13 +278,14 @@ impl symphonia::core::io::MediaSource for Reader {
 impl Read for Reader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() { return Ok(0); }
+        check_read(self.cancelled.as_deref())?;
         let read=|data:&Storage,pos:&mut u64,out:&mut [u8]| {
             let n=data.read_at(*pos,out)?;
             *pos+=n as u64;
             Ok(n)
         };
         if let Some(data)=self.buf.finished.get() { return read(data,&mut self.pos,out); }
-        let st = self.buf.wait_past(self.pos)?;
+        let st = self.buf.wait_past(self.pos, self.cancelled.as_deref())?;
         if let Some(data)=self.buf.finished.get() { return read(data,&mut self.pos,out); }
         let have = st.data.len();
         if self.pos >= have {
@@ -253,6 +300,7 @@ impl Read for Reader {
 
 impl Seek for Reader {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        check_read(self.cancelled.as_deref())?;
         let pos = match to {
             SeekFrom::Start(n) => Some(n),
             SeekFrom::Current(d) => self.pos.checked_add_signed(d),
@@ -261,7 +309,7 @@ impl Seek for Reader {
                 let len = match len {
                     Some(n) => n,
                     None => {
-                        let state=self.buf.wait_past(u64::MAX)?;
+                        let state=self.buf.wait_past(u64::MAX, self.cancelled.as_deref())?;
                         self.buf.finished.get().unwrap_or(&state.data).len()
                     }
                 };
@@ -296,6 +344,37 @@ mod tests {
         drop(guard);
         worker.join().unwrap();
         assert_eq!(result.unwrap(),*b"ab");
+    }
+
+    #[test]
+    fn cancelling_a_blocked_reader_does_not_cancel_its_neighbors() {
+        let buf = Arc::new(Buf::default());
+        let mut playing = buf.reader();
+        for from_end in [true, false] {
+            let (mut pending, cancel) = buf.interruptible();
+            let (send, receive) = std::sync::mpsc::channel();
+            let job = std::thread::spawn(move || {
+                let err = if from_end {
+                    pending.seek(SeekFrom::End(0)).unwrap_err()
+                } else {
+                    pending.read_exact(&mut [0]).unwrap_err()
+                };
+                send.send(err.kind()).unwrap();
+            });
+            std::thread::sleep(Duration::from_millis(20));
+            cancel.cancel();
+            cancel.cancel();
+            assert_eq!(receive.recv_timeout(Duration::from_secs(2)).unwrap(), io::ErrorKind::ConnectionAborted);
+            job.join().unwrap();
+        }
+        let (mut discarded, cancel) = buf.interruptible();
+        cancel.cancel();
+        buf.state.lock().unwrap().data.append(b"ok").unwrap();
+        assert_eq!(discarded.read_exact(&mut [0]).unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        let mut data = [0; 2];
+        playing.read_exact(&mut data).unwrap();
+        assert_eq!(data, *b"ok");
+        assert!(!buf.failed());
     }
 
     #[test]

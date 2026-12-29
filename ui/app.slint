@@ -85,6 +85,10 @@ export component AppWindow inherits Window {
     default-font-size: 16px;
     background: Theme.background-color-primary-enabled-basic;
 
+    out property <bool> editing-text: TextInputInterface.text-input-focused;
+    property <bool> player-overlay: App.fullscreen || App.mini;
+    player-focus := FocusScope { width: 0px; height: 0px; }
+    changed player-overlay => { if player-overlay && root.editing-text { player-focus.focus(); } }
     property <bool> new-vibe: App.page == Page.wave;
     property <bool> offline: App.logged-out && App.page == Page.downloads;
     out property <bool> can-show-star-prompt: !App.library-open && App.project-repository != "" && App.update-version == "" && App.toast == ""

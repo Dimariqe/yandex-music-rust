@@ -9,6 +9,7 @@ mod history_ui;
 mod landing_ui;
 mod multivibe;
 mod quick_actions;
+mod shortcuts;
 mod track_rows;
 mod card_tiles;
 use track_rows::TrackRows;
@@ -2227,6 +2228,8 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
     let p = player.clone();
     app.on_seek(move |s| p.send(Cmd::Seek(s)));
     let p = player.clone();
+    app.on_seek_by(move |s| p.send(Cmd::SeekBy(s)));
+    let p = player.clone();
     app.on_like(move || {
         if let Some(t) = p.state().track {
             with_ctx(|c| c.like(t));
@@ -2542,18 +2545,29 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
         });
     }
 
-    let key_modifiers = Cell::new(winit::keyboard::ModifiersState::empty());
+    let keys = shortcuts::Shortcuts::default();
     ui.window().on_winit_window_event(move |_w, ev| {
         use slint::winit_030::EventResult;
         use winit::event::{ElementState, MouseButton, WindowEvent};
         match ev {
             WindowEvent::ModifiersChanged(modifiers) => {
-                key_modifiers.set(modifiers.state());
+                keys.modifiers.set(modifiers.state());
                 EventResult::Propagate
             }
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+            WindowEvent::Ime(event) => {
+                keys.ime(event);
+                EventResult::Propagate
+            }
+            WindowEvent::Focused(false) => {
+                keys.reset();
+                EventResult::Propagate
+            }
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } if event.state == ElementState::Pressed => {
                 let mut handled = false;
-                with_ctx(|c| handled = c.quick_key(event.physical_key, event.repeat, key_modifiers.get()));
+                with_ctx(|c| {
+                    handled = c.quick_key(event.physical_key, event.repeat, keys.modifiers.get())
+                        || keys.pressed(&c.ui(), event.physical_key, event.repeat);
+                });
                 if handled { EventResult::PreventDefault } else { EventResult::Propagate }
             }
             #[cfg(target_os = "macos")]
@@ -2695,7 +2709,7 @@ fn install_mpris(ui: &AppWindow, player: &Player) {
                 Event::Next => p.send(Cmd::Next),
                 Event::Prev => p.send(Cmd::Prev),
                 Event::Seek(sec) => p.send(Cmd::Seek(sec)),
-                Event::SeekBy(sec) => p.send(Cmd::Seek((s.position + sec).max(0.0))),
+                Event::SeekBy(sec) => p.send(Cmd::SeekBy(sec)),
                 Event::Volume(v) => app.invoke_set_volume(v),
                 Event::Raise => reveal(&ui),
                 Event::Quit => quit(),

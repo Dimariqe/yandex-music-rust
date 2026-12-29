@@ -148,7 +148,7 @@ At the same gain at 1 kHz, a lower Q affects a wider range of neighboring freque
 
 ## Quick actions
 
-Press <kbd>Ctrl</kbd> + <kbd>K</kbd> on Windows or <kbd>⌘</kbd> + <kbd>K</kbd> on Mac. Search for a song, playlist or artist. Leave the search empty for shortcuts to My Wave, your collection and the mini player.
+Press <kbd>Ctrl</kbd> + <kbd>K</kbd> on Windows and Linux or <kbd>⌘</kbd> + <kbd>K</kbd> on Mac. Search for a song, playlist or artist. Leave the search empty for shortcuts to My Wave, your collection and the mini player.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/showcase/keys.webp">
@@ -160,10 +160,20 @@ Press <kbd>Ctrl</kbd> + <kbd>K</kbd> on Windows or <kbd>⌘</kbd> + <kbd>K</kbd>
 
 | Keys | Action |
 | --- | --- |
-| ↑ / ↓ | Move the selection |
+| ↑ / ↓ | Move the selection in the menu |
 | Enter | Open an item or play a track |
-| Alt + Enter on Windows or ⌥ + Enter on Mac | Play next |
-| Esc | Close the menu |
+| Alt + Enter on Windows and Linux or ⌥ + Enter on Mac | Play next |
+| Esc | Close the menu or full-screen player |
+| K | Play or pause |
+| N / P | Next or previous track |
+| J / L or ← / → | Seek back or forward by 2 seconds |
+| ↑ / ↓ | Increase or decrease volume |
+| M | Mute or unmute |
+| F / D | Toggle like or dislike a track in My Wave |
+| R / S | Cycle repeat modes or toggle shuffle |
+| W | Toggle the full-screen player |
+
+Playback shortcuts use the physical keys in the active app window. They stay out of the way when you type in a text field.
 
 The mini player stays on top of other windows. Select **Expand** (Развернуть) to return to the main window. On Mac, you can use media keys and Control Center. In Settings, you can enable Discord status, choose a download folder and save FLAC tracks when available.
 

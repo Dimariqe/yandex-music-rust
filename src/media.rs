@@ -2,10 +2,17 @@ use crate::gui::{App, AppWindow};
 use crate::player::{Cmd, Player};
 use slint::{ComponentHandle, Timer, TimerMode};
 use souvlaki::{
-    MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
+    MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig, SeekDirection,
 };
 use std::cell::RefCell;
 use std::time::Duration;
+
+fn relative_time(direction: SeekDirection, duration: Duration) -> f32 {
+    match direction {
+        SeekDirection::Forward => duration.as_secs_f32(),
+        SeekDirection::Backward => -duration.as_secs_f32(),
+    }
+}
 
 struct Session {
     controls: MediaControls,
@@ -51,6 +58,12 @@ pub fn install(
                     }
                     MediaControlEvent::Next => player.send(Cmd::Next),
                     MediaControlEvent::Previous => player.send(Cmd::Prev),
+                    MediaControlEvent::Seek(direction) => {
+                        player.send(Cmd::SeekBy(relative_time(direction, Duration::from_secs(2))))
+                    }
+                    MediaControlEvent::SeekBy(direction, duration) => {
+                        player.send(Cmd::SeekBy(relative_time(direction, duration)))
+                    }
                     MediaControlEvent::SetPosition(pos) => {
                         player.send(Cmd::Seek(pos.0.as_secs_f32()))
                     }

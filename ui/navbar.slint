@@ -128,9 +128,9 @@ export component Navbar inherits TouchArea {
         spacing: 4px;
         NavLink {
             icon: Icons.nav-search; icon-selected: Icons.nav-search; text: T.t("Поиск"); page: Page.search;
-            if (App.macos || App.windows) && !App.nav-collapsed: Rectangle {
+            if !App.nav-collapsed: Rectangle {
                 x: parent.width - self.width - 12px;
-                width: App.windows ? 52px : 38px;
+                width: App.macos ? 38px : 52px;
                 height: 26px;
                 border-radius: Theme.radius-size-m;
                 background: key-ta.has-hover ? Theme.controls-color-secondary-default-hovered : Theme.controls-color-secondary-default-enabled;
@@ -138,7 +138,7 @@ export component Navbar inherits TouchArea {
                 accessible-label: T.t("Быстрые действия");
                 accessible-action-default => { App.quick-toggle(); }
                 Text {
-                    text: App.windows ? "Ctrl+K" : "⌘K";
+                    text: App.macos ? "⌘K" : "Ctrl+K";
                     font-size: Theme.font-size-label-xs;
                     color: Theme.controls-color-primary-text-enabled;
                     horizontal-alignment: center;

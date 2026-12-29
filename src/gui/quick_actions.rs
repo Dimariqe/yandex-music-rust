@@ -145,7 +145,7 @@ impl Ctx {
             if key == PhysicalKey::Code(KeyCode::Escape) { self.library_open(-1); return true; }
             return false;
         }
-        let shortcut = (app.get_macos() && mods.super_key()) || (app.get_windows() && mods.control_key());
+        let shortcut = mods == if app.get_macos() { winit::keyboard::ModifiersState::SUPER } else { winit::keyboard::ModifiersState::CONTROL };
         if shortcut && key == PhysicalKey::Code(KeyCode::KeyK) {
             if !repeat { self.quick_toggle(); }
             return true;

@@ -120,6 +120,7 @@ pub enum Cmd {
     Next,
     Prev,
     Seek(f32),
+    SeekBy(f32),
     Volume(f32),
     Speed(f32),
     LikeTrack(Track),
@@ -672,6 +673,11 @@ impl PlaybackOutput {
     }
 }
 
+struct PendingSeek {
+    target: f32,
+    cancel: crate::stream::ReadCancel,
+}
+
 struct Engine {
     tx: Sender<Msg>,
     bg: Sender<Job>,
@@ -750,6 +756,7 @@ struct Engine {
     health: output::Health,
     recoveries: u8,
     seek_revision: u64,
+    pending_seek: Option<PendingSeek>,
     tail_indices: VecDeque<usize>,
     appended: VecDeque<Track>,
     horizon_retry: Option<(String,Instant,u8)>,
@@ -838,6 +845,7 @@ impl Engine {
             health: Default::default(),
             recoveries: 0,
             seek_revision: 0,
+            pending_seek: None,
             tail_indices: Default::default(),
             appended: Default::default(),
             horizon_retry: None,
@@ -921,6 +929,7 @@ impl Engine {
         }
         log(format!("аудиовыход: {} → {}", self.out_name.as_deref().unwrap_or("нет"), now.as_deref().unwrap_or("нет")));
         let pos = self.pos();
+        self.cancel_seek();
         self.cancel_overlap();
         self.audio = None;
         self.out_name = None;
@@ -947,12 +956,12 @@ impl Engine {
         if !self.ensure_audio() {
             return false;
         }
-        let Some((decoder,at))=Self::prepare_seek(&buf,pos) else {return false;};
+        let Some((decoder,at))=Self::prepare_seek(buf.reader(),pos) else {return false;};
         self.apply_seek(decoder,at)
     }
 
-    fn prepare_seek(buf:&Arc<Buf>,pos:f32)->Option<(Decoder,f32)> {
-        let mut decoder=Decoder::new(buf.reader()).ok()?;
+    fn prepare_seek(reader: crate::stream::Reader, pos: f32) -> Option<(Decoder, f32)> {
+        let mut decoder = Decoder::new(reader).ok()?;
         let mut at=Duration::try_from_secs_f32(pos.max(0.0)).ok()?;
         if let Some(duration)=decoder.total_duration(){at=at.min(duration.saturating_sub(Duration::from_millis(1)));}
         if !at.is_zero(){decoder.try_seek(at).ok()?;}
@@ -976,18 +985,42 @@ impl Engine {
         true
     }
 
+    fn seek_position(&self) -> f32 {
+        self.pending_seek.as_ref().map_or_else(|| self.pos(), |job| job.target)
+    }
+
+    fn cancel_seek(&mut self) {
+        if let Some(job) = self.pending_seek.take() {
+            job.cancel.cancel();
+        }
+    }
+
     fn seek_track(&mut self, pos: f32) {
         if !self.loaded || !pos.is_finite() { return; }
-        let pos=pos.max(0.0);
-        self.seek_revision=self.seek_revision.wrapping_add(1);
-        if let Some(buf)=self.current_buf.clone().filter(|b| !b.complete() && self.audio.is_some()) {
-            let (gen,revision,tx)=(self.gen,self.seek_revision,self.tx.clone());
+        let pos = if self.media_seconds > 0.0 {
+            pos.clamp(0.0, (self.media_seconds - 0.001).max(0.0))
+        } else {
+            pos.max(0.0)
+        };
+        if let Some(buf) = self.current_buf.as_ref().filter(|b| !b.complete() && self.audio.is_some()) {
+            if let Some(job) = &mut self.pending_seek {
+                if job.target != pos {
+                    job.target = pos;
+                    job.cancel.cancel();
+                }
+                return;
+            }
+            self.seek_revision = self.seek_revision.wrapping_add(1);
+            let (gen, revision, tx) = (self.gen, self.seek_revision, self.tx.clone());
+            let (reader, cancel) = buf.interruptible();
+            self.pending_seek = Some(PendingSeek { target: pos, cancel });
             crate::net::playback(move || {
-                let result=Self::prepare_seek(&buf,pos);
-                let _=tx.send(Msg::SeekReady{gen,revision,result});
+                let result = Self::prepare_seek(reader, pos);
+                let _ = tx.send(Msg::SeekReady { gen, revision, result });
             });
             return;
         }
+        self.cancel_seek();
         if self.audio.is_none() {
             if self.held_pos.is_none() { return; }
             self.held_pos = Some(pos);
@@ -1225,7 +1258,7 @@ impl Engine {
 
     fn stop_audio(&mut self) {
         self.download_ticket=Arc::new(());
-        self.seek_revision=self.seek_revision.wrapping_add(1);
+        self.cancel_seek();
         self.retry_current = false;
         self.mix_probe=None;
         self.song_cue = 0.0; self.song_tempo = None;
@@ -1347,7 +1380,7 @@ impl Engine {
         if self.overlap.as_ref().is_some_and(|overlap| self.queue.front().is_none_or(|t| t.id != overlap.track_id)) {
             self.cancel_overlap();
         }
-        if self.loaded && !self.paused && (self.sink().is_some_and(Sink::empty) && !self.overlap.as_ref().is_some_and(|o| o.rendered)
+        if self.pending_seek.is_none() && self.loaded && !self.paused && (self.sink().is_some_and(Sink::empty) && !self.overlap.as_ref().is_some_and(|o| o.rendered)
             || self.overlap.as_ref().is_some_and(|o| o.sink.get_pos().as_secs_f32()+o.control.correction() >= o.duration.as_secs_f32())) {
             if self.health.failed() || self.current_buf.as_ref().is_some_and(|b|b.failed()) {
                 let position=self.sh().position;
@@ -1386,7 +1419,7 @@ impl Engine {
             (self.notify)();
             return;
         }
-        if self.speed == 1.0 && self.crossfade_seconds > 0 && self.loaded && !self.paused && self.repeat != Repeat::One && self.overlap.is_none() {
+        if self.pending_seek.is_none() && self.speed == 1.0 && self.crossfade_seconds > 0 && self.loaded && !self.paused && self.repeat != Repeat::One && self.overlap.is_none() {
             self.plan_ahead();
             self.begin_overlap();
         }
@@ -1467,8 +1500,12 @@ impl Engine {
                 }));
             }
             Msg::SeekReady{gen,revision,result}=>{
-                if gen!=self.gen || revision!=self.seek_revision || !self.loaded {return;}
-                if result.is_some() && self.overlap.is_some() { self.cancel_overlap(); }
+                if gen != self.gen || revision != self.seek_revision || !self.loaded { return; }
+                let Some(job) = self.pending_seek.take() else { return };
+                if job.cancel.cancelled() {
+                    self.seek_track(job.target);
+                    return;
+                }
                 if result.is_some_and(|(decoder,at)|self.apply_seek(decoder,at)) {
                     self.after_seek();
                 } else {self.error("Не удалось перемотать трек");}
@@ -1566,7 +1603,9 @@ impl Engine {
                 }
             }
             Cmd::Prev => { self.cancel_overlap(); self.prev(); }
-            Cmd::Seek(sec) => {
+            Cmd::Seek(sec) | Cmd::SeekBy(sec) => {
+                if !self.loaded || !sec.is_finite() { return; }
+                let sec = if matches!(c, Cmd::SeekBy(_)) { self.seek_position() + sec } else { sec };
                 self.cancel_overlap();
                 if let Some(l) = &mut self.listen {
                     l.seek = true;
@@ -1575,7 +1614,7 @@ impl Engine {
             }
             Cmd::Speed(speed) => {
                 if ![0.75,1.0,1.25,1.5,2.0].contains(&speed) || speed == self.speed { return; }
-                let pos = self.pos();
+                let pos = self.seek_position();
                 self.cancel_overlap();
                 self.mix_probe = None;
                 self.horizon = None;
@@ -2263,6 +2302,7 @@ impl Engine {
     // ---------- загрузка ----------
 
     fn start_current(&mut self) {
+        self.cancel_seek();
         self.recoveries=0;
         self.health=Default::default();
         self.horizon_retry=None;
@@ -3248,6 +3288,49 @@ mod tests {
             e.cmd(Cmd::Next);
         }
         assert!(e.appended.is_empty());
+    }
+
+    #[test]
+    fn seeks_during_download_keep_only_the_latest_target_and_accumulate_offsets() {
+        let mut audio = b"RIFF".to_vec();
+        audio.extend(1152036u32.to_le_bytes());
+        audio.extend(b"WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00");
+        audio.extend(48000u32.to_le_bytes());
+        audio.extend(96000u32.to_le_bytes());
+        audio.extend(b"\x02\x00\x10\x00data");
+        audio.extend(1152000u32.to_le_bytes());
+        audio.resize(576044, 0);
+        let buf = Buf::receiving(audio, 1152044);
+        let (tx, rx) = mpsc::channel();
+        let mut engine = Engine::new(tx, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+        attach_mixer(&mut engine);
+        engine.current = Some(test_song(1));
+        engine.paused = true;
+        engine.play_loaded((buf.clone(), Decoder::new(buf.reader()).unwrap()));
+        assert!(engine.loaded && engine.paused);
+        for _ in 0..24 {
+            engine.cmd(Cmd::Seek(10.0));
+        }
+        engine.cmd(Cmd::Seek(0.5));
+        engine.cmd(Cmd::SeekBy(2.0));
+        engine.cmd(Cmd::SeekBy(2.0));
+        engine.cmd(Cmd::SeekBy(-1.0));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (engine.pos() - 3.5).abs() > 0.01 {
+            let msg = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("queued seeks stalled behind unread bytes");
+            engine.handle(msg);
+            assert!(engine.sh().error.is_none());
+        }
+        assert!(engine.paused && engine.sink().unwrap().is_paused());
+        engine.cmd(Cmd::Seek(11.0));
+        engine.stop_audio();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&buf) > 2 {
+            assert!(Instant::now() < deadline, "stopped seek still owns audio");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!engine.loaded);
     }
 
     #[test]

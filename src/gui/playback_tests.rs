@@ -319,6 +319,135 @@ fn large_grids_request_only_their_viewport_and_open_absolute_card_indices() {
 }
 
 #[test]
+fn playback_shortcuts_respect_focus_modifiers_and_playback_mode() {
+    use winit::event::Ime;
+    use winit::keyboard::{KeyCode::*, ModifiersState, PhysicalKey};
+
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = AppWindow::new().unwrap();
+    let app = ui.global::<App>();
+    app.set_windows(true);
+    app.set_macos(false);
+    app.set_page(Page::Downloads);
+    app.set_has_track(true);
+    app.set_can_prev(true);
+    app.set_motion(false);
+    app.set_downloads(ModelRc::from(Rc::new(VecModel::from(vec![TrackItem::default()]))));
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let record = |name| {
+        let calls = calls.clone();
+        move || calls.borrow_mut().push(name)
+    };
+    app.on_play_pause(record("play"));
+    app.on_like(record("like"));
+    app.on_dislike(record("dislike"));
+    app.on_prev(record("prev"));
+    app.on_next(record("next"));
+    app.on_cycle_repeat(record("repeat"));
+    app.on_toggle_shuffle(record("shuffle"));
+    let moves = Rc::new(RefCell::new(Vec::new()));
+    let offsets = moves.clone();
+    app.on_seek_by(move |offset| offsets.borrow_mut().push(offset));
+    let weak = ui.as_weak();
+    app.on_set_volume(move |v| weak.unwrap().global::<App>().set_volume(v));
+    let weak = ui.as_weak();
+    app.on_open_fullscreen(move |_| weak.unwrap().global::<App>().set_fullscreen(true));
+    ui.window().set_size(slint::LogicalSize::new(960.0, 640.0));
+    ui.show().unwrap();
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(1));
+    slint::platform::update_timers_and_animations();
+    let keys = shortcuts::Shortcuts::default();
+    let press = |key| keys.pressed(&ui, PhysicalKey::Code(key), false);
+    assert!(!ui.get_editing_text());
+    for key in [KeyK, KeyN, KeyP, KeyF, KeyS, KeyR] {
+        assert!(press(key));
+        assert!(keys.pressed(&ui, PhysicalKey::Code(key), true));
+    }
+    assert_eq!(calls.take(), ["play", "next", "prev", "like", "shuffle", "repeat"]);
+    assert!(!press(KeyD));
+    app.set_is_wave(true);
+    assert!(press(KeyD));
+    assert!(!press(KeyR) && !press(KeyS));
+    assert_eq!(calls.take(), ["dislike"]);
+    app.set_local_track(true);
+    assert!(!press(KeyD) && !press(KeyF));
+    app.set_can_prev(false);
+    assert!(!press(KeyP));
+    for key in [KeyJ, KeyL, ArrowLeft, ArrowRight] {
+        assert!(press(key));
+    }
+    assert_eq!(moves.take(), [-2.0, 2.0, -2.0, 2.0]);
+    app.set_volume(0.98);
+    assert!(press(ArrowUp) && app.get_volume() == 1.0);
+    assert!(press(ArrowDown) && app.get_volume() == 0.95);
+    assert!(press(KeyM) && app.get_volume() == 0.0);
+    assert!(press(KeyM) && app.get_volume() == 0.95);
+    assert!(press(KeyW) && app.get_fullscreen());
+    assert!(press(Escape) && !app.get_fullscreen());
+    for modifier in [ModifiersState::CONTROL, ModifiersState::SUPER, ModifiersState::SHIFT, ModifiersState::ALT] {
+        keys.modifiers.set(modifier);
+        assert!(!press(KeyK));
+    }
+    keys.reset();
+    assert!(!keys.pressed(&ui, PhysicalKey::Code(KeyK), true));
+    keys.ime(&Ime::Preedit("т".to_string(), Some((0, 0))));
+    assert!(!press(KeyN));
+    keys.ime(&Ime::Commit("т".to_string()));
+    app.set_list_edit(1);
+    assert!(!press(KeyN));
+    app.set_list_edit(0);
+    app.set_quick_open(true);
+    assert!(!press(ArrowDown));
+    app.set_quick_open(false);
+    app.set_menu_open(true);
+    assert!(!press(KeyM));
+    app.set_menu_open(false);
+    assert!(calls.take().is_empty());
+    assert!(press(KeyK));
+    assert_eq!(calls.take(), ["play"]);
+    let position = slint::LogicalPosition::new(665., 150.);
+    let button = PointerEventButton::Left;
+    ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+    ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+    ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+    slint::platform::update_timers_and_animations();
+    assert!(ui.get_editing_text());
+    for (key, text) in [(KeyK, "л"), (KeyN, "n"), (KeyJ, "о")] {
+        assert!(!press(key));
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.into() });
+        ui.window().dispatch_event(WindowEvent::KeyReleased { text: text.into() });
+    }
+    assert_eq!(app.get_download_query().as_str(), "лnо");
+    assert!(calls.take().is_empty() && moves.take().is_empty());
+    let frame = || {
+        slint::platform::update_timers_and_animations();
+        ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+    };
+    app.set_page(Page::Wave);
+    frame();
+    assert!(!ui.get_editing_text());
+    assert!(press(KeyK));
+    assert_eq!(calls.take(), ["play"]);
+    for mini in [false, true] {
+        app.set_page(Page::Downloads);
+        frame();
+        ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+        ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+        assert!(ui.get_editing_text());
+        app.set_mini(mini);
+        app.set_fullscreen(!mini);
+        frame();
+        assert!(!ui.get_editing_text(), "mini={mini}");
+        assert!(press(KeyK));
+        assert_eq!(calls.take(), ["play"]);
+        app.set_mini(false);
+        app.set_fullscreen(false);
+        frame();
+    }
+    ui.hide().unwrap();
+}
+
+#[test]
 fn offline_library_accepts_clicks_above_login_on_desktop() {
     i_slint_backend_testing::init_no_event_loop();
     for (mac, win) in [(true, false), (false, true), (false, false)] {
