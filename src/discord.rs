@@ -120,9 +120,85 @@ fn read_available(pipe: &mut Pipe, dst: &mut [u8]) -> std::io::Result<usize> {
     pipe.read(dst)
 }
 
+#[derive(Debug)]
+enum Failure {
+    Connection(String),
+    ClientId,
+    RateLimited,
+    Rejected { code: Option<i64>, message: String },
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self::Connection(message)
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        Self::Connection(message.into())
+    }
+}
+
+impl Failure {
+    fn rejected(data: &Value) -> Self {
+        let code = data["code"].as_i64();
+        let message = data["message"].as_str().unwrap_or_default();
+        if code == Some(4007) || message.to_ascii_lowercase().contains("client id") {
+            Self::ClientId
+        } else {
+            Self::Rejected {
+                code,
+                message: message.chars().take(256).collect(),
+            }
+        }
+    }
+
+    fn closed(data: &Value) -> Self {
+        match data["code"].as_i64() {
+            Some(4000) => Self::ClientId,
+            Some(4002) => Self::RateLimited,
+            None if matches!(Self::rejected(data), Self::ClientId) => Self::ClientId,
+            _ => Self::Connection("Discord закрыл соединение".into()),
+        }
+    }
+
+    fn status(&self) -> &str {
+        match self {
+            Self::Connection(message) => message,
+            Self::ClientId => "Discord не принял Application ID",
+            Self::RateLimited => "Discord ограничил частоту запросов. Повторим через 30 секунд",
+            Self::Rejected {
+                code: Some(4006), ..
+            } => "Discord запретил доступ к активности",
+            Self::Rejected { .. } => "Discord отклонил запрос",
+        }
+    }
+
+    fn retry_after(&self) -> Duration {
+        Duration::from_secs(match self {
+            Self::ClientId | Self::RateLimited => 30,
+            Self::Rejected { .. } => 15,
+            Self::Connection(_) => 5,
+        })
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.status())?;
+        if let Self::Rejected { message, .. } = self {
+            if !message.is_empty() {
+                write!(f, " ({message})")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Conn {
     #[cfg(test)]
-    fn connect(app_id: &str) -> Result<Conn, String> {
+    fn connect(app_id: &str) -> Result<Conn, Failure> {
         Self::connect_using(app_id, open_pipe, &Default::default())
     }
 
@@ -130,8 +206,8 @@ impl Conn {
         app_id: &str,
         mut open: impl FnMut(u32) -> Option<Pipe>,
         stop: &Arc<AtomicBool>,
-    ) -> Result<Self, String> {
-        let mut last = "Откройте Discord, чтобы показать трек в профиле".to_string();
+    ) -> Result<Self, Failure> {
+        let mut last = Failure::from("Откройте Discord, чтобы показать трек в профиле");
         for i in 0..10 {
             if stop.load(Ordering::Acquire) {
                 break;
@@ -139,6 +215,7 @@ impl Conn {
             let Some(pipe) = open(i) else { continue };
             match Self::handshake_with(pipe, app_id, stop.clone()) {
                 Ok(conn) => return Ok(conn),
+                Err(error @ (Failure::ClientId | Failure::RateLimited)) => return Err(error),
                 Err(error) => last = error,
             }
         }
@@ -146,11 +223,11 @@ impl Conn {
     }
 
     #[cfg(test)]
-    fn handshake(pipe: Pipe, app_id: &str) -> Result<Self, String> {
+    fn handshake(pipe: Pipe, app_id: &str) -> Result<Self, Failure> {
         Self::handshake_with(pipe, app_id, Default::default())
     }
 
-    fn handshake_with(pipe: Pipe, app_id: &str, stop: Arc<AtomicBool>) -> Result<Self, String> {
+    fn handshake_with(pipe: Pipe, app_id: &str, stop: Arc<AtomicBool>) -> Result<Self, Failure> {
         #[cfg(unix)]
         pipe.set_nonblocking(true).map_err(|e| e.to_string())?;
         #[cfg(windows)]
@@ -166,7 +243,7 @@ impl Conn {
                 )
             } == 0
             {
-                return Err(std::io::Error::last_os_error().to_string());
+                return Err(std::io::Error::last_os_error().to_string().into());
             }
         }
         let mut conn = Self {
@@ -182,20 +259,9 @@ impl Conn {
                 .ok_or("Discord не отвечает")?;
             match v["evt"].as_str() {
                 Some("READY") => return Ok(conn),
-                Some("ERROR") => return Err(Self::failure(&v["data"])),
+                Some("ERROR") => return Err(Failure::rejected(&v["data"])),
                 _ => {}
             }
-        }
-    }
-
-    fn failure(v: &Value) -> String {
-        let msg = v["message"].as_str().unwrap_or_default();
-        if v["code"].as_i64() == Some(4000) || msg.to_ascii_lowercase().contains("client id") {
-            "Discord не принял Application ID".into()
-        } else if msg.is_empty() {
-            "Discord закрыл соединение".into()
-        } else {
-            format!("Discord ответил: {msg}")
         }
     }
 
@@ -262,7 +328,7 @@ impl Conn {
         Ok(true)
     }
 
-    fn next_frame(&mut self, deadline: Instant, idle: bool) -> Result<Option<Value>, String> {
+    fn next_frame(&mut self, deadline: Instant, idle: bool) -> Result<Option<Value>, Failure> {
         loop {
             let mut h = [0u8; 8];
             if !self.read_until(&mut h, deadline, idle)? {
@@ -279,10 +345,10 @@ impl Conn {
                 1 => {
                     return serde_json::from_slice(&body)
                         .map(Some)
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| Failure::from(e.to_string()))
                 }
                 2 => {
-                    return Err(Self::failure(
+                    return Err(Failure::closed(
                         &serde_json::from_slice(&body).unwrap_or(Value::Null),
                     ))
                 }
@@ -293,13 +359,13 @@ impl Conn {
         }
     }
 
-    fn poll(&mut self) -> Result<(), String> {
+    fn poll(&mut self) -> Result<(), Failure> {
         let deadline = Instant::now() + TIMEOUT;
         while self.next_frame(deadline, true)?.is_some() {}
         Ok(())
     }
 
-    fn set_activity(&mut self, activity: Value) -> Result<Option<String>, String> {
+    fn set_activity(&mut self, activity: &Value) -> Result<(), Failure> {
         self.nonce += 1;
         let nonce = self.nonce.to_string();
         self.send(
@@ -316,9 +382,9 @@ impl Conn {
                 continue;
             }
             if v["evt"].as_str() == Some("ERROR") {
-                return Ok(Some(Self::failure(&v["data"])));
+                return Err(Failure::rejected(&v["data"]));
             }
-            return Ok(None);
+            return Ok(());
         }
         Err("Discord не отвечает".into())
     }
@@ -372,6 +438,7 @@ struct Presence {
     client: Conn,
     shown: Option<(String, i64, Option<i64>)>,
     display_type: bool,
+    retry: Option<(Option<String>, Instant)>,
 }
 
 impl Presence {
@@ -380,24 +447,68 @@ impl Presence {
             client,
             shown: None,
             display_type: true,
+            retry: None,
         }
+    }
+
+    fn clear(&mut self) -> Result<Option<&'static str>, Failure> {
+        let had_error = self.retry.take().is_some();
+        if self.shown.is_some() {
+            self.client.set_activity(&Value::Null)?;
+            self.shown = None;
+        } else if !had_error {
+            return Ok(None);
+        }
+        Ok(Some("Включите трек, чтобы он появился в профиле"))
+    }
+
+    fn publish(&mut self, track: &Track, start: i64, end: Option<i64>) -> Result<(), Failure> {
+        let mut data = activity(track, start, end, self.display_type);
+        let mut result = self.client.set_activity(&data);
+        if self.display_type
+            && matches!(
+                result,
+                Err(Failure::Rejected {
+                    code: None | Some(4000),
+                    ..
+                })
+            )
+        {
+            data.as_object_mut().unwrap().remove("status_display_type");
+            result = self.client.set_activity(&data);
+            if result.is_ok() {
+                self.display_type = false;
+            }
+        }
+        if matches!(
+            result,
+            Err(Failure::Rejected {
+                code: Some(4000),
+                ..
+            })
+        ) {
+            let fields = data.as_object_mut().unwrap();
+            for optional in ["assets", "buttons", "details_url"] {
+                fields.remove(optional);
+            }
+            result = self.client.set_activity(&data);
+        }
+        result
     }
 
     fn update(
         &mut self,
         want: Option<(&Track, i64, Option<i64>)>,
-    ) -> Result<Option<&'static str>, String> {
+    ) -> Result<Option<&'static str>, Failure> {
         self.client.poll()?;
         let Some((track, start, end)) = want else {
-            if self.shown.is_none() {
-                return Ok(None);
-            }
-            if let Some(error) = self.client.set_activity(Value::Null)? {
-                return Err(error);
-            }
-            self.shown = None;
-            return Ok(Some("Включите трек, чтобы он появился в профиле"));
+            return self.clear();
         };
+        if self.retry.as_ref().is_some_and(|(id, until)| {
+            Instant::now() < *until && id.as_ref().is_none_or(|id| id == &track.id)
+        }) {
+            return Ok(None);
+        }
         if self.shown.as_ref().is_some_and(|(id, at, until)| {
             id == &track.id
                 && at.abs_diff(start) <= 3000
@@ -409,19 +520,14 @@ impl Presence {
         }) {
             return Ok(None);
         }
-        let mut rejection =
-            self.client
-                .set_activity(activity(track, start, end, self.display_type))?;
-        if rejection.is_some() && self.display_type {
-            rejection = self
-                .client
-                .set_activity(activity(track, start, end, false))?;
-            if rejection.is_none() {
-                self.display_type = false;
+        self.retry = None;
+        if let Err(error) = self.publish(track, start, end) {
+            if let Failure::Rejected { code, .. } = error {
+                self.clear()?;
+                let id = matches!(code, None | Some(4000)).then(|| track.id.clone());
+                self.retry = Some((id, Instant::now() + error.retry_after()));
             }
-        }
-        if let Some(error) = rejection {
-            return Err(format!("Discord не принял статус: {error}"));
+            return Err(error);
         }
         self.shown = Some((track.id.clone(), start, end));
         Ok(Some("Статус отправлен в Discord"))
@@ -536,8 +642,8 @@ impl Control {
             let client = match Conn::connect_using(app, &mut open, &stop) {
                 Ok(client) => client,
                 Err(error) => {
-                    self.report(&stop, error);
-                    self.wait(&stop, Duration::from_secs(15));
+                    self.report(&stop, error.status());
+                    self.wait(&stop, error.retry_after().max(Duration::from_secs(15)));
                     continue;
                 }
             };
@@ -548,12 +654,20 @@ impl Control {
                 match presence.update(current(&state, now_ms())) {
                     Ok(Some(status)) => self.report(&stop, status),
                     Ok(None) => {}
+                    Err(error @ Failure::Rejected { .. }) if presence.retry.is_some() => {
+                        self.report(&stop, error.status());
+                    }
                     Err(error) => {
                         drop(presence);
                         if !stop.load(Ordering::Acquire) {
                             log(format!("discord: {error}"));
-                            self.report(&stop, "Связь с Discord потеряна, переподключение…");
-                            self.wait(&stop, Duration::from_secs(5));
+                            let message = if matches!(error, Failure::Connection(_)) {
+                                "Связь с Discord потеряна, переподключение…"
+                            } else {
+                                error.status()
+                            };
+                            self.report(&stop, message);
+                            self.wait(&stop, error.retry_after());
                         }
                         break;
                     }
@@ -630,7 +744,11 @@ mod tests {
             });
             let mut presence = Presence::new(Conn::handshake(client, APP_ID).unwrap());
             if reject {
-                assert!(presence.update(want).unwrap_err().contains("rejected"));
+                assert!(presence
+                    .update(want)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("rejected"));
                 assert!(presence.shown.is_none());
             } else {
                 assert!(presence.update(want).unwrap().is_some());
@@ -640,6 +758,179 @@ mod tests {
             }
             peer.join().unwrap();
         }
+    }
+
+    #[test]
+    fn rpc_rejections_and_connection_closes_have_distinct_codes() {
+        for (opcode, payload, expected) in [
+            (1, r#"{"evt":"ERROR","data":{"code":4000}}"#, "запрос"),
+            (
+                1,
+                r#"{"evt":"ERROR","data":{"code":4007}}"#,
+                "Application ID",
+            ),
+            (1, r#"{"evt":"ERROR","data":{"code":4006}}"#, "доступ"),
+            (2, r#"{"code":4000}"#, "Application ID"),
+            (2, r#"{"code":4002}"#, "частоту"),
+        ] {
+            let (client, mut server) = pipe_pair();
+            server
+                .write_all(&frame(opcode, payload.as_bytes()))
+                .unwrap();
+            let reason = Conn::handshake(client, APP_ID).err().unwrap().to_string();
+            assert!(reason.contains(expected), "{payload} -> {reason}");
+        }
+    }
+
+    #[test]
+    fn invalid_payload_falls_back_to_track_metadata_for_one_song_only() {
+        let first = playing_track().track.unwrap();
+        let mut next = first.clone();
+        next.id = "43".into();
+        next.title = "Next track".into();
+
+        let (client, mut server) = pipe_pair();
+        let peer = thread::spawn(move || {
+            receive(&mut server, 0);
+            server.write_all(&frame(1, br#"{"evt":"READY"}"#)).unwrap();
+            for attempt in 1..=4 {
+                let request: Value = serde_json::from_slice(&receive(&mut server, 1)).unwrap();
+                let a = &request["args"]["activity"];
+                assert_eq!(
+                    a["details"],
+                    if attempt == 4 { "Next track" } else { "Track" }
+                );
+                assert_eq!(a["type"], 2);
+                assert_eq!(a["state"], "Artist");
+                assert_eq!(a["timestamps"], json!({"start":1000,"end":9000}));
+                for extra in ["assets", "buttons", "details_url"] {
+                    assert_eq!(a.get(extra).is_some(), attempt != 3);
+                }
+                assert_eq!(
+                    a.get("status_display_type").is_some(),
+                    matches!(attempt, 1 | 4)
+                );
+                let mut reply = json!({"nonce":request["nonce"]});
+                if attempt < 3 {
+                    reply["evt"] = json!("ERROR");
+                    reply["data"] = json!({"code":4000,"message":"Invalid payload"});
+                }
+                server
+                    .write_all(&frame(1, reply.to_string().as_bytes()))
+                    .unwrap();
+            }
+        });
+        let mut presence = Presence::new(Conn::handshake(client, APP_ID).unwrap());
+        for track in [&first, &next] {
+            assert!(presence
+                .update(Some((track, 1000, Some(9000))))
+                .unwrap()
+                .is_some());
+            assert_eq!(presence.shown.as_ref().unwrap().0, track.id);
+        }
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn denied_command_keeps_responding_to_ping_without_reposting() {
+        let discord = Discord::default();
+        let control = discord.control.clone();
+        let (client, mut server) = pipe_pair();
+        let mut client = Some(client);
+        let worker = thread::spawn(move || control.run("", playing_track, |_| client.take()));
+        discord.set_enabled(true);
+        receive(&mut server, 0);
+        server.write_all(&frame(1, br#"{"evt":"READY"}"#)).unwrap();
+        receive(&mut server, 1);
+        server
+            .write_all(&frame(
+                1,
+                br#"{"nonce":"1","evt":"ERROR","data":{"code":4006}}"#,
+            ))
+            .unwrap();
+        server.write_all(&frame(3, b"still here")).unwrap();
+        assert_eq!(receive(&mut server, 4), b"still here");
+        assert!(discord.status().contains("доступ"), "{}", discord.status());
+        server.write_all(&frame(3, b"another ping")).unwrap();
+        assert_eq!(receive(&mut server, 4), b"another ping");
+        discord.set_enabled(false);
+        drop(discord);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn rejected_replacement_clears_previous_status_and_accepts_a_different_song() {
+        let (client, mut server) = pipe_pair();
+        let peer = thread::spawn(move || {
+            receive(&mut server, 0);
+            server.write_all(&frame(1, br#"{"evt":"READY"}"#)).unwrap();
+            for expected in [
+                Some("First"),
+                Some("Second"),
+                Some("Second"),
+                Some("Second"),
+                None,
+                Some("Third"),
+                None,
+            ] {
+                let request: Value = serde_json::from_slice(&receive(&mut server, 1)).unwrap();
+                let activity = &request["args"]["activity"];
+                assert_eq!(activity.is_null(), expected.is_none());
+                assert_eq!(activity["details"].as_str(), expected);
+                let mut reply = json!({"nonce":request["nonce"]});
+                if expected == Some("Second") {
+                    reply["evt"] = json!("ERROR");
+                    reply["data"] = json!({"code":4000});
+                }
+                server
+                    .write_all(&frame(1, reply.to_string().as_bytes()))
+                    .unwrap();
+            }
+        });
+        let mut presence = Presence::new(Conn::handshake(client, APP_ID).unwrap());
+        let mut s = playing_track();
+        for title in ["First", "Second", "Third"] {
+            let item = s.track.as_mut().unwrap();
+            item.title = title.into();
+            item.id = title.into();
+            let update = presence.update(current(&s, 1000));
+            if title == "Second" {
+                assert!(update.is_err());
+                assert!(presence.shown.is_none());
+                assert!(presence.update(current(&s, 1500)).unwrap().is_none());
+            } else {
+                assert!(update.unwrap().is_some());
+                assert_eq!(presence.shown.as_ref().unwrap().0, title);
+            }
+        }
+        s.track = Some(Track::on_device(
+            "private.wav".into(),
+            "Private".into(),
+            "Singer".into(),
+        ));
+        assert!(presence.update(current(&s, 2000)).unwrap().is_some());
+        assert!(presence.shown.is_none());
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn rate_limit_stops_scanning_and_retries_only_after_backoff() {
+        let (client, mut server) = pipe_pair();
+        server.write_all(&frame(2, br#"{"code":4002}"#)).unwrap();
+        let mut socket = Some(client);
+        let mut opened = Vec::new();
+        let error = Conn::connect_using(
+            APP_ID,
+            |i| {
+                opened.push(i);
+                socket.take()
+            },
+            &Default::default(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(opened, [0]);
+        assert_eq!(error.retry_after(), Duration::from_secs(30));
     }
 
     fn playing_track() -> Shared {
@@ -685,8 +976,7 @@ mod tests {
     fn disabling_discord_interrupts_handshake_pending_ack_and_idle_wait() {
         let discord = Discord::default();
         let control = discord.control.clone();
-        let (clients, mut servers): (Vec<_>, Vec<_>) =
-            (0..3).map(|_| pipe_pair()).unzip();
+        let (clients, mut servers): (Vec<_>, Vec<_>) = (0..3).map(|_| pipe_pair()).unzip();
         let mut clients = clients.into_iter();
         let worker =
             thread::spawn(move || control.run("  12345  ", playing_track, |_| clients.next()));
@@ -708,7 +998,10 @@ mod tests {
                 }
             }
             discord.set_enabled(false);
-            assert_eq!(read_peer(server, &mut [0u8; 1], Duration::from_millis(800)).unwrap(), 0);
+            assert_eq!(
+                read_peer(server, &mut [0u8; 1], Duration::from_millis(800)).unwrap(),
+                0
+            );
             assert_eq!(discord.status(), "Выключено");
         }
         drop(discord);
@@ -806,12 +1099,25 @@ mod tests {
                 null(),
             )
         };
-        assert_ne!(handle, INVALID_HANDLE_VALUE, "{}", std::io::Error::last_os_error());
+        assert_ne!(
+            handle,
+            INVALID_HANDLE_VALUE,
+            "{}",
+            std::io::Error::last_os_error()
+        );
         let server = unsafe { Pipe::from_raw_handle(handle) };
-        let client = std::fs::OpenOptions::new().read(true).write(true).open(name).unwrap();
+        let client = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(name)
+            .unwrap();
         if unsafe { ConnectNamedPipe(handle, null_mut()) } == 0 {
             let error = std::io::Error::last_os_error();
-            assert_eq!(error.raw_os_error(), Some(ERROR_PIPE_CONNECTED as i32), "{error}");
+            assert_eq!(
+                error.raw_os_error(),
+                Some(ERROR_PIPE_CONNECTED as i32),
+                "{error}"
+            );
         }
         (client, server)
     }
@@ -822,7 +1128,9 @@ mod tests {
         let deadline = Instant::now() + timeout;
         loop {
             match read_available(pipe, dst) {
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
                     thread::sleep(Duration::from_millis(2));
                 }
                 #[cfg(windows)]
@@ -892,11 +1200,8 @@ mod tests {
             server.write_all(&frame(1, br#"{"nonce":"2"}"#)).unwrap();
         });
         let mut client = Conn::handshake(client, "12345").unwrap();
-        assert_eq!(
-            client.set_activity(json!({"details":"test"})).unwrap(),
-            None
-        );
-        assert_eq!(client.set_activity(Value::Null).unwrap(), None);
+        client.set_activity(&json!({"details":"test"})).unwrap();
+        client.set_activity(&Value::Null).unwrap();
         peer.join().unwrap();
     }
 
@@ -915,7 +1220,11 @@ mod tests {
         conn.poll().unwrap();
         assert_eq!(receive(&mut server, 4), b"heartbeat");
         server.write_all(&frame(2, br#"{"code":4000}"#)).unwrap();
-        assert!(conn.poll().unwrap_err().contains("Application ID"));
+        assert!(conn
+            .poll()
+            .unwrap_err()
+            .to_string()
+            .contains("Application ID"));
         drop(server);
         assert!(conn.poll().is_err());
     }
@@ -943,6 +1252,6 @@ mod tests {
     fn handshake_rejects_bad_id() {
         let r = Conn::connect("1");
         println!("{:?}", r.as_ref().err());
-        assert!(matches!(r, Err(ref e) if e.contains("Application ID")));
+        assert!(matches!(r, Err(ref e) if e.to_string().contains("Application ID")));
     }
 }
