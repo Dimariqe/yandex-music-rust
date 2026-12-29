@@ -3,7 +3,7 @@ mod validation;
 
 use super::*;
 use crate::{audio_decoder::Decoder, player::TrackSequence, stream::Buf};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use tempfile::{NamedTempFile, TempPath};
@@ -40,6 +40,7 @@ enum Origin {
 struct Ticket {
     load: crate::stream::Load,
     completed: std::sync::Mutex<Completed>,
+    progress: std::sync::Mutex<(usize, f32)>,
     changed: AtomicBool,
     reader: std::sync::Mutex<Option<crate::stream::ReadCancel>>,
     files: std::sync::Mutex<Vec<Staged>>,
@@ -477,7 +478,33 @@ struct Batch {
     enabled: bool,
 }
 
+fn download_key(track: &Track) -> (&str, &str, &str, &str, bool) {
+    (
+        &track.id,
+        &track.artists,
+        &track.title,
+        &track.version,
+        track.catalog_only,
+    )
+}
+
 impl Batch {
+    fn same_destination(&self, other: &Self) -> bool {
+        self.folder == other.folder && self.flac == other.flac && self.enabled == other.enabled
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&Track) -> bool) {
+        let indices: Vec<_> = self
+            .tracks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, track)| keep(track).then_some(i))
+            .collect();
+        if indices.len() != self.len() {
+            self.tracks = self.tracks.subset(indices.into_iter());
+        }
+    }
+
     fn directory(&self, mut root: PathBuf) -> PathBuf {
         if let Some(name) = &self.folder {
             root.push(file_name(name));
@@ -495,8 +522,8 @@ impl Batch {
         mut save: impl FnMut(&Track, &mut Progress<'_>) -> Result<PathBuf, String>,
         mut notify: impl FnMut(usize, f32, &str),
     ) -> Outcome {
-        let mut last_update = None;
         for (i, t) in self.tracks.iter().enumerate() {
+            let mut last_update = None;
             let mut report = |fraction| {
                 let now = Instant::now();
                 if last_update
@@ -585,6 +612,8 @@ pub(super) struct State {
     active: Option<Arc<Ticket>>,
     queue: VecDeque<Batch>,
     retry: VecDeque<Batch>,
+    failed_jobs: VecDeque<Batch>,
+    displayed: Option<(usize, usize, u32)>,
     total: usize,
     saved: usize,
     failed: usize,
@@ -625,15 +654,72 @@ impl State {
             .is_some_and(|active| Arc::ptr_eq(active, flag))
     }
 
-    fn add(&mut self, job: Batch) {
+    fn add(&mut self, mut job: Batch) -> usize {
+        let mut requested: HashSet<_> = job.tracks.iter().map(download_key).collect();
+        for batch in self.queue.iter().filter(|b| b.same_destination(&job)) {
+            for track in batch.tracks.iter() {
+                requested.remove(&download_key(track));
+                if requested.is_empty() {
+                    return 0;
+                }
+            }
+        }
+        let count = requested.len();
+        if count == 0 {
+            return 0;
+        }
         if !self.running() && self.queue.is_empty() {
             self.total = 0;
             self.saved = 0;
             self.failed = 0;
             self.problem = None;
         }
-        self.total += job.len();
+        let replace = |queue: &mut VecDeque<Batch>| {
+            let mut replaced = 0;
+            queue.retain_mut(|batch| {
+                if batch.same_destination(&job) {
+                    let before = batch.len();
+                    batch.retain(|track| !requested.contains(&download_key(track)));
+                    replaced += before - batch.len();
+                }
+                batch.len() > 0
+            });
+            replaced
+        };
+        replace(&mut self.retry);
+        let retried = replace(&mut self.failed_jobs);
+        if retried > 0 {
+            self.total -= retried;
+            self.failed -= retried;
+            self.problem = None;
+        }
+        if count != job.len() {
+            let indices = job
+                .tracks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, track)| requested.remove(&download_key(track)).then_some(i));
+            job.tracks = job.tracks.subset(indices);
+        }
+        self.total += count;
         self.queue.push_back(job);
+        count
+    }
+
+    pub(super) fn progress(&mut self) -> Option<(SharedString, f32)> {
+        let (index, fraction) = *self.active.as_ref()?.progress.try_lock().ok()?;
+        let at = self.saved + self.failed + index;
+        let key = (at, self.total, fraction.to_bits());
+        if self.displayed == Some(key) {
+            return None;
+        }
+        let track = self.queue.front()?.tracks.get(index)?;
+        self.displayed = Some(key);
+        let status = format!("{} из {} · {}", at + 1, self.total, track.title);
+        Some((
+            status.into(),
+            ((at as f32 + fraction) / self.total as f32).clamp(0.0, 1.0),
+        ))
     }
 
     fn resume(&mut self) -> bool {
@@ -653,6 +739,7 @@ impl State {
         }
         let job = self.queue.front()?.clone();
         let flag = Arc::new(Ticket::default());
+        self.displayed = None;
         self.active = Some(flag.clone());
         Some((job, flag))
     }
@@ -664,16 +751,23 @@ impl State {
         self.failed += outcome.failed;
         self.problem = self.problem.or(outcome.problem);
         if let Some(job) = outcome.pending {
-            self.retry.push_back(job);
+            self.failed_jobs.push_back(job);
         }
         if stopped {
-            self.retry.append(&mut self.queue);
+            self.failed_jobs.append(&mut self.queue);
+        }
+        if self.queue.is_empty() {
+            self.retry.append(&mut self.failed_jobs);
         }
         stopped && self.total > self.saved + self.failed
     }
 
     pub(super) fn pending(&self) -> usize {
-        self.retry.iter().map(Batch::len).sum()
+        self.retry
+            .iter()
+            .chain(&self.failed_jobs)
+            .map(Batch::len)
+            .sum()
     }
 
     fn summary(&self, stopped: bool) -> String {
@@ -721,14 +815,18 @@ impl Ctx {
         }
         let queued = tx.running();
         let flac = st.cfg.download_flac;
-        let count = tracks_word(tracks.len() as u64);
-        st.transfers.add(Batch {
+        let added = st.transfers.add(Batch {
             folder: folder.map(str::to_owned),
             tracks: tracks.into(),
             flac,
             enabled: crate::anticensor::enabled(),
         });
         drop(st);
+        if added == 0 {
+            self.toast("Уже в очереди на скачивание");
+            return;
+        }
+        let count = tracks_word(added as u64);
         if queued {
             self.toast(format!("В очереди на скачивание · {count}"));
         } else {
@@ -798,31 +896,8 @@ impl Ctx {
                         progress,
                     )
                 },
-                |i, fraction, title| {
-                    let ticket = flag.clone();
-                    let title = title.to_owned();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        with_ctx(|c| {
-                            if ticket.cancelled() {
-                                return;
-                            }
-                            let st = c.st.borrow();
-                            if !st.transfers.owns(&ticket) {
-                                return;
-                            }
-                            let total = st.transfers.total;
-                            drop(st);
-                            let ui = c.ui();
-                            let app = ui.global::<App>();
-                            let at = before + i;
-                            app.set_downloads_status(
-                                format!("{} из {total} · {title}", at + 1).into(),
-                            );
-                            app.set_transfer_progress(
-                                ((at as f32 + fraction) / total as f32).clamp(0.0, 1.0),
-                            );
-                        })
-                    });
+                |i, fraction, _| {
+                    *flag.progress.lock().unwrap() = (i, fraction);
                 },
             );
             let _ = slint::invoke_from_event_loop(move || {
@@ -1217,6 +1292,120 @@ mod tests {
                 root.join("4")
             ]
         );
+    }
+
+    #[test]
+    fn another_attempt_replaces_only_the_same_pending_files() {
+        let mut state = State::default();
+        assert_eq!(state.add(batch(1, 4)), 4);
+        let (job, flag) = state.next().unwrap();
+        assert_eq!(state.add(batch(3, 5)), 1);
+        assert_eq!(state.add(batch(2, 5)), 0);
+        let mut album = batch(3, 3);
+        album.folder = Some("Альбом".into());
+        assert_eq!(state.add(album), 1);
+        let mut lossless = batch(3, 3);
+        lossless.flac = true;
+        assert_eq!(state.add(lossless), 1);
+        let outcome = job.run(
+            &flag,
+            |track, p| {
+                if track.id == "2" {
+                    state.stop();
+                    p.check()?;
+                }
+                Ok(PathBuf::new())
+            },
+            |_, _, _| {},
+        );
+        assert!(state.complete(outcome));
+        assert_eq!(state.pending(), 6);
+        assert_eq!(state.add(batch(3, 4)), 2);
+        assert_eq!(state.pending(), 4);
+        let (job, flag) = state.next().unwrap();
+        assert!(!state.complete(job.run(&flag, |_, _| Ok(PathBuf::new()), |_, _, _| {})));
+        assert!(state.resume());
+        let mut ids = Vec::new();
+        while let Some((job, flag)) = state.next() {
+            let outcome = job.run(
+                &flag,
+                |track, _| {
+                    ids.push((track.id.clone(), job.folder.is_some(), job.flac));
+                    Ok(PathBuf::new())
+                },
+                |_, _, _| {},
+            );
+            assert!(!state.complete(outcome));
+        }
+        assert_eq!(
+            ids,
+            [
+                ("2".into(), false, false),
+                ("5".into(), false, false),
+                ("3".into(), true, false),
+                ("3".into(), false, true),
+            ]
+        );
+        assert_eq!(state.pending(), 0);
+    }
+
+    #[test]
+    fn retry_during_a_later_batch_does_not_count_the_same_failure_twice() {
+        let mut state = State::default();
+        let mut alt = task(1);
+        alt.version = "Live".into();
+        let mut same = batch(1, 1);
+        same.tracks = vec![task(1), task(1), alt].into();
+        assert_eq!(state.add(same), 2);
+        assert_eq!(state.add(batch(2, 2)), 1);
+        let (job, flag) = state.next().unwrap();
+        let outcome = job.run(
+            &flag,
+            |track, _| {
+                if track.version.is_empty() {
+                    Err("сеть".into())
+                } else {
+                    Ok(PathBuf::new())
+                }
+            },
+            |_, _, _| {},
+        );
+        assert!(!state.complete(outcome));
+        assert_eq!(state.pending(), 1);
+        let (job, flag) = state.next().unwrap();
+        assert_eq!(state.add(batch(1, 1)), 1);
+        assert_eq!((state.saved, state.failed, state.total), (1, 0, 3));
+        assert!(!state.complete(job.run(&flag, |_, _| Ok(PathBuf::new()), |_, _, _| {})));
+        let (job, flag) = state.next().unwrap();
+        let outcome = job.run(&flag, |_, _| Ok(PathBuf::new()), |_, _, _| {});
+        assert!(!state.complete(outcome));
+        assert_eq!(state.summary(false), "Сохранено 3 из 3");
+        assert!(!state.resume());
+    }
+
+    #[test]
+    fn progress_reports_the_current_file_even_when_the_previous_one_was_instant() {
+        let mut state = State::default();
+        state.add(batch(1, 3));
+        let (job, flag) = state.next().unwrap();
+        let mut started = Vec::new();
+        let outcome = job.run(
+            &flag,
+            |_, _| Ok(PathBuf::new()),
+            |i, fraction, title| {
+                *flag.progress.lock().unwrap() = (i, fraction);
+                started.push(title.to_owned());
+            },
+        );
+        assert_eq!(started, ["Трек 1", "Трек 2", "Трек 3"]);
+        let (title, fraction) = state.progress().unwrap();
+        assert_eq!(title.as_str(), "3 из 3 · Трек 3");
+        assert!((fraction - 2.0 / 3.0).abs() < 0.001);
+        assert!(state.progress().is_none());
+        assert_eq!(state.add(batch(4, 4)), 1);
+        assert_eq!(state.progress().unwrap().1, 0.5);
+        assert!(!state.complete(outcome));
+        assert!(state.progress().is_none());
     }
 
     #[test]

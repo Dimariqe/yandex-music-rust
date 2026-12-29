@@ -221,10 +221,15 @@ impl Ctx {
     }
 
     pub(super) fn refresh_saved_tracks(self: &Rc<Self>, app: &App<'_>) {
-        if app.get_page() != Page::Downloads
-            || !app.get_transfer_active()
-            || !app.get_download_scan().is_empty()
-        {
+        if !app.get_transfer_active() {
+            return;
+        }
+        let progress = self.st.borrow_mut().transfers.progress();
+        if let Some((status, fraction)) = progress {
+            app.set_downloads_status(status);
+            app.set_transfer_progress(fraction);
+        }
+        if app.get_page() != Page::Downloads || !app.get_download_scan().is_empty() {
             return;
         }
         let st = self.st.borrow();
