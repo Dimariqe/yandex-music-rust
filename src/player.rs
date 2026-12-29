@@ -902,6 +902,7 @@ struct Engine {
     fade: crate::crossfade::Control,
     speed: f32,
     crossfade_seconds: u8,
+    studio_started: bool,
     song_tempo: Option<crate::crossfade::tempo::Tempo>,
     song_cue: f32,
     trailer_end: Option<f32>,
@@ -1005,6 +1006,7 @@ impl Engine {
             fade: Default::default(),
             speed: 1.0,
             crossfade_seconds: 0,
+            studio_started: false,
             song_tempo: None,
             song_cue: 0.0,
             trailer_end: None,
@@ -1626,6 +1628,10 @@ impl Engine {
             && self.speed == 1.0
             && !self.trailer_list()
         {
+            if !self.studio_started {
+                crate::crossfade::models::playback_started();
+                self.studio_started = true;
+            }
             crate::crossfade::models::mark_playback();
         }
         let pos = if self.loaded { self.pos() } else { 0.0 };
@@ -2858,9 +2864,6 @@ impl Engine {
         let Some(t) = self.current.clone() else {
             return;
         };
-        if !self.trailer_list() {
-            crate::crossfade::models::playback_started();
-        }
         // Как у оригинала, трек начат сразу, а не когда докачался: иначе пропуск до загрузки
         // не доходит до волны, и она отдаёт этот трек снова.
         self.begin_listen(&t, false);
@@ -4346,6 +4349,28 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(!engine.loaded);
+    }
+
+    #[test]
+    fn paused_wave_and_single_track_repeat_do_not_start_studio() {
+        let mut engine = test_engine();
+        attach_mixer(&mut engine);
+        engine.cmd(Cmd::Crossfade(8));
+        engine.on_batch(wave_batch(&[1, 2, 3, 4, 5]), false);
+        assert!(engine.current.is_some() && engine.paused);
+        let mut frame = vec![0u8; 417];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0]);
+        let buf = Buf::completed_bytes(frame.repeat(160));
+        engine.play_loaded((buf.clone(), Decoder::new(buf.reader()).unwrap()));
+        engine.tick();
+        assert!(engine.loaded && !engine.studio_started);
+        engine.cmd(Cmd::Repeat(Repeat::One));
+        engine.cmd(Cmd::Resume);
+        engine.sync();
+        assert!(engine.sh().playing && !engine.studio_started);
+        engine.cmd(Cmd::Repeat(Repeat::Off));
+        engine.sync();
+        assert!(engine.studio_started);
     }
 
     #[test]
