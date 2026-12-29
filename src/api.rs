@@ -397,37 +397,86 @@ fn playlist_entry_track(item: &Value, mut track: Track, revision: Option<u64>, i
     track
 }
 
-fn playlist_tracks(list: &Value, enabled: bool, fetch: impl FnOnce(&[String]) -> Res<Vec<Track>>) -> Res<Vec<Track>> {
+const TRACK_BATCH: usize = 250;
+
+fn fill_tracks(
+    ids: &[String],
+    positions: &std::collections::HashMap<String, usize>,
+    slots: &mut [Option<Track>],
+    mut fetch: impl FnMut(&[String]) -> Res<Vec<Track>>,
+) -> Res<()> {
+    for chunk in ids.chunks(TRACK_BATCH) {
+        for track in fetch(chunk)? {
+            if let Some(&index) = positions.get(&track.id) {
+                slots[index] = Some(track);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ordered_likes(ids: &[String], enabled: bool, fetch: impl FnMut(&[String]) -> Res<Vec<Track>>) -> Res<Vec<Track>> {
+    let positions = ids.iter().enumerate().rev().map(|(i, id)| (id.clone(), i)).collect();
+    let mut slots = vec![None; ids.len()];
+    fill_tracks(ids, &positions, &mut slots, fetch)?;
+    Ok(slots.into_iter().enumerate().filter_map(|(i, track)| match track {
+        None if enabled => crate::anticensor::list_track(&json!({"id":ids[i]}), true),
+        other => other,
+    }).collect())
+}
+
+fn playlist_tracks(list: &Value, enabled: bool, fetch: impl FnMut(&[String]) -> Res<Vec<Track>>) -> Res<Vec<Track>> {
     let Some(items) = list["tracks"].as_array() else { return Ok(Vec::new()) };
     let revision = list["revision"].as_u64();
     let mut ids = Vec::new();
-    let mut requested = std::collections::HashSet::new();
+    let mut missing = std::collections::HashMap::new();
+    let mut duplicates = Vec::new();
+    let mut entries = Vec::with_capacity(items.len());
     let mut slots = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
-        let row = item.get("track").filter(|r| r.is_object()).unwrap_or(item);
-        if advertised(item) || advertised(row) { continue; }
-        let Some(id) = s(row.get("id")).or_else(|| s(item.get("id"))) else { continue };
+        let nested = item.get("track").filter(|r| r.is_object());
+        if advertised(item) || nested.is_some_and(advertised) { continue; }
+        let row = nested.unwrap_or(item);
         let unavailable = item["available"] == false || row["available"] == false;
-        let mut metadata = row.clone();
-        metadata["id"] = json!(id);
-        if unavailable { metadata["available"] = json!(false); }
-        let sparse = metadata["title"].as_str().is_none_or(str::is_empty);
-        let track = if sparse && !unavailable { None } else { crate::anticensor::list_track(&metadata, enabled) };
-        if sparse && !unavailable && requested.insert(id.clone()) {
-            ids.push(id.clone());
-        }
-        slots.push((index, id, track, sparse && !unavailable));
+        if unavailable && !enabled { continue; }
+        let own_id = row["id"].is_number() || row["id"].is_string();
+        let track = if !unavailable && row["title"].as_str().is_none_or(str::is_empty) {
+            let Some(id) = s(row.get("id")).or_else(|| s(item.get("id"))) else { continue };
+            let first = *missing.entry(id.clone()).or_insert(slots.len());
+            if first == slots.len() {
+                ids.push(id);
+            } else {
+                duplicates.push((first, slots.len()));
+            }
+            None
+        } else if own_id && (!unavailable || row["available"] == false) {
+            crate::anticensor::list_track(row, enabled)
+        } else {
+            let Some(id) = s(row.get("id")).or_else(|| s(item.get("id"))) else { continue };
+            let mut metadata = row.clone();
+            metadata["id"] = json!(id);
+            if unavailable { metadata["available"] = json!(false); }
+            crate::anticensor::list_track(&metadata, enabled)
+        };
+        entries.push(index);
+        slots.push(track);
     }
-    let found: std::collections::HashMap<_, _> = if ids.is_empty() { Vec::new() } else { fetch(&ids)? }
-        .into_iter().map(|t| (t.id.clone(), t)).collect();
-    Ok(slots.into_iter().filter_map(|(index, id, track, sparse)| {
+    fill_tracks(&ids, &missing, &mut slots, fetch)?;
+    if enabled {
+        for (id, index) in missing {
+            if slots[index].is_none() {
+                slots[index] = crate::anticensor::list_track(&json!({"id":id}), true);
+            }
+        }
+    }
+    for (first, index) in duplicates {
+        slots[index] = slots[first].clone();
+    }
+    Ok(slots.into_iter().zip(entries).filter_map(|(track, index)| {
+        let mut track = track?;
         let item = &items[index];
-        let mut t = track.or_else(|| {
-            if !sparse { return None; }
-            found.get(&id).cloned().or_else(|| crate::anticensor::list_track(&json!({"id":id}), enabled))
-        })?;
-        if t.album_id.is_none() { t.album_id = s(item.get("albumId")); }
-        Some(playlist_entry_track(item, t, revision, index))
+        if track.album_id.is_none() { track.album_id = s(item.get("albumId")); }
+        Some(playlist_entry_track(item, track, revision, index))
     }).collect())
 }
 
@@ -717,6 +766,59 @@ fn unavailable_wave_recording_keeps_its_identity_and_batch() {
     assert_eq!(track.batch_id, "batch");
     assert_eq!(batch.liked, ["142464338"]);
     assert!(crate::anticensor::list_track(&v["sequence"][0]["track"], false).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn playlist_rows_keep_their_own_album_when_detail_results_are_unordered() {
+    let list = json!({"revision":27,"tracks":[
+        {"id":"11","albumId":21},
+        {"id":"12","available":false,"track":{"id":12,"available":true,"title":"hidden"}},
+        {"id":13,"track":{"title":"parent id","available":true}},
+        {"id":14,"track":{"id":14,"isAd":true}},
+        {"id":15,"albumId":"25","track":{"id":"15","title":""}},
+        {"id":16},
+        {"id":11,"albumId":"27"},
+        {"id":17,"track":{"id":17,"available":false}},
+        {"id":"18","albumId":28,"track":{"id":18,"title":"local","albums":[{"id":99}]}}
+    ]});
+    let rows = playlist_tracks(&list, false, |ids| {
+        assert_eq!(ids, ["11", "15", "16"]);
+        Ok(vec![
+            parse_track(&json!({"id":15,"title":"other"})).unwrap(),
+            parse_track(&json!({"id":11,"title":"old"})).unwrap(),
+            parse_track(&json!({"id":12,"title":"unexpected"})).unwrap(),
+            parse_track(&json!({"id":11,"title":"new"})).unwrap(),
+        ])
+    }).unwrap();
+    assert_eq!(rows.iter().map(Track::full_id).collect::<Vec<_>>(), ["11:21", "13", "15:25", "11:27", "18:99"]);
+    assert_eq!(rows.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["new", "parent id", "other", "new", "local"]);
+    assert_eq!(rows.iter().map(|t| playlist_remove_index(&list, t).unwrap()).collect::<Vec<_>>(), [0, 2, 4, 6, 8]);
+}
+
+#[cfg(test)]
+#[test]
+fn missing_tracks_are_resolved_in_pages_without_losing_duplicate_playlist_slots() {
+    let mut ids: Vec<_> = (0..523).map(|i| i.to_string()).collect();
+    ids.extend(["3".to_owned(), "511".to_owned()]);
+    let list = json!({"revision":8, "tracks":ids.iter().map(|id| json!({"id":id})).collect::<Vec<_>>()});
+    let mut pages = Vec::new();
+    let mut fetch = |chunk: &[String]| {
+        pages.push(chunk.len());
+        Ok(chunk.iter().rev().filter(|id| *id != "4").map(|id| Track {
+            id: id.clone(), title: "title".into(), ..Track::default()
+        }).collect())
+    };
+    let rows = playlist_tracks(&list, false, &mut fetch).unwrap();
+    let likes = ordered_likes(&ids, false, fetch).unwrap();
+    assert_eq!(pages, [250, 250, 23, 250, 250, 25]);
+    let expected = ids.iter().filter(|id| *id != "4").collect::<Vec<_>>();
+    assert_eq!(rows.iter().map(|t| &t.id).collect::<Vec<_>>(), expected);
+    assert_eq!(likes.iter().map(|t| &t.id).collect::<Vec<_>>(), expected[..522]);
+    assert_eq!(playlist_remove_index(&list, &rows[523]), Ok(524));
+    assert!(playlist_tracks(&list, false, |chunk| {
+        if chunk[0] == "250" { Err("interrupted".to_owned()) } else { Ok(Vec::new()) }
+    }).is_err());
 }
 
 #[cfg(test)]
@@ -1815,15 +1917,9 @@ impl Api {
         Ok(v.get("pins").and_then(|p| p.as_array()).map(|a| a.iter().filter_map(parse_pin).collect()).unwrap_or_default())
     }
 
-    pub fn tracks(&self, ids: &[String]) -> Res<Vec<Track>> {
-        let mut out = Vec::with_capacity(ids.len());
-        for chunk in ids.chunks(250) {
-            let v = self.send(self.req(Method::POST, "/tracks").form(&[("track-ids", chunk.join(","))]))?;
-            if let Some(a) = v.as_array() {
-                out.extend(a.iter().filter_map(|row| crate::anticensor::list_track(row, crate::anticensor::enabled())));
-            }
-        }
-        Ok(out)
+    fn track_page(&self, ids: &[String], enabled: bool) -> Res<Vec<Track>> {
+        let result = self.send(self.req(Method::POST, "/tracks").form(&[("track-ids", ids.join(","))]))?;
+        Ok(result.as_array().into_iter().flatten().filter_map(|row| crate::anticensor::list_track(row, enabled)).collect())
     }
 
     // ---------- волна ----------
@@ -2025,11 +2121,8 @@ impl Api {
 
     pub fn liked_tracks(&self, uid: &str) -> Res<Vec<Track>> {
         let ids = self.liked_ids(uid)?;
-        let mut found: std::collections::HashMap<_, _> = self.tracks(&ids)?.into_iter().map(|t| (t.id.clone(), t)).collect();
         let enabled = crate::anticensor::enabled();
-        Ok(ids.into_iter().filter_map(|id| {
-            found.remove(&id).or_else(|| crate::anticensor::list_track(&json!({"id":id}), enabled))
-        }).collect())
+        ordered_likes(&ids, enabled, |chunk| self.track_page(chunk, enabled))
     }
 
     pub fn like(&self, uid: &str, track_full_id: &str, remove: bool) -> Res<()> {
@@ -2091,7 +2184,8 @@ impl Api {
     pub fn playlist(&self, uid: &str, kind: &str) -> Res<(Playlist, Vec<Track>)> {
         let v = self.get(&format!("/users/{uid}/playlists/{kind}"), &[])?;
         let pl = parse_playlist(&v).ok_or("нет данных о плейлисте")?;
-        let tracks = playlist_tracks(&v, crate::anticensor::enabled(), |ids| self.tracks(ids))?;
+        let enabled = crate::anticensor::enabled();
+        let tracks = playlist_tracks(&v, enabled, |chunk| self.track_page(chunk, enabled))?;
         Ok((pl, tracks))
     }
 
