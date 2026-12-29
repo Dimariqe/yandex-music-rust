@@ -6,11 +6,30 @@ use rodio::Source;
 use std::{sync::Arc, time::Duration};
 
 #[derive(Clone)]
-struct Intro {
+pub(crate) struct Intro {
     pcm: Arc<Vec<f32>>,
     offset: usize,
+    end: usize,
     alignment: Option<crate::crossfade::Alignment>,
 }
+
+impl Intro {
+    fn new(pcm: Vec<f32>) -> Self {
+        Self { end: pcm.len(), pcm: Arc::new(pcm), offset: 0, alignment: None }
+    }
+
+    pub(crate) fn sample(&mut self, rate: u32, channels: u16) -> Option<f32> {
+        if let Some(alignment) = self.alignment.take() {
+            let channels = usize::from(channels);
+            self.offset = alignment.align(rate, self.offset / channels, self.pcm.len() / channels) * channels;
+        }
+        if self.offset >= self.end { return None; }
+        let sample = self.pcm[self.offset];
+        self.offset += 1;
+        Some(sample)
+    }
+}
+
 use symphonia::core::{
     audio::SampleBuffer,
     codecs::Decoder as Codec,
@@ -140,13 +159,13 @@ impl Decoder {
         let samples: Vec<_> = self.by_ref().take(count).collect();
         let mut intro = tempo.render_prefix(&samples, self.rate, channels)?;
         intro.extend_from_slice(&samples[prefix..]);
-        self.intro = Some(Intro { pcm: Arc::new(intro), offset: 0, alignment: None });
+        self.intro = Some(Intro::new(intro));
         Some(self)
     }
 
     pub(crate) fn replace_intro(&mut self, mut pcm: Vec<f32>) {
         if let Some(intro) = &self.intro { pcm.extend_from_slice(&intro.pcm[intro.offset..]); }
-        self.intro = Some(Intro { pcm: Arc::new(pcm), offset: 0, alignment: None });
+        self.intro = Some(Intro::new(pcm));
     }
 
     pub(crate) fn skip_intro(&mut self, seconds: f32, alignment: crate::crossfade::Alignment) -> bool {
@@ -156,6 +175,16 @@ impl Decoder {
         intro.offset += count;
         intro.alignment = Some(alignment);
         true
+    }
+
+    pub(crate) fn take_head(&mut self) -> Option<Intro> {
+        let intro = self.intro.as_mut()?;
+        let mut head = intro.clone();
+        let ahead = self.rate as usize / 5 * usize::from(self.channels);
+        head.end = (head.offset + ahead).min(head.end);
+        intro.offset = head.end;
+        intro.alignment = None;
+        Some(head)
     }
 
     pub(crate) fn preview_intro(&mut self, prepared: &Self) {
@@ -210,11 +239,7 @@ impl Iterator for Decoder {
 
     fn next(&mut self) -> Option<f32> {
         if let Some(intro) = &mut self.intro {
-            if let Some(alignment) = intro.alignment.take() {
-                let channels = usize::from(self.channels);
-                intro.offset = alignment.align(self.rate, intro.offset / channels, intro.pcm.len() / channels) * channels;
-            }
-            if let Some(&sample) = intro.pcm.get(intro.offset) { intro.offset += 1; return Some(sample); }
+            if let Some(sample) = intro.sample(self.rate, self.channels) { return Some(sample); }
             self.intro = None;
         }
         if self.offset == self.frames.samples().len() {

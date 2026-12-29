@@ -659,6 +659,7 @@ struct ListPlay {
 
 struct Overlap {
     track_id: String,
+    health: output::Health,
     sink: Sink,
     control: crate::crossfade::Control,
     tempo: Option<crate::crossfade::tempo::Tempo>,
@@ -668,6 +669,16 @@ struct Overlap {
     duration: Duration,
     media_seconds: f32,
     rendered: bool,
+}
+
+impl Overlap {
+    fn elapsed(&self) -> f32 {
+        (self.sink.get_pos().as_secs_f32() - self.health.gap()).max(0.0)
+    }
+
+    fn finished(&self) -> bool {
+        (self.rendered && self.sink.empty()) || self.elapsed() + self.control.correction() >= self.duration.as_secs_f32()
+    }
 }
 
 enum PlaybackOutput {
@@ -923,7 +934,7 @@ impl Engine {
     fn pos(&self) -> f32 {
         if let Some(overlap) = &self.overlap {
             if let Some((start,tempo,skip)) = overlap.outgoing {
-                return start+tempo.media_time(skip+overlap.control.correction()+overlap.sink.get_pos().as_secs_f32());
+                return start+tempo.media_time(skip+overlap.control.correction()+overlap.elapsed());
             }
         }
         match self.sink() {
@@ -1421,7 +1432,7 @@ impl Engine {
             self.cancel_overlap();
         }
         if self.pending_seek.is_none() && self.loaded && !self.paused && (self.sink().is_some_and(Sink::empty) && !self.overlap.as_ref().is_some_and(|o| o.rendered)
-            || self.overlap.as_ref().is_some_and(|o| o.sink.get_pos().as_secs_f32()+o.control.correction() >= o.duration.as_secs_f32())) {
+            || self.overlap.as_ref().is_some_and(Overlap::finished)) {
             if self.health.failed() || self.current_buf.as_ref().is_some_and(|b|b.failed()) {
                 let position=self.sh().position;
                 if self.overlap.is_some() {
@@ -2391,7 +2402,9 @@ impl Engine {
         if let Some(overlap) = self.overlap.take() {
             if overlap.track_id == t.id {
                 if let Some((_, sink)) = &mut self.audio {
+                    let elapsed = overlap.elapsed();
                     *sink = overlap.sink;
+                    self.health = overlap.health;
                     let delta = overlap.control.correction();
                     self.song_cue = overlap.cue + overlap.tempo.map_or(delta, |tempo| tempo.media_time(delta));
                     self.song_tempo = overlap.tempo.and_then(|tempo| tempo.after(delta));
@@ -2410,7 +2423,6 @@ impl Engine {
                         state.loading = false;
                         if (replacement || t.local.is_some()) && self.media_seconds > 0.0 { state.duration = self.media_seconds; }
                     }
-                    let elapsed = self.sink().map_or(0.0, |sink| sink.get_pos().as_secs_f32());
                     if let Some(listen) = &mut self.listen {
                         listen.played = f64::from(elapsed);
                         if !self.paused { listen.go(); }
@@ -2623,14 +2635,16 @@ impl Engine {
         } else {
             control.start(fade_ms, lead_ms, plan.mix);
         }
-        let mut source = Eq::new(decoder, self.eq.clone(), control.clone());
+        let mut health = output::Health::default();
+        let source = output::Buffered::new(decoder, &mut health, 1.0);
+        let mut source = Eq::new(source, self.eq.clone(), control.clone());
         sink.set_volume(self.volume * self.volume);
         if rendered {
             source.handoff(self.fade.clone());
         } else { self.fade.start(-fade_ms, lead_ms, plan.mix); }
         if let Some(style) = style { self.shared.lock().unwrap().mix_transition = style.title().into(); }
         sink.append(source);
-        self.overlap = Some(Overlap { track_id, sink, control, tempo: plan.tempo, outgoing, cue: plan.cue, buffer, media_seconds: next_duration, rendered, duration: Duration::from_millis(ms as u64) });
+        self.overlap = Some(Overlap { track_id, health, sink, control, tempo: plan.tempo, outgoing, cue: plan.cue, buffer, media_seconds: next_duration, rendered, duration: Duration::from_millis(ms as u64) });
     }
 
     fn can_prefetch(&self, next: &Track) -> bool {
@@ -3498,7 +3512,7 @@ mod tests {
         engine.current = Some(test_song(1));
         let buffer = Buf::completed_bytes(Vec::new());
         engine.overlap = Some(Overlap {
-            track_id: "2".into(), sink: next, control: Default::default(),
+            track_id: "2".into(), sink: next, control: Default::default(), health: Default::default(),
             tempo: None, outgoing: None, cue: 0.0, buffer: buffer.clone(),
             duration: Duration::from_secs(8), media_seconds: 30.0, rendered: true,
         });
@@ -3588,11 +3602,11 @@ mod tests {
         engine.deferred.clear();
     }
 
-    fn test_engine() -> Engine {
+    pub(super) fn test_engine() -> Engine {
         Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default())
     }
 
-    fn test_song(id: u32) -> Track {
+    pub(super) fn test_song(id: u32) -> Track {
         crate::api::parse_track(&serde_json::json!({"id":id,"title":"Песня","artists":[{"id":id,"name":"Артист"}]})).unwrap()
     }
 

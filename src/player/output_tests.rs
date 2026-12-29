@@ -19,6 +19,138 @@ fn tone() -> (Arc<Buf>, Vec<f32>) {
 }
 
 #[test]
+fn transition_reads_compressed_media_off_the_output_thread() {
+    use std::io::{Read, Seek, SeekFrom};
+    use symphonia::core::io::MediaSource;
+
+    struct Checked {
+        source: crate::stream::Reader,
+        output: thread::ThreadId,
+        reads: Arc<[AtomicU32; 2]>,
+    }
+    impl Read for Checked {
+        fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
+            let from_output = thread::current().id() == self.output;
+            self.reads[usize::from(from_output)].fetch_add(1, Ordering::Relaxed);
+            self.source.read(data)
+        }
+    }
+    impl Seek for Checked {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.source.seek(pos)
+        }
+    }
+    impl MediaSource for Checked {
+        fn is_seekable(&self) -> bool {
+            self.source.is_seekable()
+        }
+        fn byte_len(&self) -> Option<u64> {
+            self.source.byte_len()
+        }
+    }
+
+    let mut frame = vec![0u8; 417];
+    frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0]);
+    let buf = Buf::completed_bytes(frame.repeat(300));
+    let reads: Arc<[AtomicU32; 2]> = Arc::default();
+    let next = Decoder::new(Checked {
+        source: buf.reader(),
+        output: thread::current().id(),
+        reads: reads.clone(),
+    })
+    .unwrap();
+    let mut engine = tests::test_engine();
+    let (input, mut mix) = mixer::<f32>(2, 44100);
+    let output = PlaybackOutput::Mixer(input);
+    let zero = rodio::source::Zero::<f32>::new(2, 44100);
+    let main = output.connect(&zero).unwrap();
+    main.append(zero);
+    engine.audio = Some((output, main));
+    engine.current = Some(tests::test_song(1));
+    engine.queue.push_back(tests::test_song(2));
+    engine.paused = false;
+    engine.loaded = true;
+    engine.media_seconds = 20.0;
+    engine.song_cue = 18.0;
+    engine.crossfade_seconds = 3;
+    engine.prefetch = Some(("2".into(), (buf, next)));
+    reads[1].store(0, Ordering::Relaxed);
+    engine.begin_overlap();
+    assert!(engine.overlap.is_some());
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while reads[0].load(Ordering::Relaxed) == 0 && reads[1].load(Ordering::Relaxed) == 0 {
+        assert!(Instant::now() < deadline);
+        assert_eq!(mix.by_ref().take(2048).count(), 2048);
+        thread::yield_now();
+    }
+    assert_eq!(reads[1].load(Ordering::Relaxed), 0);
+    assert!(reads[0].load(Ordering::Relaxed) > 0);
+}
+
+#[test]
+fn exhausted_studio_transition_does_not_freeze_the_player() {
+    let (buf, _) = tone();
+    let mut engine = tests::test_engine();
+    let (input, mut mix) = mixer::<f32>(2, 44100);
+    let output = PlaybackOutput::Mixer(input);
+    let zero = rodio::source::Zero::<f32>::new(2, 44100);
+    let main = output.connect(&zero).unwrap();
+    let incoming = output.connect(&zero).unwrap();
+    main.append(zero);
+    incoming.append(rodio::source::Zero::<f32>::new(2, 44100).take_duration(Duration::from_millis(8)));
+    engine.audio = Some((output, main));
+    engine.current = Some(tests::test_song(1));
+    engine.queue.push_back(tests::test_song(2));
+    engine.paused = false;
+    engine.loaded = true;
+    engine.overlap = Some(Overlap {
+        track_id: "2".into(),
+        sink: incoming,
+        health: Default::default(),
+        control: Default::default(),
+        tempo: None,
+        outgoing: None,
+        cue: 0.0,
+        buffer: buf,
+        duration: Duration::from_secs(2),
+        media_seconds: 4.0,
+        rendered: true,
+    });
+    assert_eq!(mix.by_ref().take(8192).count(), 8192);
+    assert!(engine.overlap.as_ref().unwrap().sink.empty());
+    engine.tick();
+    assert!(engine.overlap.is_none());
+    assert_eq!(engine.current.as_ref().unwrap().id, "2");
+}
+
+#[test]
+fn buffered_intro_preserves_the_split_frame_and_stereo_order() {
+    let (buf, samples) = tone();
+    for skip in [0, 100, 4301, 55122, 85201] {
+        let mut next = Decoder::new(buf.reader()).unwrap();
+        next.replace_intro(samples.clone());
+        assert!(next.skip_intro(
+            skip as f32 / 44100.0,
+            crate::crossfade::Alignment {
+                previous: Default::default(),
+                next: Default::default(),
+                cue: 0.0,
+                tempo: None,
+                start: 0.0,
+                outgoing: None,
+            }
+        ));
+        let mut head = next.take_head().unwrap();
+        let mut output = std::iter::from_fn(|| head.sample(44100, 2)).chain(next);
+        for expected in &samples[skip * 2..] {
+            assert_eq!(output.next(), Some(*expected));
+        }
+        let dry = Decoder::new(buf.reader()).unwrap();
+        assert!(output.take(3072).eq(dry.take(3072)));
+    }
+}
+
+#[test]
 fn first_stereo_frames_reach_both_output_channels() {
     let (buf, samples) = tone();
     for rate in [48000, 44100, 96000] {
@@ -85,6 +217,8 @@ fn studio_replacing_a_track_with_itself_keeps_the_waveform() {
                     ..Mix::default()
                 },
             );
+            let mut health = output::Health::default();
+            let next = output::Buffered::new(next, &mut health, 1.0);
             let mut source = Eq::new(next, Default::default(), b.clone());
             source.handoff(a);
             for _ in 0..gap * 2 {

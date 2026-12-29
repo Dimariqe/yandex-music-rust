@@ -92,6 +92,7 @@ struct Block {
 }
 
 pub(super) struct Buffered {
+    head: Option<crate::audio_decoder::Intro>,
     queue: Receiver<Block>,
     current: Block,
     offset: usize,
@@ -159,9 +160,24 @@ impl Buffered {
             failed: Default::default(),
         };
         let failed = health.failed.clone();
+        let count = 1024 / usize::from(channels) * usize::from(channels);
+        let mut current = Block {
+            data: [0.0; 1024],
+            len: 0,
+        };
+        let head = if speed == 1.0 {
+            let head = src.take_head();
+            let ready = src.current_frame_len().unwrap_or_default().min(count);
+            for sample in src.by_ref().take(ready) {
+                current.data[current.len] = sample;
+                current.len += 1;
+            }
+            head
+        } else {
+            None
+        };
         let (send, queue) = sync_channel(32);
         std::thread::spawn(move || {
-            let count = 1024 / usize::from(channels) * usize::from(channels);
             if speed != 1.0 {
                 stretch_stream(&mut src, usize::from(channels), rate, speed, |samples| {
                     for chunk in samples.chunks(count) {
@@ -201,11 +217,9 @@ impl Buffered {
             }
         });
         Self {
+            head,
             queue,
-            current: Block {
-                data: [0.0; 1024],
-                len: 0,
-            },
+            current,
             offset: 0,
             channels,
             rate,
@@ -220,6 +234,12 @@ impl Buffered {
 impl Iterator for Buffered {
     type Item = f32;
     fn next(&mut self) -> Option<f32> {
+        if let Some(head) = &mut self.head {
+            if let Some(v) = head.sample(self.rate, self.channels) {
+                return Some(v);
+            }
+            self.head = None;
+        }
         if self.offset == self.current.len && self.silent == 0 {
             match self.queue.try_recv() {
                 Ok(block) => {
