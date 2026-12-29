@@ -145,7 +145,7 @@ impl Conn {
         Err(last)
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     fn handshake(pipe: Pipe, app_id: &str) -> Result<Self, String> {
         Self::handshake_with(pipe, app_id, Default::default())
     }
@@ -594,7 +594,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn activity_retries_after_rejection_restores_after_reconnect_and_clears_on_pause() {
         let track = crate::api::parse_track(&json!({
@@ -603,7 +602,7 @@ mod tests {
         .unwrap();
         let want = Some((&track, 1000, Some(9000)));
         for reject in [true, false] {
-            let (client, mut server) = Pipe::pair().unwrap();
+            let (client, mut server) = pipe_pair();
             let peer = thread::spawn(move || {
                 receive(&mut server, 0);
                 server.write_all(&frame(1, br#"{"evt":"READY"}"#)).unwrap();
@@ -682,13 +681,12 @@ mod tests {
         assert!(current(&state, 0).is_none());
     }
 
-    #[cfg(unix)]
     #[test]
     fn disabling_discord_interrupts_handshake_pending_ack_and_idle_wait() {
         let discord = Discord::default();
         let control = discord.control.clone();
         let (clients, mut servers): (Vec<_>, Vec<_>) =
-            (0..3).map(|_| Pipe::pair().unwrap()).unzip();
+            (0..3).map(|_| pipe_pair()).unzip();
         let mut clients = clients.into_iter();
         let worker =
             thread::spawn(move || control.run("  12345  ", playing_track, |_| clients.next()));
@@ -710,17 +708,13 @@ mod tests {
                 }
             }
             discord.set_enabled(false);
-            server
-                .set_read_timeout(Some(Duration::from_millis(800)))
-                .unwrap();
-            assert_eq!(server.read(&mut [0u8; 1]).unwrap(), 0);
+            assert_eq!(read_peer(server, &mut [0u8; 1], Duration::from_millis(800)).unwrap(), 0);
             assert_eq!(discord.status(), "Выключено");
         }
         drop(discord);
         worker.join().unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn changing_sessions_interrupts_reconnect_backoff_without_stale_status() {
         use std::sync::mpsc;
@@ -745,14 +739,13 @@ mod tests {
         worker.join().unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn known_duration_updates_existing_status_even_when_start_is_unchanged() {
         let track = crate::api::parse_track(&json!({
             "id": "42", "title": "Title", "artists": [{"name": "Artist"}]
         }))
         .unwrap();
-        let (client, mut server) = Pipe::pair().unwrap();
+        let (client, mut server) = pipe_pair();
         let peer = thread::spawn(move || {
             receive(&mut server, 0);
             server.write_all(&frame(1, br#"{"evt":"READY"}"#)).unwrap();
@@ -783,6 +776,70 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn pipe_pair() -> (Pipe, Pipe) {
+        Pipe::pair().unwrap()
+    }
+
+    #[cfg(windows)]
+    fn pipe_pair() -> (Pipe, Pipe) {
+        use std::os::windows::io::FromRawHandle;
+        use std::ptr::{null, null_mut};
+        use std::sync::atomic::AtomicU32;
+        use windows_sys::Win32::{
+            Foundation::{ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE},
+            Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX},
+            System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS},
+        };
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!(r"\\.\pipe\music-rust-test-{}-{id}", std::process::id());
+        let path: Vec<_> = name.encode_utf16().chain([0]).collect();
+        let handle = unsafe {
+            CreateNamedPipeW(
+                path.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                65536,
+                65536,
+                0,
+                null(),
+            )
+        };
+        assert_ne!(handle, INVALID_HANDLE_VALUE, "{}", std::io::Error::last_os_error());
+        let server = unsafe { Pipe::from_raw_handle(handle) };
+        let client = std::fs::OpenOptions::new().read(true).write(true).open(name).unwrap();
+        if unsafe { ConnectNamedPipe(handle, null_mut()) } == 0 {
+            let error = std::io::Error::last_os_error();
+            assert_eq!(error.raw_os_error(), Some(ERROR_PIPE_CONNECTED as i32), "{error}");
+        }
+        (client, server)
+    }
+
+    fn read_peer(pipe: &mut Pipe, dst: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
+        #[cfg(unix)]
+        pipe.set_read_timeout(Some(timeout))?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match read_available(pipe, dst) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                #[cfg(windows)]
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(0),
+                result => return result,
+            }
+        }
+    }
+
+    fn receive_bytes(pipe: &mut Pipe, mut dst: &mut [u8]) {
+        while !dst.is_empty() {
+            let n = read_peer(pipe, dst, TIMEOUT).unwrap();
+            assert!(n > 0);
+            dst = &mut dst[n..];
+        }
+    }
+
     fn frame(op: u32, body: &[u8]) -> Vec<u8> {
         [
             op.to_le_bytes().as_slice(),
@@ -792,24 +849,21 @@ mod tests {
         .concat()
     }
 
-    #[cfg(unix)]
     fn receive(pipe: &mut Pipe, expected: u32) -> Vec<u8> {
-        pipe.set_read_timeout(Some(TIMEOUT)).unwrap();
         let mut header = [0; 8];
-        pipe.read_exact(&mut header).unwrap();
+        receive_bytes(pipe, &mut header);
         assert_eq!(
             u32::from_le_bytes(header[..4].try_into().unwrap()),
             expected
         );
         let mut payload = vec![0; u32::from_le_bytes(header[4..].try_into().unwrap()) as usize];
-        pipe.read_exact(&mut payload).unwrap();
+        receive_bytes(pipe, &mut payload);
         payload
     }
 
-    #[cfg(unix)]
     #[test]
     fn delayed_handshake_and_activity_handle_fragmentation_ping_and_unrelated_events() {
-        let (client, mut server) = Pipe::pair().unwrap();
+        let (client, mut server) = pipe_pair();
         let peer = thread::spawn(move || {
             let hello: Value = serde_json::from_slice(&receive(&mut server, 0)).unwrap();
             assert_eq!(hello, json!({"v":1, "client_id":"12345"}));
@@ -846,12 +900,11 @@ mod tests {
         peer.join().unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn bad_first_socket_does_not_block_ready_peer_and_idle_pings() {
-        let (stale, closed) = Pipe::pair().unwrap();
+        let (stale, closed) = pipe_pair();
         drop(closed);
-        let (good, mut server) = Pipe::pair().unwrap();
+        let (good, mut server) = pipe_pair();
         server.write_all(&frame(1, br#"{"evt":"READY"}"#)).unwrap();
         let mut sockets = [stale, good].into_iter();
         let mut conn =
@@ -867,11 +920,11 @@ mod tests {
         assert!(conn.poll().is_err());
     }
 
-    #[cfg(unix)]
     #[test]
     fn rejects_oversized_or_invalid_frames_and_bounds_partial_reads() {
         for bad in [vec![1, 0, 0, 0, 1, 0, 16, 0], frame(1, b"{"), vec![1, 0]] {
-            let (client, mut server) = Pipe::pair().unwrap();
+            let (client, mut server) = pipe_pair();
+            #[cfg(unix)]
             client.set_nonblocking(true).unwrap();
             let mut conn = Conn {
                 pipe: client,
