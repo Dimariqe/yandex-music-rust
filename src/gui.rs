@@ -3029,10 +3029,11 @@ impl Ctx {
         let mut cfg = self.st.borrow().cfg.clone();
         let weak = self.ui.clone();
         std::thread::spawn(move || {
-            let alive = || GEN.load(Ordering::SeqCst) == gen;
+            let alive = move || GEN.load(Ordering::SeqCst) == gen;
             let set = move |code: String, err: String| {
                 let w = weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
+                    if !alive() { return; }
                     if let Some(ui) = w.upgrade() {
                         let app = ui.global::<App>();
                         app.set_login_code(code.into());
@@ -3040,40 +3041,44 @@ impl Ctx {
                     }
                 });
             };
-            let dc = match crate::auth::device_code() {
+            let mut dc = match crate::auth::device_code() {
                 Ok(dc) => dc,
-                Err(e) => return set(String::new(), format!("Не удалось получить код: {e}")),
+                Err(e) => return set(String::new(), e),
             };
             set(dc.user_code.clone(), String::new());
-            let deadline = Instant::now() + Duration::from_secs(dc.expires_in);
+            let Some(deadline) = Instant::now().checked_add(Duration::from_secs(dc.expires_in)) else {
+                return set(String::new(), "Не удалось получить код входа".into());
+            };
             while alive() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_secs(dc.interval));
+                std::thread::sleep(Duration::from_secs(dc.interval).min(deadline.saturating_duration_since(Instant::now())));
+                if Instant::now() >= deadline { break; }
                 if !alive() {
                     return;
                 }
-                match crate::auth::poll(&dc.device_code) {
+                match dc.poll() {
                     crate::auth::Poll::Pending => continue,
-                    crate::auth::Poll::Failed(e) => return set(String::new(), format!("Вход не удался: {e}")),
+                    crate::auth::Poll::Failed(e) => return set(String::new(), e),
                     crate::auth::Poll::Done(t) => {
                         if !alive() {
                             return;
                         }
                         let _ = slint::invoke_from_event_loop(move || {
-                            with_ctx(|c| c.ui().global::<App>().set_restoring_login(true));
+                            if alive() { with_ctx(|c| c.ui().global::<App>().set_restoring_login(true)); }
                         });
                         let account = Api::new(&t.access).account();
+                        if !alive() { return; }
                         cfg.token = Some(t.access);
                         cfg.refresh_token = t.refresh;
                         cfg.token_expires = t.expires_in.map(|s| crate::config::now_secs().saturating_add(s));
                         if matches!(account, Err(AccountError::Forbidden)) {
                             let _ = slint::invoke_from_event_loop(move || {
-                                with_ctx(|c| c.show_login_error("Яндекс Музыка отклонила запрос аккаунта (403)", false));
+                                if alive() { with_ctx(|c| c.show_login_error("Яндекс Музыка отклонила запрос аккаунта (403)", false)); }
                             });
                             return;
                         }
                         let sealed = cfg.seal_credentials();
                         let _ = slint::invoke_from_event_loop(move || {
-                            with_ctx(|c| c.finish_login(cfg, Some(sealed), account));
+                            if alive() { with_ctx(|c| c.finish_login(cfg, Some(sealed), account)); }
                         });
                         return;
                     }

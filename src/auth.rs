@@ -6,7 +6,7 @@ use std::time::Duration;
 const SCOPE: &str = "music:content music:read music:write";
 
 pub struct DeviceCode {
-    pub device_code: String,
+    device_code: String,
     pub user_code: String,
     pub interval: u64,
     pub expires_in: u64,
@@ -30,20 +30,37 @@ pub enum Poll {
     Failed(String),
 }
 
-fn client() -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder()
+fn client() -> Result<&'static reqwest::blocking::Client, String> {
+    static HTTP: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    if let Some(client) = HTTP.get() {
+        return Ok(client);
+    }
+    let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .expect("http client")
+        .map_err(|_| "Не удалось подключиться к Яндексу")?;
+    Ok(HTTP.get_or_init(|| client))
 }
 
 fn post(form: &[(&str, &str)], path: &str) -> Result<Value, String> {
-    let resp = client().post(format!("{OAUTH_BASE}{path}")).form(form).send().map_err(|e| format!("сеть: {}", crate::config::chain(&e)))?;
+    use std::io::Read;
+    let resp = client()?.post(format!("{OAUTH_BASE}{path}")).form(form).send().map_err(|e| {
+        if e.is_timeout() { "Яндекс не ответил вовремя. Повторите попытку" }
+        else { "Не удалось подключиться к Яндексу. Проверьте подключение к интернету" }
+    })?;
     let status = resp.status();
-    let text = resp.text().map_err(|e| format!("сеть: {}", crate::config::chain(&e)))?;
-    serde_json::from_str(&text).map_err(|_| format!("Некорректный ответ OAuth (HTTP {status})"))
+    if status.is_server_error() || status.as_u16() == 429 {
+        return Err("Яндекс временно недоступен. Попробуйте позже".into());
+    }
+    let mut body = Vec::new();
+    resp.take(256 * 1024 + 1).read_to_end(&mut body)
+        .map_err(|_| "Связь с Яндексом прервалась. Проверьте подключение к интернету")?;
+    if body.len() > 256 * 1024 {
+        return Err("Не удалось получить ответ от Яндекса".into());
+    }
+    serde_json::from_slice(&body).map_err(|_| "Не удалось получить ответ от Яндекса".into())
 }
 
 /// Постоянный id устройства: Яндекс показывает его в списке устройств аккаунта.
@@ -73,48 +90,63 @@ pub fn device_code() -> Result<DeviceCode, String> {
         &[("client_id", OAUTH_CLIENT_ID), ("device_id", &id), ("device_name", &name), ("scope", SCOPE)],
         "/device/code",
     )?;
-    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
+    parse_device_code(&v)
+}
+
+fn parse_device_code(v: &Value) -> Result<DeviceCode, String> {
+    let s = |k: &str| v.get(k).and_then(Value::as_str).filter(|x| !x.trim().is_empty()).map(String::from);
     let n = |k: &str| v.get(k).and_then(|x| x.as_u64());
     match (s("device_code"), s("user_code")) {
-        (Some(device_code), Some(user_code)) => Ok(DeviceCode {
+        (Some(device_code), Some(user_code)) if n("expires_in") != Some(0) => Ok(DeviceCode {
             device_code,
             user_code,
             interval: n("interval").unwrap_or(5).max(1),
             expires_in: n("expires_in").unwrap_or(300),
         }),
-        _ => Err(s("error_description").unwrap_or_else(|| "Яндекс не выдал код входа".into())),
+        _ => Err("Не удалось получить код входа. Повторите попытку позже".into()),
     }
 }
 
 fn token_from(v: &Value) -> Option<Token> {
     Some(Token {
-        access: v.get("access_token")?.as_str()?.to_string(),
-        refresh: v.get("refresh_token").and_then(|x| x.as_str()).map(String::from),
+        access: v.get("access_token")?.as_str().filter(|s| !s.trim().is_empty())?.to_string(),
+        refresh: v.get("refresh_token").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(String::from),
         expires_in: v.get("expires_in").and_then(|x| x.as_u64()),
     })
 }
 
-pub fn poll(device_code: &str) -> Poll {
-    let v = match post(
-        &[
-            ("grant_type", "device_code"),
-            ("code", device_code),
-            ("client_id", OAUTH_CLIENT_ID),
-            ("client_secret", OAUTH_CLIENT_SECRET),
-        ],
-        "/token",
-    ) {
-        Ok(v) => v,
-        Err(_) => return Poll::Pending,
-    };
-    if let Some(t) = token_from(&v) {
-        return Poll::Done(t);
+impl DeviceCode {
+    pub fn poll(&mut self) -> Poll {
+        let reply = post(
+            &[
+                ("grant_type", "device_code"),
+                ("code", &self.device_code),
+                ("client_id", OAUTH_CLIENT_ID),
+                ("client_secret", OAUTH_CLIENT_SECRET),
+            ],
+            "/token",
+        );
+        self.response(reply)
     }
-    match v.get("error").and_then(|e| e.as_str()) {
-        Some("authorization_pending") | Some("slow_down") => Poll::Pending,
-        _ => Poll::Failed(
-            v.get("error_description").and_then(|e| e.as_str()).unwrap_or("вход не удался").to_string(),
-        ),
+
+    fn response(&mut self, reply: Result<Value, String>) -> Poll {
+        let Ok(v) = reply else {
+            self.interval = self.interval.max(self.interval.saturating_mul(2).min(30));
+            return Poll::Pending;
+        };
+        if let Some(t) = token_from(&v) {
+            return Poll::Done(t);
+        }
+        match v.get("error").and_then(Value::as_str) {
+            Some("authorization_pending") => Poll::Pending,
+            Some("slow_down") => {
+                self.interval = self.interval.saturating_add(5);
+                Poll::Pending
+            }
+            Some("expired_token" | "code_expired") => Poll::Failed("Код устарел".into()),
+            Some("access_denied") => Poll::Failed("Вход не подтверждён".into()),
+            _ => Poll::Failed("Войти не удалось. Получите новый код".into()),
+        }
     }
 }
 
@@ -190,6 +222,37 @@ fn accept_refresh(cfg: &mut Config, token: Token, now: u64) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_requires_valid_codes_and_never_displays_raw_provider_errors() {
+        use serde_json::json;
+        for value in [
+            json!({"user_code":" ", "device_code":"x"}),
+            json!({"user_code":"z", "device_code":"x", "expires_in":0}),
+            json!({"error":"invalid", "error_description":"provider diagnostics"}),
+        ] {
+            let error = parse_device_code(&value).err().unwrap();
+            assert!(!error.contains("provider"));
+        }
+        assert!(token_from(&json!({"access_token":""})).is_none());
+        let token = token_from(&json!({"access_token":"x","refresh_token":"  "})).unwrap();
+        assert!(token.refresh.is_none());
+    }
+
+    #[test]
+    fn device_polling_respects_slow_down_and_transient_errors() {
+        use serde_json::json;
+        let mut code = parse_device_code(&json!({"user_code":"z", "device_code":"x"})).unwrap();
+        assert_eq!(code.interval, 5);
+        assert!(matches!(code.response(Ok(json!({"error":"slow_down"}))), Poll::Pending));
+        assert_eq!(code.interval, 10);
+        assert!(matches!(code.response(Ok(json!({"error":"authorization_pending"}))), Poll::Pending));
+        assert_eq!(code.interval, 10);
+        assert!(matches!(code.response(Err("offline".into())), Poll::Pending));
+        assert_eq!(code.interval, 20);
+        assert!(matches!(code.response(Ok(json!({"access_token":"x"}))), Poll::Done(_)));
+        assert!(matches!(code.response(Ok(json!({"error":"expired_token"}))), Poll::Failed(e) if e == "Код устарел"));
+    }
 
     fn account() -> Account {
         Account { uid: "42".into(), login: "fixture".into(), has_plus: true }
