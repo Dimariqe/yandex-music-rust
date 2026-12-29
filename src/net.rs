@@ -800,6 +800,40 @@ mod tests {
     }
 
     #[test]
+    fn failed_search_response_does_not_replace_data_or_block_retry() {
+        let server = crate::test_server::Server::new();
+        let (wake, updates) = std::sync::mpsc::channel();
+        let net = Net::new(
+            server.api(),
+            "42".into(),
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+        );
+        let key = "search:all:a";
+        let reply = |body| {
+            server.request().respond(200, body);
+            updates
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            net.get(key).unwrap()
+        };
+        assert!(net.get(key).is_none());
+        assert!(reply(r#"{"error":{"name":"busy"}}"#).is_err());
+        net.retry_failed(key);
+        assert!(net.get(key).is_none());
+        let first = reply(r#"{"result":{"tracks":{"results":[{"id":21,"title":"A"}]}}}"#).unwrap();
+        assert!(matches!(first.as_ref(), Data::Search(results) if results.tracks[0].id=="21"));
+        net.refresh(key);
+        let failed = reply(r#"{"result":{"error":"busy"}}"#).unwrap();
+        assert!(Arc::ptr_eq(&first, &failed));
+        net.refresh(key);
+        let empty = reply(r#"{"result":{"tracks":{"results":[]}}}"#).unwrap();
+        assert!(matches!(empty.as_ref(), Data::Search(results) if results.tracks.is_empty()));
+        server.assert_idle();
+    }
+
+    #[test]
     fn retry_discards_only_failures_and_sessions_are_isolated() {
         let api = Api::new("");
         let net = Net::new(api.clone(), "1".into(), Arc::new(|| {}));

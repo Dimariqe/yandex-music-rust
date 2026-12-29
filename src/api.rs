@@ -1103,6 +1103,40 @@ mod playlist_write_tests {
     }
 
     #[test]
+    fn read_responses_reject_explicit_errors_but_keep_valid_empty_lists() {
+        let status = reqwest::StatusCode::OK;
+        for body in [
+            r#"{"error":{"message":"busy"}}"#,
+            r#"{"error":{"name":"denied"},"result":[]}"#,
+            r#"{"ok":false,"result":[]}"#,
+            r#"{"success":false,"result":[]}"#,
+            r#"{"result":{"error":{"name":"busy"}}}"#,
+            r#"{"result":{"success":false}}"#,
+        ] {
+            assert!(Api::parse_result(status, body).is_err());
+            assert!(Api::parse_raw((status, body.into())).is_err());
+            assert!(Api::typed_result::<Vec<Value>>((status, body.into())).is_err());
+        }
+        for body in [
+            r#"{"result":[]}"#,
+            r#"{"result":[],"error":null}"#,
+            r#"{"result":[],"error":false,"success":true}"#,
+        ] {
+            assert_eq!(Api::parse_result(status, body).unwrap(), json!([]));
+            assert_eq!(Api::parse_raw((status, body.into())).unwrap(), json!([]));
+            assert!(Api::typed_result::<Vec<Value>>((status, body.into()))
+                .unwrap()
+                .is_empty());
+        }
+        let item = json!({"name":"A","error":true});
+        let raw = json!({"items":[item]});
+        assert_eq!(Api::parse_raw((status, raw.to_string())).unwrap(), raw);
+        assert!(Api::parse_result(status, &raw.to_string()).is_err());
+        let reply = r#"{"result":{"uid":42,"kind":5,"revision":12,"error":"failed"}}"#;
+        assert!(Api::playlist_result::<serde::de::IgnoredAny>((status, reply.into())).is_err());
+    }
+
+    #[test]
     fn library_changes_distinguish_accepted_and_declined_replies_with_successful_http_status() {
         let server = Server::new();
         for (status, reply, success) in [
@@ -2092,6 +2126,38 @@ fn short(s: &str) -> String {
     s.chars().take(200).collect()
 }
 
+fn check_envelope(error: Option<&Value>, ok: Option<&Value>, success: Option<&Value>) -> Res<()> {
+    let declined = |flag: Option<&Value>| flag.and_then(Value::as_bool) == Some(false);
+    if let Some(error) = error.filter(|e| !e.is_null() && *e != false) {
+        let message = ["message", "name"]
+            .iter()
+            .find_map(|k| error.get(k)?.as_str().filter(|s| !s.trim().is_empty()))
+            .unwrap_or("Сервис отклонил запрос");
+        return Err(short(message));
+    }
+    if declined(success) || declined(ok) {
+        return Err("Сервис отклонил запрос".into());
+    }
+    Ok(())
+}
+
+fn check_reply(value: &Value) -> Res<()> {
+    check_envelope(value.get("error"), value.get("ok"), value.get("success"))
+}
+
+fn response_data(mut value: Value, wrapped: bool) -> Res<Value> {
+    check_reply(&value)?;
+    if let Some(result) = value.get_mut("result") {
+        check_reply(result)?;
+        if !result.is_null() || !wrapped {
+            return Ok(result.take());
+        }
+    } else if !wrapped {
+        return Ok(value);
+    }
+    Err("Сервис не вернул данные".into())
+}
+
 struct ChangeResult(Option<String>);
 
 impl<'de> serde::Deserialize<'de> for ChangeResult {
@@ -2241,7 +2307,8 @@ impl Api {
     }
 
     fn parse_result(status: reqwest::StatusCode, text: &str) -> Res<Value> {
-        let mut v: Value = serde_json::from_str(text).map_err(|_| format!("HTTP {status}: {}", short(text)))?;
+        let v: Value =
+            serde_json::from_str(text).map_err(|_| format!("HTTP {status}: {}", short(text)))?;
         if !status.is_success() {
             let msg = v
                 .pointer("/error/message")
@@ -2253,7 +2320,7 @@ impl Api {
             }
             return Err(format!("HTTP {status}: {msg}"));
         }
-        Ok(v.get_mut("result").map(Value::take).unwrap_or(Value::Null))
+        response_data(v, true)
     }
 
     pub fn account(&self) -> Result<Account, AccountError> {
@@ -2319,8 +2386,8 @@ impl Api {
         if !status.is_success() {
             return Err(format!("HTTP {status}: {}", short(&text)));
         }
-        let mut v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-        Ok(v.get_mut("result").map(Value::take).unwrap_or(v))
+        let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        response_data(v, false)
     }
 
     /// Трейлер исполнителя, альбома или плейлиста: заголовок и несколько треков.
@@ -2721,14 +2788,29 @@ impl Api {
     ) -> Res<T> {
         #[derive(serde::Deserialize)]
         struct Answer<T> {
-            result: T,
+            result: Option<T>,
+            error: Option<Value>,
+            ok: Option<Value>,
+            success: Option<Value>,
         }
         if !status.is_success() {
             Self::parse_result(status, &text)?;
         }
-        serde_json::from_str::<Answer<T>>(&text)
-            .map(|v| v.result)
-            .map_err(|error| error.to_string())
+        let reply = serde_json::from_str::<Answer<T>>(&text).map_err(|error| error.to_string())?;
+        check_envelope(
+            reply.error.as_ref(),
+            reply.ok.as_ref(),
+            reply.success.as_ref(),
+        )?;
+        reply.result.ok_or_else(|| "Сервис не вернул данные".into())
+    }
+
+    fn playlist_result<T: serde::de::DeserializeOwned>(
+        response: (reqwest::StatusCode, String),
+    ) -> Res<PlaylistData<T>> {
+        let data: PlaylistData<T> = Self::typed_result(response)?;
+        check_reply(&data.metadata)?;
+        Ok(data)
     }
 
     fn send_change(&self, request: RequestBuilder) -> Res<()> {
@@ -3175,7 +3257,7 @@ impl Api {
     pub fn playlist(&self, uid: &str, kind: &str, load: &Load) -> Res<(Playlist, Vec<Track>)> {
         let request = self.req(Method::GET, &format!("/users/{uid}/playlists/{kind}"));
         let data: PlaylistData<PlaylistRows> =
-            Self::typed_result(load.wait(Load::get_text(request, 128 << 20))?)?;
+            Self::playlist_result(load.wait(Load::get_text(request, 128 << 20))?)?;
         let pl = parse_playlist(&data.metadata).ok_or("нет данных о плейлисте")?;
         let rows = data.tracks.unwrap_or_default();
         let enabled = rows.enabled;
@@ -3210,10 +3292,12 @@ impl Api {
             return Err(format!("HTTP {status}: {}", short(&text)));
         }
         let response = serde_json::from_str::<Response>(&text).map_err(|e| e.to_string())?;
+        check_reply(&response.metadata)?;
         let data = response
             .result
             .map(|item| item.metadata)
             .unwrap_or(response.metadata);
+        check_reply(&data)?;
         if !parse_playlist(&data)
             .is_some_and(|p| p.public == Some(public) && p.uid == uid && p.kind == kind)
         {
@@ -3263,7 +3347,7 @@ impl Api {
         let path = format!("/users/{uid}/playlists/{kind}");
         let insert = || {
             let saved: PlaylistData<serde::de::IgnoredAny> =
-                Self::typed_result(self.send_text(self.req(Method::GET, &path))?)?;
+                Self::playlist_result(self.send_text(self.req(Method::GET, &path))?)?;
             let revision = playlist_revision(&saved.metadata)
                 .ok_or("нет ревизии плейлиста")?
                 .to_string();
@@ -3289,7 +3373,7 @@ impl Api {
     pub fn remove_from_playlist(&self, uid: &str, kind: &str, t: &Track) -> Res<()> {
         let request = self.req(Method::GET, &format!("/users/{uid}/playlists/{kind}"));
         let data: PlaylistData<Vec<Option<PlaylistKey>>> =
-            Self::typed_result(self.send_text(request)?)?;
+            Self::playlist_result(self.send_text(request)?)?;
         let revision = playlist_revision(&data.metadata)
             .ok_or("нет ревизии плейлиста")?
             .to_string();
