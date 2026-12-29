@@ -127,6 +127,14 @@ struct Biquad {
 }
 
 impl Biquad {
+    #[inline]
+    fn step(&self, y: f64, s: &mut [f64; 2]) -> f64 {
+        let z = self.b0 * y + s[0];
+        s[0] = self.a1 * (y - z) + s[1];
+        s[1] = self.b2 * y - self.a2 * z;
+        z
+    }
+
     fn peaking(freq: f32, gain_db: f32, q: f32, rate: u32) -> Biquad {
         let a = 10f64.powf(f64::from(gain_db) / 40.0);
         let w = std::f64::consts::TAU * (f64::from(freq) / f64::from(rate)).min(0.45);
@@ -192,16 +200,25 @@ impl FilterBank {
     }
 
     #[inline]
+    fn pair(&mut self, left: f32, right: f32, pair: usize) -> [f32; 2] {
+        let [l, r] = &mut self.state.as_chunks_mut::<2>().0[pair];
+        let mut a = f64::from(left) * self.preamp;
+        let mut b = f64::from(right) * self.preamp;
+        for ((band, x), y) in self.bands.iter().zip(l).zip(r) {
+            a = band.step(a, x);
+            b = band.step(b, y);
+        }
+        [a as f32, b as f32]
+    }
+
+    #[inline]
     fn sample(&mut self, x: f32, channel: usize) -> f32 {
         if !self.on {
             return x;
         }
         let mut y = f64::from(x) * self.preamp;
         for (f, s) in self.bands.iter().zip(&mut self.state[channel]) {
-            let z = f.b0 * y + s[0];
-            s[0] = f.a1 * (y - z) + s[1];
-            s[1] = f.b2 * y - f.a2 * z;
-            y = z;
+            y = f.step(y, s);
         }
         y as f32
     }
@@ -374,17 +391,39 @@ impl<S: Source<Item = f32>> Eq<S> {
         let gain = self.fade.frame();
         let channels = self.frame.len();
         self.filled = 1;
-        if !self.current.on
-            && self.transition == 0
+        let simple_gain = self.transition == 0
             && self.fade.low_delta == 0.0
             && self.fade.mid_delta == 0.0
-            && self.fade.echo_ms == 0
-        {
+            && self.fade.echo_ms == 0;
+        if simple_gain && !self.current.on {
             self.frame[0] = first * gain * self.fade.headroom;
             for sample in &mut self.frame[1..] {
                 let Some(x) = self.inner.next() else { break };
                 *sample = x * gain * self.fade.headroom;
                 self.filled += 1;
+            }
+        } else if simple_gain && channels >= 2 {
+            self.filled = 0;
+            for (i, pair) in self.frame.chunks_mut(2).enumerate() {
+                let Some(left) = (if i == 0 {
+                    Some(first)
+                } else {
+                    self.inner.next()
+                }) else {
+                    break;
+                };
+                if pair.len() == 2 {
+                    if let Some(right) = self.inner.next() {
+                        let [a, b] = self.current.pair(left, right, i);
+                        pair[0] = a * gain * self.fade.headroom;
+                        pair[1] = b * gain * self.fade.headroom;
+                        self.filled += 2;
+                        continue;
+                    }
+                }
+                pair[0] = self.current.sample(left, 2 * i) * gain * self.fade.headroom;
+                self.filled += 1;
+                break;
             }
         } else {
             self.frame[0] = self.sample(first, 0, gain, blend);
@@ -534,6 +573,32 @@ mod tests {
                 assert_eq!(baseline[half..], stream.by_ref().collect::<Vec<_>>());
                 assert_eq!(params.spectrum.bands(1.), [0.; 3]);
             }
+        }
+    }
+
+    #[test]
+    fn paired_filters_keep_independent_state_and_a_short_final_frame() {
+        let rate = 48000;
+        for channels in [1, 2, 3, 6, 8] {
+            let params = Arc::new(EqParams::default());
+            params.set(true, 1.08, &PRESETS[4].1, &FREQS, &[DEFAULT_Q; 10]);
+            let mut reference = FilterBank::new(channels);
+            reference.set(*params.values.lock().unwrap(), rate);
+            let input: Vec<_> = (0..581 * channels - 1)
+                .map(|i| {
+                    let ch = i % channels;
+                    let frame = (i / channels) as f32;
+                    (frame * (0.081 + ch as f32 * 0.171)).sin() * 0.02
+                })
+                .collect();
+            let expected: Vec<_> = input
+                .iter()
+                .enumerate()
+                .map(|(i, &x)| reference.sample(x, i % channels))
+                .collect();
+            let source = SamplesBuffer::new(channels as u16, rate, input);
+            let actual: Vec<_> = Eq::new(source, params, Default::default()).collect();
+            assert_eq!(expected, actual, "{channels} channels");
         }
     }
 
