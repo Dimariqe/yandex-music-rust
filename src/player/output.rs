@@ -56,15 +56,28 @@ use std::sync::{
     Arc,
 };
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(super) struct Health {
+    interrupt: Option<crate::stream::ReadCancel>,
     silence: Arc<AtomicU64>,
     rate: u64,
     pub(super) speed: f32,
     failed: Arc<AtomicBool>,
 }
 
+impl Drop for Health {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 impl Health {
+    pub(super) fn cancel(&mut self) {
+        if let Some(interrupt) = self.interrupt.take() {
+            interrupt.cancel();
+        }
+    }
+
     pub(super) fn gap(&self) -> f32 {
         self.silence.load(Ordering::Relaxed) as f32 / self.rate.max(1) as f32
     }
@@ -85,7 +98,7 @@ pub(super) struct Buffered {
     channels: u16,
     rate: u32,
     duration: Option<Duration>,
-    health: Health,
+    silence: Arc<AtomicU64>,
     silent: usize,
     fade: usize,
 }
@@ -139,9 +152,11 @@ impl Buffered {
         let rate = src.sample_rate();
         let duration = src.total_duration().map(|d| d.div_f32(speed));
         *health = Health {
+            interrupt: src.take_interrupt(),
             speed,
             rate: u64::from(rate) * u64::from(channels),
-            ..Default::default()
+            silence: Default::default(),
+            failed: Default::default(),
         };
         let failed = health.failed.clone();
         let (send, queue) = sync_channel(32);
@@ -195,7 +210,7 @@ impl Buffered {
             channels,
             rate,
             duration,
-            health: health.clone(),
+            silence: health.silence.clone(),
             silent: 0,
             fade: 0,
         }
@@ -214,9 +229,7 @@ impl Iterator for Buffered {
                 Err(TryRecvError::Disconnected) => return None,
                 Err(TryRecvError::Empty) => {
                     self.silent = usize::from(self.channels) * 32;
-                    self.health
-                        .silence
-                        .fetch_add(self.silent as u64, Ordering::Relaxed);
+                    self.silence.fetch_add(self.silent as u64, Ordering::Relaxed);
                     self.fade = self.silent;
                 }
             }

@@ -49,6 +49,7 @@ pub(crate) struct Decoder {
     channels: u16,
     ended: bool,
     failed: bool,
+    interrupt: Option<crate::stream::ReadCancel>,
     intro: Option<Intro>,
 }
 
@@ -71,12 +72,23 @@ impl Decoder {
             (Frames::Packets { format, codec, track_id, time_base, samples: None }, duration)
         };
         let mut source = Self { frames, duration,
-            offset: 0, rate: 0, channels: 0, ended: false, failed:false, intro: None };
+            offset: 0, rate: 0, channels: 0, ended: false, failed:false, interrupt: None, intro: None };
         source.fill(None)?;
         Ok(source)
     }
 
+    pub(crate) fn take_interrupt(&mut self) -> Option<crate::stream::ReadCancel> {
+        self.interrupt.take()
+    }
+
     pub(crate) fn streaming(mut reader: crate::stream::Reader) -> Result<Self> {
+        let interrupt = reader.pending_cancel();
+        let mut decoder = Self::open_stream(reader)?;
+        decoder.interrupt = interrupt;
+        Ok(decoder)
+    }
+
+    fn open_stream(mut reader: crate::stream::Reader) -> Result<Self> {
         use std::io::{Read, Seek};
         if let Some(mut linear) = reader.sequential() {
             let mut header = [0; 8];

@@ -1,5 +1,8 @@
 //! Трек играет, пока докачивается: декодер читает то, что уже пришло, и ждёт остальное.
 
+mod transport;
+pub(crate) use transport::{Load, Pending};
+
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -107,6 +110,7 @@ pub struct Buf {
     state: Mutex<State>,
     finished: OnceLock<Storage>,
     cv: Condvar,
+    _transfer: Option<transport::Transfer>,
 }
 
 impl Buf {
@@ -122,50 +126,6 @@ impl Buf {
             finished: OnceLock::from(Storage::Disk { file, len }),
             ..Default::default()
         }))
-    }
-
-    /// Качает ответ в фоне. Если буфер больше никому не нужен (трек пропустили), загрузка
-    /// останавливается.
-    pub fn download(mut resp: reqwest::blocking::Response, probe_until: Option<Instant>) -> io::Result<Arc<Buf>> {
-        let buf = Arc::new(Buf { replacement: probe_until.is_some(), ..Default::default() });
-        {
-            let mut st = buf.state.lock().unwrap();
-            st.probe_until = probe_until;
-            st.len = resp.content_length();
-            st.data = Storage::with_length(st.len)?;
-        }
-        let limit = buf.replacement.then_some(REPLACEMENT_LIMIT);
-        let b = buf.clone();
-        std::thread::spawn(move || {
-            let mut chunk = vec![0u8; 64 * 1024];
-            loop {
-                if Arc::strong_count(&b) == 1 {
-                    return;
-                }
-                let res = resp.read(&mut chunk);
-                let mut st = b.state.lock().unwrap();
-                match res.and_then(|n| st.receive(&chunk[..n], limit).map(|()| n)) {
-                    Ok(0) => {
-                        st.done=true;
-                        st.len=Some(st.data.len());
-                        b.finished.get_or_init(||std::mem::take(&mut st.data));
-                    }
-                    Ok(_) => {}
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => {
-                        st.err = Some(format!("сеть: {e}"));
-                        st.done = true;
-                    }
-                }
-                let done = st.done;
-                drop(st);
-                b.cv.notify_all();
-                if done {
-                    return;
-                }
-            }
-        });
-        Ok(buf)
     }
 
     #[cfg(test)]
@@ -214,9 +174,9 @@ impl Buf {
     }
 
     pub(crate) fn interruptible(self: &Arc<Self>) -> (Reader, ReadCancel) {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let reader = Reader { cancelled: Some(cancelled.clone()), ..self.reader() };
-        (reader, ReadCancel { buf: Arc::downgrade(self), cancelled })
+        let mut reader = self.reader();
+        let cancel = reader.cancel_handle();
+        (reader, cancel)
     }
 
     /// Ждёт, пока придёт больше `pos` байтов или загрузка закончится.
@@ -272,6 +232,15 @@ pub struct Reader {
 }
 
 impl Reader {
+    pub(crate) fn pending_cancel(&mut self) -> Option<ReadCancel> {
+        self.buf.finished.get().is_none().then(|| self.cancel_handle())
+    }
+
+    fn cancel_handle(&mut self) -> ReadCancel {
+        let cancelled = self.cancelled.get_or_insert_with(Default::default).clone();
+        ReadCancel { buf: Arc::downgrade(&self.buf), cancelled }
+    }
+
     pub(crate) fn sequential(&self) -> Option<Self> {
         self.buf.finished.get().is_none().then(|| Self { seekable: false, ..self.clone() })
     }

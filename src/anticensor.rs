@@ -272,18 +272,19 @@ pub(crate) fn restore_album_with_mode(
 }
 
 fn open(recording: &Recording, deadline: Instant, wanted: Weak<()>) -> Option<(Arc<Buf>, Decoder)> {
-    static HTTP: OnceLock<Option<Client>> = OnceLock::new();
+    static HTTP: OnceLock<Option<reqwest::Client>> = OnceLock::new();
     let http = HTTP
         .get_or_init(|| {
-            Client::builder()
+            reqwest::Client::builder()
                 .https_only(true)
                 .connect_timeout(Duration::from_secs(3))
-                .timeout(Duration::from_secs(8))
+                .read_timeout(Duration::from_secs(8))
                 .build()
                 .ok()
         })
         .as_ref()?;
-    let response = http.get(&recording.url).send().ok()?;
+    let load = crate::stream::Load::default();
+    let response = load.send(http.get(&recording.url)).ok()?;
     if wanted.strong_count() == 0
         || Instant::now() >= deadline
         || response.status() != reqwest::StatusCode::OK
@@ -296,7 +297,7 @@ fn open(recording: &Recording, deadline: Instant, wanted: Weak<()>) -> Option<(A
     {
         return None;
     }
-    let buf = Buf::download(response, Some(deadline)).ok()?;
+    let buf = load.download(response, Some(deadline)).ok()?;
     let mut decoder = Decoder::streaming(buf.reader()).ok()?;
     buf.finish_probe();
     decoder.use_duration_hint(u64::from(recording.duration_ms));

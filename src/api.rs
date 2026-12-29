@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::stream::Load;
 use crate::client::{token_allowed, ANDROID_CLIENT, API_BASE as BASE, MP3_SALT, SIGN_KEY};
 
 pub const WAVE: &str = "user:onyourwave";
@@ -2231,25 +2232,31 @@ impl Api {
 
     // ---------- аудио ----------
 
+    fn stream_get(&self, path: &str, query: &[(&str, &str)], load: &Load) -> Res<Value> {
+        let (status, text) = load.metadata(self.req(Method::GET, path).query(query))?;
+        Self::parse_result(status, &text)
+    }
+
     /// Прямая ссылка на аудио: сначала download-info (mp3 до 320), потом get-file-info.
-    pub fn stream_url(&self, track_id: &str) -> Res<String> {
-        match self.stream_url_legacy(track_id) {
+    pub fn stream_url(&self, track_id: &str, load: &Load) -> Res<String> {
+        match self.stream_url_legacy(track_id, load) {
             Ok(u) => Ok(u),
+            Err(e) if load.cancelled() => Err(e),
             Err(e1) => self
-                .file_info(track_id, "nq", "mp3,aac,he-aac")
+                .file_info(track_id, "nq", "mp3,aac,he-aac", load)
                 .map(|(_, u)| u)
                 .map_err(|e2| format!("download-info: {e1}; get-file-info: {e2}")),
         }
     }
 
     /// Lossless без шифрования есть только как FLAC в MP4. None — у трека нет FLAC.
-    pub fn flac_url(&self, track_id: &str) -> Res<Option<String>> {
-        let (codec, url) = self.file_info(track_id, "lossless", "flac-mp4,flac")?;
+    pub fn flac_url(&self, track_id: &str, load: &Load) -> Res<Option<String>> {
+        let (codec, url) = self.file_info(track_id, "lossless", "flac-mp4,flac", load)?;
         Ok(codec.starts_with("flac").then_some(url))
     }
 
-    fn stream_url_legacy(&self, track_id: &str) -> Res<String> {
-        let v = self.get(&format!("/tracks/{track_id}/download-info"), &[])?;
+    fn stream_url_legacy(&self, track_id: &str, load: &Load) -> Res<String> {
+        let v = self.stream_get(&format!("/tracks/{track_id}/download-info"), &[], load)?;
         let arr = v.as_array().ok_or("пустой download-info")?;
         let key = |x: &&Value| {
             (
@@ -2272,7 +2279,7 @@ let mp3 = || arr.iter().filter(|x| x.get("codec").and_then(|c| c.as_str()) == So
         if !reqwest::Url::parse(info_url).is_ok_and(|u| token_allowed(&u)) {
             return Err("download-info: адрес не на сервере Яндекса".into());
         }
-        let (status, xml) = self.send_text(self.req(Method::GET, info_url))?;
+        let (status, xml) = load.metadata(self.req(Method::GET, info_url))?;
         if !status.is_success() {
             return Err(format!("download-info HTTP {status}"));
         }
@@ -2286,12 +2293,12 @@ let mp3 = || arr.iter().filter(|x| x.get("codec").and_then(|c| c.as_str()) == So
     }
 
     /// Кодек и ссылка из get-file-info.
-    fn file_info(&self, track_id: &str, quality: &str, codecs: &str) -> Res<(String, String)> {
+    fn file_info(&self, track_id: &str, quality: &str, codecs: &str, load: &Load) -> Res<(String, String)> {
         let ts = now().as_secs().to_string();
         let transports = "raw";
         let mut sg = sign(&format!("{ts}{track_id}{quality}{codecs}{transports}").replace(',', ""))?;
         sg.pop();
-        let v = self.get(
+        let v = self.stream_get(
             "/get-file-info",
             &[
                 ("ts", ts.as_str()),
@@ -2301,6 +2308,7 @@ let mp3 = || arr.iter().filter(|x| x.get("codec").and_then(|c| c.as_str()) == So
                 ("transports", transports),
                 ("sign", sg.as_str()),
             ],
+            load,
         )?;
         let di = v.get("downloadInfo").ok_or("нет downloadInfo")?;
         let url = di
@@ -2309,15 +2317,6 @@ let mp3 = || arr.iter().filter(|x| x.get("codec").and_then(|c| c.as_str()) == So
             .or_else(|| di.get("urls")?.get(0)?.as_str())
             .ok_or("нет url в downloadInfo")?;
         Ok((str_of(di, "codec"), url.to_string()))
-    }
-
-    /// Ответ без чтения тела: трек дальше качается по кусочкам.
-    pub fn open(&self, url: &str) -> Res<reqwest::blocking::Response> {
-        let resp = self.http.get(url).send().map_err(|e| format!("сеть: {}", crate::config::chain(&e)))?;
-        if !resp.status().is_success() {
-            return Err(format!("HTTP {}", resp.status()));
-        }
-        Ok(resp)
     }
 
     #[cfg(test)]

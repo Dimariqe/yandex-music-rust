@@ -4,7 +4,7 @@
 use crate::api::{personal_wave_seeds, Account, Api, Batch, Res, Track, WaveSession, WAVE};
 use crate::config::log;
 use crate::eq::{Eq, EqParams};
-use crate::stream::Buf;
+use crate::stream::{Buf, Load, Pending};
 use crate::audio_decoder::Decoder;
 use rodio::{OutputStream, Sink, Source as _};
 use std::collections::{HashSet, VecDeque};
@@ -438,6 +438,7 @@ struct Horizon{
     after:String,
     revision:u64,
     audio:Receiver<Res<Audio>>,
+    _request: Pending,
     loaded:Option<Audio>,
     following:crate::crossfade::advanced::Following,
 }
@@ -600,24 +601,28 @@ fn open_output() -> Result<(OutputStream, rodio::OutputStreamHandle), rodio::Str
     OutputStream::try_default()
 }
 
-fn load_media(api: Option<&Api>, t: &Track, enabled: bool, budget: Duration) -> Res<Audio> {
+fn load_media(api: Option<&Api>, t: &Track, enabled: bool, budget: Duration, load: &Load) -> Res<Audio> {
+    if load.cancelled() { return Err("Загрузка отменена".into()); }
     if let Some(path) = &t.local {
         let buf = Buf::local(path).map_err(|e| format!("Файл недоступен: {e}"))?;
         let mut dec = Decoder::new(buf.reader()).map_err(|e| format!("Не удалось открыть запись: {e}"))?;
         dec.use_duration_hint(t.duration_ms);
         return Ok((buf, dec));
     }
-    load_track(api.ok_or("Для этого трека нужен вход")?, t, enabled, budget)
+    let api = api.ok_or("Для этого трека нужен вход")?;
+    crate::anticensor::resolve(&t.id, enabled && crate::api::allow_explicit(), budget, || load_original(api, t, load))
 }
 
+#[cfg(test)]
 fn load_track(api: &Api, t: &Track, enabled: bool, budget: Duration) -> Res<Audio> {
-    crate::anticensor::resolve(&t.id, enabled && crate::api::allow_explicit(), budget, || load_original(api, t))
+    load_media(Some(api), t, enabled, budget, &Load::default())
 }
 
-fn load_original(api: &Api, t: &Track) -> Res<Audio> {
+fn load_original(api: &Api, t: &Track, load: &Load) -> Res<Audio> {
+    if load.cancelled() { return Err("Загрузка отменена".into()); }
     if t.catalog_only { return Err("Запись недоступна в каталоге".into()); }
-    let url = api.stream_url(&t.id)?;
-    let buf = Buf::download(api.open(&url)?, None).map_err(|e| e.to_string())?;
+    let url = api.stream_url(&t.id, load)?;
+    let buf = load.open(&url)?;
     let mut dec = Decoder::streaming(buf.reader()).map_err(|e| format!("не удалось декодировать: {e}"))?;
     dec.use_duration_hint(t.duration_ms);
     Ok((buf, dec))
@@ -765,7 +770,8 @@ struct Engine {
     horizon:Option<Horizon>,
     anticensor: bool,
     errors_in_row: u32,
-    download_ticket: Arc<()>,
+    download_ticket: Pending,
+    prefetch_ticket: Pending,
     health: output::Health,
     recoveries: u8,
     seek_revision: u64,
@@ -855,6 +861,7 @@ impl Engine {
             anticensor: true,
             errors_in_row: 0,
             download_ticket: Default::default(),
+            prefetch_ticket: Default::default(),
             health: Default::default(),
             recoveries: 0,
             seek_revision: 0,
@@ -946,6 +953,7 @@ impl Engine {
         let pos = self.pos();
         self.cancel_seek();
         self.cancel_overlap();
+        self.health.cancel();
         self.audio = None;
         self.out_name = None;
         if !self.loaded {
@@ -1272,7 +1280,8 @@ impl Engine {
     }
 
     fn stop_audio(&mut self) {
-        self.download_ticket=Arc::new(());
+        self.download_ticket.cancel();
+        self.health.cancel();
         self.cancel_seek();
         self.retry_current = false;
         self.mix_probe=None;
@@ -1294,6 +1303,7 @@ impl Engine {
         self.prefetch = None;
         self.prefetching = None;
         self.horizon=None;
+        self.prefetch_ticket.cancel();
         self.prefetch_revision += 1;
         self.prefetch_failure = None;
         self.fetching = false;
@@ -1373,6 +1383,20 @@ impl Engine {
 
     fn tick(&mut self) {
         self.next_tick = Duration::from_millis(200);
+        let head = self.queue.front().map(|t| t.id.as_str());
+        if self.prefetching.as_deref().is_some_and(|id| {
+            head != Some(id) && (self.loaded || self.current.as_ref().is_none_or(|t| t.id != id))
+        }) {
+            self.prefetch_ticket.cancel();
+            self.prefetching = None;
+            self.prefetch_revision += 1;
+        }
+        if self.prefetch.as_ref().is_some_and(|(id, _)| Some(id.as_str()) != head) {
+            self.prefetch = None;
+        }
+        if self.horizon.as_ref().is_some_and(|h| !h.compatible(self.prefetch_revision, &self.queue)) {
+            self.horizon = None;
+        }
         let position = self.mix_probe.as_ref().map(|_| self.pos());
         if let (Some(probe), Some(position)) = (&mut self.mix_probe,position) {
             let measuring = probe.advanced && probe.pending.is_some();
@@ -1813,6 +1837,7 @@ impl Engine {
                     self.prefetch = None;
                     self.prefetching = None;
                     self.horizon=None;
+                    self.prefetch_ticket.cancel();
                     self.prefetch_revision += 1;
                     self.mix_probe = None;
                 }
@@ -2146,6 +2171,7 @@ impl Engine {
         self.prefetch = None;
         self.prefetching = None;
         self.horizon=None;
+        self.prefetch_ticket.cancel();
         self.prefetch_revision += 1;
         self.prefetch_failure = None;
         if skip_current { return; }
@@ -2423,15 +2449,14 @@ impl Engine {
         let gen = self.gen;
         let enabled = self.anticensor;
         let tx = self.tx.clone();
-        self.download_ticket=Arc::new(());
-        let ticket=Arc::downgrade(&self.download_ticket);
+        let ticket = self.download_ticket.begin();
         crate::net::playback(move || {
-            if ticket.strong_count()==0 {return;}
+            if ticket.cancelled() { return; }
             let mut cue = 0.0;
             let res = if let Some(pos) = resume {
                 let result = match (&t.local, &api) {
-                    (Some(_), _) => load_media(None, &t, false, Duration::ZERO),
-                    (_, Some(a)) => load_original(a, &t),
+                    (Some(_), _) => load_media(None, &t, false, Duration::ZERO, &ticket),
+                    (_, Some(a)) => load_original(a, &t, &ticket),
                     _ => Err("Для этого трека нужен вход".into()),
                 };
                 result.and_then(|(buf, mut decoder)| {
@@ -2447,9 +2472,11 @@ impl Engine {
                     Ok((buf, decoder))
                 })
             } else {
-                load_media(api.as_ref(), &t, enabled, Duration::from_secs(2))
+                load_media(api.as_ref(), &t, enabled, Duration::from_secs(2), &ticket)
             };
-            if ticket.strong_count()>0 {let _ = tx.send(Msg::Audio { gen, res, cue });}
+            if ticket.cancelled() { return; }
+            drop(ticket);
+            let _ = tx.send(Msg::Audio { gen, res, cue });
         });
     }
 
@@ -2516,9 +2543,13 @@ impl Engine {
         if api.is_none() && track.local.is_none() { return; }
         let (send,audio)=mpsc::channel();
         let enabled=self.anticensor;
-        self.horizon=Some(Horizon{next:id.clone(),after:track.id.clone(),revision:self.prefetch_revision,audio,loaded:None,following:Default::default()});
+        let mut pending = Pending::default();
+        let ticket = pending.begin();
+        self.horizon=Some(Horizon{next:id.clone(),after:track.id.clone(),revision:self.prefetch_revision,audio,loaded:None,following:Default::default(),_request:pending});
         crate::net::background(move||{
-            let _=send.send(load_media(api.as_ref(), &track, enabled, Duration::from_secs(4)));
+            let result = load_media(api.as_ref(), &track, enabled, Duration::from_secs(4), &ticket);
+            drop(ticket);
+            let _ = send.send(result);
         });
     }
 
@@ -2638,8 +2669,11 @@ impl Engine {
         let enabled = self.anticensor;
         let revision = self.prefetch_revision;
         let tx = self.tx.clone();
+        let ticket = self.prefetch_ticket.begin();
         crate::net::background(move || {
-            let res = load_media(api.as_ref(), &next, enabled, Duration::from_secs(4));
+            let res = load_media(api.as_ref(), &next, enabled, Duration::from_secs(4), &ticket);
+            if ticket.cancelled() { return; }
+            drop(ticket);
             let _ = tx.send(Msg::Prefetch { id: next.id, revision, res });
         });
     }
@@ -2844,7 +2878,7 @@ mod tests {
     fn future_prefetch_requires_same_two_tracks_and_revision(){
         let track=|id|crate::api::parse_track(&serde_json::json!({"id":id,"title":"Test","durationMs":81000})).unwrap();
         let mut queue=VecDeque::from([track(2),track(3)]);
-        let mut horizon=Horizon{next:"2".into(),after:"3".into(),revision:4,audio:mpsc::channel().1,loaded:None,following:Default::default()};
+        let mut horizon=Horizon{next:"2".into(),after:"3".into(),revision:4,audio:mpsc::channel().1,loaded:None,following:Default::default(),_request:Default::default()};
         assert!(horizon.compatible(4,&queue));
         let pending=horizon.following.clone();
         horizon.publish();
@@ -3324,6 +3358,63 @@ mod tests {
     }
 
     #[test]
+    fn skipping_a_stalled_stream_releases_the_decoder_without_aborting_a_parallel_save() {
+        use std::io::Read;
+        let mut audio = b"RIFF".to_vec();
+        audio.extend(1152036u32.to_le_bytes());
+        audio.extend(b"WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00");
+        audio.extend(48000u32.to_le_bytes());
+        audio.extend(96000u32.to_le_bytes());
+        audio.extend(b"\x02\x00\x10\x00data");
+        audio.extend(1152000u32.to_le_bytes());
+        audio.resize(16428, 0);
+        let buf = Buf::receiving(audio, 1152044);
+        let mut save = buf.reader();
+        let mut e = test_engine();
+        attach_mixer(&mut e);
+        e.current = Some(test_song(1));
+        e.paused = false;
+        e.play_loaded((buf.clone(), Decoder::streaming(buf.reader()).unwrap()));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while e.pos() < 0.1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(e.pos() >= 0.1);
+        e.cmd(Cmd::Next);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Arc::strong_count(&buf) > 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(Arc::strong_count(&buf), 2);
+        let mut header = [0; 4];
+        save.read_exact(&mut header).unwrap();
+        assert_eq!(&header, b"RIFF");
+        assert!(!buf.failed());
+    }
+
+    #[test]
+    fn changing_queue_head_cancels_stale_prefetch_but_keeps_loading_the_current_track() {
+        let mut e = test_engine();
+        e.queue.push_back(test_song(2));
+        e.current = Some(test_song(1));
+        e.prefetching = Some("2".into());
+        let stale = e.prefetch_ticket.begin();
+        let old = e.prefetch_revision;
+        e.cmd(Cmd::Enqueue { track: test_song(3), next: true });
+        e.tick();
+        assert!(stale.cancelled());
+        assert_ne!(e.prefetch_revision, old);
+        assert!(e.prefetching.is_none());
+        e.prefetching = Some("1".into());
+        let wanted = e.prefetch_ticket.begin();
+        e.tick();
+        assert!(!wanted.cancelled());
+        assert_eq!(e.prefetching.as_deref(), Some("1"));
+        e.clear_queue();
+        assert!(wanted.cancelled());
+    }
+
+    #[test]
     fn seeks_during_download_keep_only_the_latest_target_and_accumulate_offsets() {
         let mut audio = b"RIFF".to_vec();
         audio.extend(1152036u32.to_le_bytes());
@@ -3621,7 +3712,7 @@ mod tests {
         });
         e.horizon = Some(Horizon {
             next: "2".into(), after: "3".into(), revision: e.prefetch_revision,
-            audio: mpsc::channel().1, loaded: None, following: Default::default(),
+            audio: mpsc::channel().1, loaded: None, following: Default::default(), _request: Default::default(),
         });
         e.cmd(Cmd::Repeat(Repeat::All));
         assert!(e.mix_probe.is_some() && e.horizon.is_some());
@@ -3655,7 +3746,7 @@ mod tests {
         }
         e.horizon = Some(Horizon {
             next: "2".into(), after: "3".into(), revision: e.prefetch_revision,
-            audio: mpsc::channel().1, loaded: None, following: Default::default(),
+            audio: mpsc::channel().1, loaded: None, following: Default::default(), _request: Default::default(),
         });
         e.cmd(Cmd::Enqueue { track: test_song(8), next: true });
         e.plan_ahead();
@@ -3817,7 +3908,7 @@ mod tests {
     #[ignore]
     fn stream_and_decode() {
         let api = Api::new("");
-        let url = api.stream_url("57703").expect("stream url");
+        let url = api.stream_url("57703", &Load::default()).expect("stream url");
         let bytes = api.fetch_bytes(&url).expect("download");
         assert!(bytes.len() > 50_000);
         let dec = Decoder::new(Cursor::new(bytes)).expect("decode");

@@ -38,23 +38,20 @@ enum Origin {
 
 #[derive(Default)]
 struct Ticket {
-    stopped: AtomicBool,
-    client: std::sync::OnceLock<Result<http::Client, String>>,
+    load: crate::stream::Load,
     completed: std::sync::Mutex<Completed>,
     changed: AtomicBool,
-    wake: tokio::sync::Notify,
     reader: std::sync::Mutex<Option<crate::stream::ReadCancel>>,
     files: std::sync::Mutex<Vec<Staged>>,
 }
 
 impl Ticket {
     fn cancelled(&self) -> bool {
-        self.stopped.load(Ordering::Acquire)
+        self.load.cancelled()
     }
 
     fn cancel(&self) {
-        self.stopped.store(true, Ordering::Release);
-        self.wake.notify_one();
+        self.load.cancel();
         if let Some(reader) = self.reader.lock().unwrap().take() {
             reader.cancel();
         }
@@ -432,7 +429,7 @@ fn save_track(
         }
         progress.check()?;
         let (url, origin) = if flac {
-            match api.flac_url(&t.id) {
+            match api.flac_url(&t.id, &progress.stop.load) {
                 Ok(Some(url)) => (Ok(url), Origin::Lossless),
                 Ok(None) => {
                     if let Some(buf) = audio.as_ref().filter(|b| !b.failed()) {
@@ -441,12 +438,12 @@ fn save_track(
                     if let Some(path) = existing_audio(dir, &dest.stem, false) {
                         return Ok(path);
                     }
-                    (api.stream_url(&t.id), Origin::Stream)
+                    (api.stream_url(&t.id, &progress.stop.load), Origin::Stream)
                 }
                 Err(e) => (Err(e), Origin::Lossless),
             }
         } else {
-            (api.stream_url(&t.id), Origin::Stream)
+            (api.stream_url(&t.id, &progress.stop.load), Origin::Stream)
         };
         progress.check()?;
         let mut response = match url.and_then(|url| progress.stop.open(&url)) {
@@ -1524,7 +1521,7 @@ mod tests {
         let catalog = crate::downloads::Catalog::scan(
             dir.path().into(),
             &Default::default(),
-            &status.stopped,
+            status.load.cancellation_flag(),
             |_, _| {},
         )
         .unwrap();
