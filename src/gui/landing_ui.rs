@@ -662,17 +662,14 @@ impl Ctx {
 
 /// Маски «билета» у карточек концертов и жёлтое пятно под датой — из установленного приложения.
 pub(super) fn load_concert_assets(app: &App) {
-    let mut asar = crate::assets::Source::open();
     let dir = "app/_next/static/media";
     let path_of = |svg: &str| -> Option<String> {
         let i = svg.find(" d=\"")? + 4;
         let j = svg[i..].find('"')? + i;
         Some(svg[i..j].to_string())
     };
-    if let Some(a) = crate::assets::Asar::open() {
-        let names = a.list(dir);
-        drop(a);
-        for name in names {
+    if let Some(mut asar) = crate::assets::Asar::open() {
+        for name in asar.list(dir) {
             let small = name.starts_with("mask.") && name.ends_with(".svg");
             let top = name.starts_with("top-concerts-mask.") && name.ends_with(".svg");
             if !small && !top {
