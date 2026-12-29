@@ -180,6 +180,31 @@ impl Ctx {
     }
 
     pub(super) fn refresh_downloads(self: &Rc<Self>) {
+        self.scan_downloads(false);
+    }
+
+    fn apply_catalog(self: &Rc<Self>, catalog: Catalog) {
+        self.images.set_library(&catalog);
+        if !catalog.retains_artwork {
+            let ui = self.ui();
+            let app = ui.global::<App>();
+            if app.get_local_track() {
+                let current = app.get_track_id();
+                if let Some(track) = catalog.tracks.iter().find(|t| t.id == current.as_str()) {
+                    self.set_player_artwork(Some(track));
+                }
+            }
+            if self.st.borrow_mut().queue_snapshot.take_if(|(tracks, _)| {
+                tracks.iter().any(|t| t.local.is_some())
+            }).is_some() {
+                app.set_queue(ModelRc::default());
+            }
+        }
+        self.st.borrow_mut().downloads.catalog = Arc::new(catalog);
+        self.download_filter(false);
+    }
+
+    fn scan_downloads(self: &Rc<Self>, force_artwork: bool) {
         let ui = self.ui();
         let app = ui.global::<App>();
         if app.get_page() != Page::Downloads {
@@ -232,10 +257,9 @@ impl Ctx {
                         .clamp(Duration::from_secs(2), Duration::from_secs(15));
                     c.st.borrow_mut().downloads.next_check = Some(Instant::now() + pause);
                     match result {
-                        Ok(catalog) => {
-                            c.images.set_library(&catalog);
-                            c.st.borrow_mut().downloads.catalog = Arc::new(catalog);
-                            c.download_filter(false);
+                        Ok(mut catalog) => {
+                            catalog.retains_artwork &= !force_artwork;
+                            c.apply_catalog(catalog);
                         }
                         Err(message) => app.set_download_error(message.into()),
                     }
@@ -477,8 +501,7 @@ impl Ctx {
                 self.open_download_dir(dir);
             }
             "refresh" if app.get_download_scan().is_empty() => {
-                self.images.refresh_files();
-                self.refresh_downloads();
+                self.scan_downloads(true);
             }
             "search" => self.download_filter(false),
             "filter" => self.download_filter(true),

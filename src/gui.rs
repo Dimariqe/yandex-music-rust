@@ -137,7 +137,7 @@ struct State {
     pending_entities: std::collections::HashSet<String>,
     entity_changes: HashMap<(String, String), bool>,
     blob_src: Option<SharedPixelBuffer<Rgba8Pixel>>,
-    blob_requested: bool,
+    blob_requested: Option<Instant>,
     vibe_key: Option<(bool, Option<[u8; 3]>)>,
     /// Анимация пятна: таймер есть, только пока волна играет на экране.
     trailer: Option<Trailer>,
@@ -367,12 +367,14 @@ impl Ctx {
         app.set_can_prev(s.track.is_some());
         let playing_now = started && s.playing;
         let track_color = s.track.as_ref().and_then(|t| t.color);
-        self.sync_vibe(playing_now, track_color);
+        let wave_visible = visible && app.get_page() == Page::Wave && !app.get_mini()
+            && !app.get_logged_out() && !app.get_fullscreen();
+        if wave_visible {
+            self.sync_vibe(playing_now, track_color);
+        }
         #[cfg(any(windows, target_os = "macos"))]
         {
-            let visible = app.get_page() == Page::Wave && !app.get_mini() && !app.get_logged_out() && !app.get_fullscreen()
-                && visible;
-            let animate = visible && app.get_motion() && sys::animations_enabled();
+            let animate = wave_visible && app.get_motion() && sys::animations_enabled();
             self.wave_visual.show(&ui, animate, playing_now, track_color.filter(|_| playing_now), s.volume);
         }
 
@@ -399,6 +401,9 @@ impl Ctx {
         self.sync_lyric_timer(showing_lyrics && s.playing && visible);
         let Some(t) = s.track.filter(|_| started) else {
             self.st.borrow_mut().track_id=None;
+            if !app.get_track_id().is_empty() {
+                self.set_player_artwork(None);
+            }
             app.set_track_id(SharedString::new());
             app.set_title(SharedString::new());
             app.set_artists(SharedString::new());
@@ -411,7 +416,7 @@ impl Ctx {
             }
             return;
         };
-        if t.local.is_none() && visible && app.get_page() == Page::Wave && !app.get_mini() && !app.get_fullscreen() {
+        if t.local.is_none() && wave_visible {
             if cfg!(target_os = "macos") || (cfg!(windows) && app.get_motion()) {
                 self.load_wave_artwork(&t);
             }
@@ -446,24 +451,8 @@ impl Ctx {
                 app.set_tint(Color::from_rgb_u8(20, 20, 20));
                 app.set_accent(Color::from_rgb_u8(255, 255, 0));
             }
-            if app.get_fullscreen() {
-                self.load_cover_big();
-            }
+            self.set_player_artwork(Some(&t));
             self.update_artist_current();
-            app.set_cover(Image::default());
-            {
-                let weak = self.ui.clone();
-                let id = t.id.clone();
-                self.images.track(&t, self.size_for(96.0), false, move |img| {
-                    with_ctx(|c| {
-                        if c.st.borrow().track_id.as_deref() == Some(id.as_str()) {
-                            if let Some(ui) = weak.upgrade() {
-                                ui.global::<App>().set_cover(img.clone());
-                            }
-                        }
-                    })
-                });
-            }
             self.update_list_current();
         }
     }
@@ -2223,7 +2212,7 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
             pending_entities: Default::default(),
             entity_changes: HashMap::new(),
             blob_src: None,
-            blob_requested: false,
+            blob_requested: None,
             vibe_key: None,
             trailer: None,
             transfers: Default::default(),
@@ -4360,33 +4349,43 @@ impl Ctx {
     fn open_fullscreen(self: &Rc<Self>, mode: i32) {
         let ui = self.ui();
         let app = ui.global::<App>();
-        if self.player.state().track.is_none() {
-            return;
-        }
+        let Some(t) = self.player.state().track else { return };
         app.set_fs_mode(mode);
         app.set_fullscreen(true);
         if mode == 1 { self.sync_queue(&self.player.state()); }
         app.set_menu_open(false);
-        self.load_cover_big();
+        self.load_player_cover(&t, true);
         self.sync_lyrics();
     }
 
-    fn load_cover_big(self: &Rc<Self>) {
-        let Some(t) = self.player.state().track else { return };
-        let size = self.size_for(400.0);
-        let w = self.ui.clone();
+    fn set_player_artwork(&self, track: Option<&Track>) {
+        let ui = self.ui();
+        let app = ui.global::<App>();
+        app.set_cover(Image::default());
+        app.set_cover_big(Image::default());
+        if let Some(t) = track {
+            self.load_player_cover(t, false);
+            if app.get_fullscreen() {
+                self.load_player_cover(t, true);
+            }
+        }
+    }
+
+    fn load_player_cover(&self, t: &Track, large: bool) {
+        let size = self.size_for(if large { 400.0 } else { 96.0 });
+        let weak = self.ui.clone();
         let id = t.id.clone();
-        self.images.track(&t, size, false, move |img| {
-            with_ctx(|c| {
-                if c.st.borrow().track_id.as_deref() == Some(id.as_str()) {
-                    if let Some(ui) = w.upgrade() {
-                        let app = ui.global::<App>();
-                        if app.get_fullscreen() {
-                            app.set_cover_big(img.clone());
-                        }
-                    }
-                }
-            })
+        self.images.track(t, size, false, move |img| {
+            let Some(ui) = weak.upgrade() else { return };
+            let app = ui.global::<App>();
+            if app.get_track_id().as_str() != id {
+                return;
+            }
+            if !large {
+                app.set_cover(img.clone());
+            } else if app.get_fullscreen() {
+                app.set_cover_big(img.clone());
+            }
         });
     }
 
@@ -4588,7 +4587,11 @@ impl Ctx {
     /// Пятно и фон волны: в паузе — исходная картинка и чёрный фон, во время игры — цвета трека.
     fn sync_vibe(self: &Rc<Self>, playing: bool, color: Option<[u8; 3]>) {
         let key = (playing, if playing { color } else { None });
-        if self.st.borrow().vibe_key == Some(key) {
+        let needs_image = {
+            let st = self.st.borrow();
+            st.blob_src.is_none() && st.blob_requested.is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+        };
+        if !needs_image && self.st.borrow().vibe_key == Some(key) {
             return;
         }
         self.st.borrow_mut().vibe_key = Some(key);
@@ -4603,9 +4606,10 @@ impl Ctx {
         app.set_vibe_edge(stops[11]);
         app.set_vibe_stops(ModelRc::from(Rc::new(VecModel::from(stops))));
         let Some(src) = self.st.borrow().blob_src.clone() else {
-            if std::mem::replace(&mut self.st.borrow_mut().blob_requested, true) {
+            if !needs_image {
                 return;
             }
+            self.st.borrow_mut().blob_requested = Some(Instant::now());
             let w = self.ui.clone();
             self.images.get(BLOB_URL, 400, move |img| {
                 with_ctx(|c| {

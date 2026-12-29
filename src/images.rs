@@ -298,10 +298,18 @@ impl Images {
         self.inner.borrow_mut().covers = catalog.covers.clone();
     }
 
-    pub fn refresh_files(&self) {
+    fn refresh_files(&self) {
         let mut inner = self.inner.borrow_mut();
         inner.files = inner.files.wrapping_add(1);
         inner.missing.clear();
+        inner.waiting.retain(|key, group| {
+            if key.starts_with("disk:") {
+                group.load.cancel();
+                return false;
+            }
+            true
+        });
+        self.queue.0.lock().unwrap().retain(|r| !r.load.cancelled());
         inner.cache.retain(|key, _| !key.starts_with("disk:"));
         inner.bytes = inner.cache.values().map(|item| item.bytes).sum();
     }
@@ -340,10 +348,8 @@ impl Images {
         if waiters.is_empty() {
             return;
         }
-        let disk = url.strip_prefix("disk:");
-        let current = disk.is_none_or(|key| key.split_once(':').and_then(|(v, _)| v.parse::<u64>().ok()) == Some(inner.files));
         let Some(buf) = buf else {
-            if current && disk.is_some() && inner.missing.len() < 2048 {
+            if url.starts_with("disk:") && inner.missing.len() < 2048 {
                 if let Some((key, _)) = url.rsplit_once('#') {
                     inner.missing.insert(key.to_owned());
                 }
@@ -352,15 +358,6 @@ impl Images {
         };
         let bytes = buf.as_bytes().len();
         let image = Image::from_rgba8(buf);
-        if !current {
-            drop(inner);
-            for (cancel, receive) in waiters {
-                if !cancel {
-                    receive(&image);
-                }
-            }
-            return;
-        }
         inner.tick += 1;
         let tick = inner.tick;
         inner.bytes += bytes;
@@ -529,6 +526,27 @@ fn missing_file_art_is_probed_once_per_revision_without_hiding_network_retries()
     assert!(images.inner.borrow().cache.is_empty());
     images.track(&t, 40, true, |_| {});
     images.done(pop(), Some(SharedPixelBuffer::new(40, 40)));
+    assert_eq!(images.inner.borrow().cache.len(), 1);
+}
+
+#[test]
+fn replacing_a_file_cover_rejects_late_results_even_for_the_player() {
+    let images = Images { inner: Default::default(), queue: Default::default(), lite: Default::default() };
+    let t = crate::api::Track::on_device("library/test.mp3".into(), "Test".into(), "Artist".into());
+    let shown = Rc::new(Cell::new(0));
+    let request = |revision| {
+        let target = shown.clone();
+        images.track(&t, 96, false, move |_| target.set(revision));
+        images.queue.0.lock().unwrap().pop().unwrap()
+    };
+    let old = request(1);
+    images.refresh_files();
+    let new = request(2);
+    new.finish(&images, Some(SharedPixelBuffer::new(96, 96)));
+    assert_eq!(shown.get(), 2);
+    old.finish(&images, Some(SharedPixelBuffer::new(96, 96)));
+    assert_eq!(shown.get(), 2);
+    assert!(images.inner.borrow().waiting.is_empty());
     assert_eq!(images.inner.borrow().cache.len(), 1);
 }
 
