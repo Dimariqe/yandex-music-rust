@@ -42,6 +42,12 @@ pub(super) fn bind(app: &App<'_>) {
     app.on_download_action(|action| with_ctx(|c| c.download_action(&action)));
     app.on_download_pick(|i, action| with_ctx(|c| c.download_pick(i, &action)));
     app.on_download_cover(|i| with_ctx(|c| c.download_cover(i)));
+    app.on_download_menu(|i, x, y| {
+        with_ctx(|c| {
+            let Some(track) = c.st.borrow().downloads.view.get(i as usize).cloned() else { return };
+            c.open_menu_for(track, x, y, true);
+        });
+    });
 }
 
 fn anchored_offset(offset: f32, previous: &[Track], next: &[Track]) -> f32 {
@@ -315,11 +321,7 @@ impl Ctx {
         let tracks = self.st.borrow().downloads.view.clone();
         let Some(t) = tracks.get(i) else { return };
         match action {
-            "folder" => {
-                if let Some(dir) = t.local.as_ref().and_then(|path| path.parent()) {
-                    self.open_download_dir(dir.to_owned());
-                }
-            }
+            "folder" => self.open_track_folder(t),
             "next" if app.get_has_track() => {
                 self.player.send(Cmd::Enqueue {
                     track: t.clone(),
@@ -349,20 +351,22 @@ impl Ctx {
         }
     }
 
+    pub(super) fn open_track_folder(&self, t: &Track) {
+        if let Some(dir) = t.local.as_ref().and_then(|path| path.parent()) {
+            self.open_download_dir(dir.to_owned());
+        }
+    }
+
     fn open_download_dir(&self, path: PathBuf) {
         crate::net::background(move || {
-            if let Some(folder) = path
-                .to_str()
-                .filter(|_| path.is_absolute() && path.is_dir())
-            {
-                sys::open_url(folder);
+            let message = if !path.is_absolute() || !path.is_dir() {
+                "Папка недоступна. Выберите другую папку"
+            } else if !sys::open_folder(&path) {
+                "Не удалось открыть папку в файловом менеджере"
             } else {
-                let _ = slint::invoke_from_event_loop(|| {
-                    with_ctx(|c| {
-                        c.toast("Папка недоступна. Выберите другую папку");
-                    })
-                });
-            }
+                return;
+            };
+            let _ = slint::invoke_from_event_loop(move || with_ctx(|c| c.toast(message)));
         });
     }
 

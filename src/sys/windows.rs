@@ -238,12 +238,21 @@ pub fn work_area(w: &slint::Window) -> (i32, i32, i32, i32) {
     }
 }
 
-pub fn open_url(url: &str) {
+fn shell_open(target: &[u16]) -> bool {
     let op = wide("open");
-    let u = wide(url);
     unsafe {
-        ShellExecuteW(null_mut(), op.as_ptr(), u.as_ptr(), null(), null(), SW_SHOWNORMAL);
+        ShellExecuteW(null_mut(), op.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL) as isize > 32
     }
+}
+
+pub fn open_url(url: &str) {
+    shell_open(&wide(url));
+}
+
+pub fn open_folder(path: &std::path::Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let target: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    shell_open(&target)
 }
 
 /// Отдать системе память, которую процесс сейчас не трогает (в основном —
@@ -365,8 +374,6 @@ pub fn hostname() -> Option<String> {
 }
 
 /// Скопировать текст в буфер обмена.
-pub fn copy_text(text: &str) {
-    if let Ok(mut clipboard) = arboard::Clipboard::new() {
-        let _ = clipboard.set_text(text);
-    }
+pub fn copy_text(text: &str) -> bool {
+    arboard::Clipboard::new().is_ok_and(|mut clipboard| clipboard.set_text(text).is_ok())
 }

@@ -87,6 +87,13 @@ pub fn pick_folder(_: &slint::Window, title: &str, start: &str) -> Option<String
         .flatten()
 }
 
+pub fn open_folder(path: &std::path::Path) -> bool {
+    [("xdg-open", None), ("gio", Some("open"))].into_iter().any(|(cmd, arg)| {
+        Command::new(cmd).args(arg).arg(path).stdout(Stdio::null()).stderr(Stdio::null())
+            .status().is_ok_and(|status| status.success())
+    })
+}
+
 pub fn open_url(url: &str) {
     if let Ok(mut child) = Command::new("xdg-open").arg(url).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
         std::thread::spawn(move || child.wait());
@@ -165,16 +172,14 @@ thread_local! {
     static CLIPBOARD: std::cell::RefCell<Option<arboard::Clipboard>> = const { std::cell::RefCell::new(None) };
 }
 
-pub fn copy_text(text: &str) {
+pub fn copy_text(text: &str) -> bool {
     CLIPBOARD.with(|c| {
         let mut c = c.borrow_mut();
         if c.is_none() {
             *c = arboard::Clipboard::new().ok();
         }
-        if let Some(c) = c.as_mut() {
-            let _ = c.set_text(text);
-        }
-    });
+        c.as_mut().is_some_and(|c| c.set_text(text).is_ok())
+    })
 }
 
 fn autostart_file() -> PathBuf {

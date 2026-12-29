@@ -1999,6 +1999,7 @@ fn set_icons(ui: &AppWindow, sprite: &Sprite) {
     icons.set_add_large(get("add_l"));
     icons.set_pencil(get("pencil_xxs"));
     icons.set_download_small(get("download_xxs"));
+    icons.set_folder(get("folder_xxs"));
     icons.set_fullscreen(get("fullscreen_xs"));
     icons.set_arrow_down(get("arrowDown_xs"));
     icons.set_queue_m(get("playQueue_m"));
@@ -3568,11 +3569,24 @@ impl Ctx {
     }
 
     fn open_menu_for(self: &Rc<Self>, t: Track, x: f32, y: f32, below: bool) {
-        if t.local.is_some() { self.library_open(0); return; }
         let ui = self.ui();
         let icons = ui.global::<Icons>();
-        let liked = self.player.is_liked(&t.id);
         let current = self.player.state().track.is_some_and(|c| c.id == t.id);
+        if t.local.is_some() {
+            let mut items = Vec::new();
+            if ui.global::<App>().get_has_track() {
+                if !current {
+                    items.push(self.menu_entry("next", "Играть следующим", icons.get_m_play_next(), false));
+                }
+                items.push(self.menu_entry("last", "Добавить в конец очереди", icons.get_m_play_last(), false));
+            }
+            items.push(self.menu_entry("folder", "Открыть папку трека", icons.get_folder(), false));
+            items.push(self.menu_entry("path", "Скопировать путь к файлу", icons.get_m_link(), false));
+            self.st.borrow_mut().menu_track = Some(t);
+            self.show_menu(items, x, y, below);
+            return;
+        }
+        let liked = self.player.is_liked(&t.id);
         let mut items = vec![
             self.menu_entry("like", if liked { "Удалить из «Мне нравится»" } else { "Нравится" }, if liked { icons.get_m_liked() } else { icons.get_m_like() }, false),
             self.menu_entry("trailer", "Трейлер", icons.get_m_trailer(), false),
@@ -4243,6 +4257,18 @@ impl Ctx {
             return;
         }
         let Some(t) = self.st.borrow().menu_track.clone() else { return };
+        if let Some(file) = &t.local {
+            match id {
+                "folder" => return self.open_track_folder(&t),
+                "path" => {
+                    let ok = file.to_str().is_some_and(sys::copy_text);
+                    self.toast(if ok { "Путь скопирован" } else { "Не удалось скопировать путь" });
+                    return;
+                }
+                "next" | "last" => {}
+                _ => return,
+            }
+        }
         if id == "choose-block" {
             let ui = self.ui();
             let app = ui.global::<App>();

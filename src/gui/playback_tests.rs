@@ -489,6 +489,9 @@ fn offline_library_accepts_clicks_above_login_on_desktop() {
             let clicked = Rc::new(RefCell::new(Vec::new()));
             let result = clicked.clone();
             app.on_download_pick(move |i, action| result.borrow_mut().push((i, action.to_string())));
+            let menus = Rc::new(RefCell::new(Vec::new()));
+            let target = menus.clone();
+            app.on_download_menu(move |i, x, y| target.borrow_mut().push((i, x, y)));
             ui.window().set_size(slint::LogicalSize::new(960.0, 640.0));
             ui.show().unwrap();
             i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(1));
@@ -518,6 +521,12 @@ fn offline_library_accepts_clicks_above_login_on_desktop() {
             slint::platform::update_timers_and_animations();
             click(x, top + 232.0);
             assert_eq!(clicked.take(), [(80, "play".into())]);
+            let button = PointerEventButton::Right;
+            let position = slint::LogicalPosition::new(x, top + 232.0);
+            ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+            ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+            assert_eq!(menus.take(), [(80, x, top + 232.0)]);
+            assert!(clicked.take().is_empty());
             app.set_downloads(ModelRc::from(Rc::new(VecModel::from(vec![TrackItem::default()]))));
             app.set_download_revision(2);
             slint::platform::update_timers_and_animations();

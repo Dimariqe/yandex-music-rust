@@ -23,6 +23,7 @@ pub(super) fn image(id: &str) -> Option<Image> {
         "playLast" => ("M3 5H16M3 10H16M3 15H8M12 16H22M17 11V21", false),
         "download" => ("M12 3V15M6 9L12 15L18 9M3 16V20Q3 21 4 21H20Q21 21 21 20V16", false),
         "upload" => ("M12 15V3M6 9L12 3L18 9M3 16V20Q3 21 4 21H20Q21 21 21 20V16", false),
+        "folder" => ("M2 6Q2 4 4 4H9L12 7H20Q22 7 22 9V18Q22 20 20 20H4Q2 20 2 18ZM3 10H21", false),
         "fullscreen" => ("M3 9V3H9M15 3H21V9M21 15V21H15M9 21H3V15", false),
         "more" => ("M5 10a2 2 0 1 1 0 4a2 2 0 1 1 0-4M12 10a2 2 0 1 1 0 4a2 2 0 1 1 0-4M19 10a2 2 0 1 1 0 4a2 2 0 1 1 0-4", true),
         "navigationSearch" | "search" => ("M10.5 3a7.5 7.5 0 1 1 0 15a7.5 7.5 0 1 1 0-15M16 16L21 21", false),

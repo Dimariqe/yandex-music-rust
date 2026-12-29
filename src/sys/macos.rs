@@ -138,6 +138,11 @@ pub fn pick_folder(_: &slint::Window, title: &str, start: &str) -> Option<String
     pick_path(title, true, Some(start))
 }
 
+pub fn open_folder(path: &std::path::Path) -> bool {
+    Command::new("/usr/bin/open").arg(path).stdout(Stdio::null()).stderr(Stdio::null())
+        .status().is_ok_and(|status| status.success())
+}
+
 pub fn open_url(url: &str) {
     if let Ok(mut child) = Command::new("/usr/bin/open")
         .arg(url)
@@ -185,10 +190,8 @@ pub fn hostname() -> Option<String> {
     (!hostname.is_empty()).then_some(hostname)
 }
 
-pub fn copy_text(text: &str) {
-    if let Ok(mut clipboard) = arboard::Clipboard::new() {
-        let _ = clipboard.set_text(text);
-    }
+pub fn copy_text(text: &str) -> bool {
+    arboard::Clipboard::new().is_ok_and(|mut clipboard| clipboard.set_text(text).is_ok())
 }
 
 fn login_item() -> Option<objc2::rc::Retained<SMAppService>> {
