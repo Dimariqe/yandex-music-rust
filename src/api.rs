@@ -328,14 +328,52 @@ pub struct WaveQuery<'a> {
     pub incognito: bool,
 }
 
-fn missing_wave_session(error: &str) -> bool {
-    if error.starts_with("HTTP 404 ") || error.starts_with("HTTP 404:")
-        || error.starts_with("HTTP 410 ") || error.starts_with("HTTP 410:") {
-        return true;
+fn expired_wave_message(message: &str) -> bool {
+    let code = message
+        .trim()
+        .to_ascii_lowercase()
+        .replace([' ', '_', '-', '.'], "");
+    let subject = ["radio", "rotor", "wave"]
+        .iter()
+        .find_map(|prefix| code.strip_prefix(prefix))
+        .unwrap_or(&code);
+    matches!(
+        subject,
+        "sessionexpired"
+            | "sessionhasexpired"
+            | "sessionnotfound"
+            | "sessiondoesnotexist"
+            | "sessionnotexist"
+    )
+}
+
+fn expired_wave_error(value: &Value) -> bool {
+    [value.get("error"), value.pointer("/result/error")]
+        .into_iter()
+        .flatten()
+        .any(|error| {
+            [
+                Some(error),
+                error.get("name"),
+                error.get("message"),
+                error.get("code"),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(expired_wave_message)
+        })
+}
+
+fn missing_wave_session(status: u16, detail: &str) -> bool {
+    match status {
+        404 | 410 => true,
+        400 => {
+            expired_wave_message(detail)
+                || serde_json::from_str(detail).is_ok_and(|value| expired_wave_error(&value))
+        }
+        _ => false,
     }
-    let error = error.to_ascii_lowercase();
-    error.starts_with("http 400") && error.contains("session")
-        && ["not found", "expired", "not exist"].iter().any(|message| error.contains(message))
 }
 
 fn carry_wave_feedback(body: &mut Value, previous_session: Option<&str>, feedbacks: &[Value]) {
@@ -347,12 +385,31 @@ fn carry_wave_feedback(body: &mut Value, previous_session: Option<&str>, feedbac
 #[cfg(test)]
 #[test]
 fn wave_retries_temporary_failures_and_preserves_feedback_when_a_session_expires() {
-    assert!(!missing_wave_session("connection timeout"));
-    assert!(!missing_wave_session("HTTP 503 Service Unavailable: busy"));
-    assert!(!missing_wave_session("HTTP 401 Unauthorized: token expired"));
-    assert!(!missing_wave_session("HTTP 400 Bad Request: invalid feedback"));
-    assert!(missing_wave_session("HTTP 404 Not Found: session missing"));
-    assert!(missing_wave_session("HTTP 400 Bad Request: session expired"));
+    assert!(!missing_wave_session(408, "connection timeout"));
+    assert!(!missing_wave_session(503, "busy"));
+    assert!(!missing_wave_session(401, "token expired"));
+    assert!(!missing_wave_session(400, "invalid feedback"));
+    assert!(!missing_wave_session(
+        400,
+        "access token expired in session"
+    ));
+    assert!(!missing_wave_session(400, "authorization session expired"));
+    assert!(!missing_wave_session(503, "radio session expired"));
+    assert!(missing_wave_session(404, "session missing"));
+    assert!(missing_wave_session(410, "gone"));
+    assert!(missing_wave_session(400, "session expired"));
+    assert!(missing_wave_session(
+        400,
+        r#"{"error":{"name":"RADIO_SESSION_NOT_FOUND"}}"#
+    ));
+    assert!(expired_wave_error(
+        &json!({"result":{"error":{"name":"radioSessionExpired","message":"Сессия истекла"}}})
+    ));
+    assert!(!expired_wave_error(
+        &json!({"error":{"name":"authorizationSessionExpired"}})
+    ));
+    assert!(opened_wave(&json!({"sequence":[]}), None).is_err());
+    assert!(opened_wave(&json!({"sequence":[], "radioSessionId":"   "}), None).is_err());
     let feedbacks = vec![session_event("skip", Some("42"), Some(3.0), None, "batch", "from")];
     let mut body = json!({"seeds":[WAVE]});
     carry_wave_feedback(&mut body, Some("old-session"), &feedbacks);
@@ -362,6 +419,7 @@ fn wave_retries_temporary_failures_and_preserves_feedback_when_a_session_expires
 
 pub struct Batch {
     pub tracks: Vec<Track>,
+    pub unavailable_tail: Option<String>,
     pub liked: Vec<String>,
     pub batch_id: String,
     /// Сессия ротора, в которой получены треки (пусто — старый API станций).
@@ -972,6 +1030,16 @@ pub fn session_event(
     body
 }
 
+fn opened_wave(value: &Value, seeds: Option<Vec<String>>) -> Res<Batch> {
+    let id = str_of(value, "radioSessionId");
+    if id.trim().is_empty() {
+        return Err("Сервер не вернул сессию волны".into());
+    }
+    let mut batch = parse_batch(value, id)?;
+    batch.seeds = batch.seeds.or(seeds);
+    Ok(batch)
+}
+
 fn parse_batch(v: &Value, session: String) -> Res<Batch> {
     parse_batch_with_mode(v, session, crate::anticensor::enabled())
 }
@@ -980,21 +1048,110 @@ fn parse_batch_with_mode(v: &Value, session: String, enabled: bool) -> Res<Batch
     let batch_id = str_of(v, "batchId");
     let mut tracks = Vec::new();
     let mut liked = Vec::new();
-    for it in v.get("sequence").and_then(|s| s.as_array()).into_iter().flatten() {
-        if advertised(it) { continue; }
-        if let Some(mut t) = it.get("track").and_then(|row| crate::anticensor::list_track(row, enabled)) {
+    let mut unavailable_tail = None;
+    for it in v
+        .get("sequence")
+        .and_then(|s| s.as_array())
+        .into_iter()
+        .flatten()
+    {
+        if advertised(it) {
+            continue;
+        }
+        let Some(row) = it.get("track") else {
+            continue;
+        };
+        if let Some(mut t) = crate::anticensor::list_track(row, enabled) {
+            unavailable_tail = None;
             t.batch_id = batch_id.clone();
             if it.get("liked").and_then(|x| x.as_bool()) == Some(true) {
                 liked.push(t.id.clone());
             }
             tracks.push(t);
+        } else if row.get("available") == Some(&Value::Bool(false)) && !advertised(row) {
+            let number = |value: &Value| {
+                s(Some(value)).filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            };
+            if let Some(id) = row.get("id").and_then(number) {
+                unavailable_tail = Some(match row.pointer("/albums/0/id").and_then(number) {
+                    Some(album) => format!("{id}:{album}"),
+                    None => id,
+                });
+            }
         }
     }
     if !v.get("sequence").is_some_and(Value::is_array) {
         return Err("волна вернула ответ без списка треков".into());
     }
     let seeds = wave_seeds(v.get("wave"));
-    Ok(Batch { tracks, liked, batch_id, session, seeds })
+    Ok(Batch {
+        tracks,
+        unavailable_tail,
+        liked,
+        batch_id,
+        session,
+        seeds,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn rebuilding_an_expired_wave_keeps_the_context_and_feedback_once() {
+    for restore in [false, true] {
+        let server = crate::test_server::Server::new();
+        let api = server.api();
+        let feedback = session_event("skip", Some("7:8"), Some(3.0), None, "b", "from");
+        let previous = feedback.clone();
+        let job = std::thread::spawn(move || {
+            let session = if restore {
+                WaveSession::Clone("prior".into())
+            } else {
+                WaveSession::Next("prior".into())
+            };
+            api.wave_session(
+                WaveQuery {
+                    station: WAVE,
+                    selected_seeds: Some(vec![WAVE.into(), "settingLanguage:russian".into()]),
+                    queue: &["7:8".into()],
+                    feedbacks: &[feedback],
+                    incognito: true,
+                    session,
+                },
+                &Load::default(),
+            )
+        });
+        let prior = server.request();
+        assert_eq!(
+            prior.path,
+            if restore {
+                "/rotor/session/prior/clone"
+            } else {
+                "/rotor/session/prior/tracks"
+            }
+        );
+        prior.respond(
+            200,
+            r#"{"result":{"error":{"name":"radioSessionExpired"}}}"#,
+        );
+        let fresh = server.request();
+        assert_eq!(fresh.path, "/rotor/session/new");
+        let data: Value = serde_json::from_str(&fresh.body).unwrap();
+        assert_eq!(data["queue"], json!(["7:8"]));
+        assert_eq!(data["seeds"], json!([WAVE, "settingLanguage:russian"]));
+        assert_eq!(data["incognito"], true);
+        assert_eq!(
+            data["sessions"],
+            json!([{"sessionId":"prior","feedbacks":[previous]}])
+        );
+        fresh.respond(
+            200,
+            r#"{"result":{"radioSessionId":"fresh","sequence":[]}}"#,
+        );
+        let batch = job.join().unwrap().unwrap();
+        assert_eq!(batch.session, "fresh");
+        assert_eq!(batch.seeds.unwrap(), [WAVE, "settingLanguage:russian"]);
+        server.assert_idle();
+    }
 }
 
 #[cfg(test)]
@@ -1007,6 +1164,7 @@ fn wave_drops_audio_ads_at_both_levels_and_keeps_music_with_similar_titles() {
         {"type":"track","track":{"id":4,"title":"Песня","available":false}}
     ]});
     let batch = parse_batch(&v, String::new()).unwrap();
+    assert_eq!(batch.unavailable_tail.as_deref(), Some("4"));
     assert_eq!(batch.tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["3"]);
     assert!(parse_batch(&json!({"sequence":[{"type":"ad"}]}), String::new()).unwrap().tracks.is_empty());
 }
@@ -3008,12 +3166,23 @@ impl Api {
 
     // ---------- волна ----------
 
-    fn session_req(&self, path: &str, body: &Value, load: &Load) -> Res<Value> {
+    fn session_req(&self, path: &str, body: &Value, load: &Load) -> Res<Option<Value>> {
         let mut rb = self.desktop_req(Method::POST, path);
         if LESS_AI.load(std::sync::atomic::Ordering::Relaxed) {
             rb = rb.header("X-Yandex-Music-AI-Content-Rate", "reduced");
         }
-        Self::parse_raw(load.post_json(rb, body)?)
+        let (status, text) = load.post_json(rb, body)?;
+        if !status.is_success() {
+            if missing_wave_session(status.as_u16(), &text) {
+                return Ok(None);
+            }
+            return Err(format!("HTTP {status}: {}", short(&text)));
+        }
+        let value: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        if expired_wave_error(&value) {
+            return Ok(None);
+        }
+        response_data(value, false).map(Some)
     }
 
     /// Треки волны через сессию ротора, как у оригинала.
@@ -3032,14 +3201,12 @@ impl Api {
                 if !feedbacks.is_empty() {
                     body["feedbacks"] = json!(feedbacks);
                 }
-                match self.session_req(&format!("/rotor/session/{id}/tracks"), &body, load) {
-                    Ok(v) => return parse_batch(&v, id.to_string()),
-                    Err(e) if missing_wave_session(&e) => {
-                        crate::config::log(format!("сессия {id}: {e}, начинаем новую"));
-                        previous_session = Some(id);
-                    }
-                    Err(e) => return Err(e),
+                if let Some(v) =
+                    self.session_req(&format!("/rotor/session/{id}/tracks"), &body, load)?
+                {
+                    return parse_batch(&v, id);
                 }
+                previous_session = Some(id);
             }
             WaveSession::Clone(id) => {
                 let mut body = json!({
@@ -3054,17 +3221,12 @@ impl Api {
                 if incognito {
                     body["incognito"] = json!(true);
                 }
-                match self.session_req(&format!("/rotor/session/{id}/clone"), &body, load) {
-                    Ok(v) => {
-                        let id = str_of(&v, "radioSessionId");
-                        return parse_batch(&v, id);
-                    }
-                    Err(e) if missing_wave_session(&e) => {
-                        crate::config::log(format!("сессия {id}: {e}, начинаем новую"));
-                        previous_session = Some(id);
-                    }
-                    Err(e) => return Err(e),
+                if let Some(v) =
+                    self.session_req(&format!("/rotor/session/{id}/clone"), &body, load)?
+                {
+                    return opened_wave(&v, selected_seeds);
                 }
+                previous_session = Some(id);
             }
             WaveSession::New => {}
         }
@@ -3087,11 +3249,10 @@ impl Api {
             body["queue"] = json!(queue);
         }
         carry_wave_feedback(&mut body, previous_session.as_deref(), feedbacks);
-        let v = self.session_req("/rotor/session/new", &body, load)?;
-        let id = str_of(&v, "radioSessionId");
-        let mut batch = parse_batch(&v, id)?;
-        batch.seeds.get_or_insert(seeds);
-        Ok(batch)
+        let v = self
+            .session_req("/rotor/session/new", &body, load)?
+            .ok_or("Сервер не открыл сессию волны")?;
+        opened_wave(&v, Some(seeds))
     }
 
     pub fn wave_rooms(&self, load: &Load) -> Res<Vec<WaveRoom>> {
@@ -3183,7 +3344,13 @@ impl Api {
 
     /// Отправить фидбек сессии (тело из [`session_event`]).
     pub fn session_feedback(&self, session: &str, body: &Value) -> Res<()> {
-        self.session_req(&format!("/rotor/session/{session}/feedback/"), body, &Load::default()).map(|_| ())
+        self.session_req(
+            &format!("/rotor/session/{session}/feedback/"),
+            body,
+            &Load::default(),
+        )?
+        .map(|_| ())
+        .ok_or_else(|| "Сессия волны завершена".to_owned())
     }
 
     /// Фидбек станции: radioStarted / trackStarted / trackFinished / skip.

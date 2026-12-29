@@ -1565,7 +1565,11 @@ impl Engine {
         if let Some(c) = self.current.as_ref().filter(|t| t.local.is_none()) {
             q.push(c.full_id());
         }
-        q.extend(self.filtered_cursor.iter().cloned());
+        if let Some(cursor) = &self.filtered_cursor {
+            if !q.contains(cursor) {
+                q.push(cursor.clone());
+            }
+        }
         q
     }
 
@@ -2552,9 +2556,7 @@ impl Engine {
                 feedbacks: &[],
                 incognito: false,
             };
-            let res = api.wave_session(query, &load).and_then(|batch| {
-                if batch.session.is_empty() { Err("Сервер не вернул сессию волны".into()) } else { Ok(batch) }
-            });
+            let res = api.wave_session(query, &load);
             let _ = tx.send(Msg::WaveFilters { source, res, gen, finish });
         });
     }
@@ -2639,7 +2641,9 @@ impl Engine {
             self.queue.retain(|t| t.user_requested && t.batch_id.is_empty());
             self.prefetch = None;
         }
-        let cursor = b.tracks.last().map(Track::full_id);
+        let cursor = b
+            .unavailable_tail
+            .or_else(|| b.tracks.last().map(Track::full_id));
         let mut queued: HashSet<String> = self.queue.iter().map(|t| t.id.clone()).collect();
         if let Some(current) = &self.current { queued.insert(current.id.clone()); }
         let before = self.queue.len();
@@ -4081,6 +4085,7 @@ mod tests {
                 track
             }).collect(),
             batch_id: "batch".into(),
+            unavailable_tail: None,
             liked: Vec::new(),
             session: "fixture".into(),
             seeds: None,
@@ -5414,10 +5419,17 @@ mod tests {
         assert_eq!(engine.current.as_ref().unwrap().id, "2");
         assert_eq!(engine.source.station(), Some("track:2"));
         assert!(engine.list.is_none() && engine.queue.is_empty());
-        engine.on_batch(Batch {
-            tracks: vec![track(7), track(8)], batch_id: "recommendations".into(),
-            session: "track-session".into(), liked: Vec::new(), seeds: None,
-        }, false);
+        engine.on_batch(
+            Batch {
+                tracks: vec![track(7), track(8)],
+                batch_id: "recommendations".into(),
+                unavailable_tail: None,
+                session: "track-session".into(),
+                liked: Vec::new(),
+                seeds: None,
+            },
+            false,
+        );
         assert_eq!(engine.current.as_ref().unwrap().id, "2");
         engine.advance(End::Finished);
         assert_eq!(engine.current.as_ref().unwrap().id, "7");
@@ -5460,12 +5472,30 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_wave_rows_advance_the_cursor_without_becoming_plays() {
+        let mut e = test_engine();
+        e.current = Some(test_song(7));
+        let mut batch = wave_batch(&[7]);
+        batch.unavailable_tail = Some("8:9".into());
+        e.on_batch(batch, false);
+        assert_eq!(e.rotor_queue(), ["7", "8:9"]);
+        assert!(e.queue.is_empty() && e.deferred.is_empty() && e.history.is_empty());
+        e.on_batch(wave_batch(&[7]), false);
+        assert_eq!(e.rotor_queue(), ["7"]);
+        e.on_batch(wave_batch(&[9, 10]), false);
+        assert_eq!(e.rotor_queue(), ["7"]);
+        assert_eq!(e.queue.front().unwrap().id, "9");
+        assert!(e.filtered_cursor.is_none());
+    }
+
+    #[test]
     fn wave_filters_duplicates_before_playback_and_bounds_empty_batches() {
         let mut engine = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
         engine.wave_history.record("7", crate::config::now_secs()).unwrap();
         let batch = |ids: &[i32]| Batch {
             tracks: ids.iter().map(|id| crate::api::parse_track(&serde_json::json!({"id":id,"title":"Песня"})).unwrap()).collect(),
             batch_id: String::new(), liked:Vec::new(), session:String::new(), seeds:None,
+            unavailable_tail: None,
         };
         engine.on_batch(batch(&[7,8,8]), false);
         assert_eq!(engine.current.as_ref().unwrap().id, "8");
