@@ -2448,6 +2448,7 @@ impl Engine {
         self.listen = None;
         self.current_buf = None;
         let Some(t) = self.current.clone() else { return };
+        crate::crossfade::models::playback_started();
         // Как у оригинала, трек начат сразу, а не когда докачался: иначе пропуск до загрузки
         // не доходит до волны, и она отдаёт этот трек снова.
         self.begin_listen(&t, false);

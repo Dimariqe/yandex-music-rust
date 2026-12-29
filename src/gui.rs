@@ -2118,7 +2118,7 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
     player.send(Cmd::Rules(cfg.playback_rules.clone()));
     app.set_crossfade(cfg.crossfade);
     app.set_advanced_automix(cfg.advanced_automix);
-    crate::crossfade::models::set_enabled(cfg.crossfade && cfg.advanced_automix);
+    crate::crossfade::models::restore(cfg.crossfade && cfg.advanced_automix);
     crate::anticensor::set_enabled(cfg.anticensor);
     app.set_anticensor(cfg.anticensor);
     player.send(Cmd::Anticensor(cfg.anticensor));

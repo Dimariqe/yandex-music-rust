@@ -144,16 +144,56 @@ fn report(generation: u64, message: String) {
     if active(generation).is_ok() { *status = message; }
 }
 
+struct Startup {
+    deferred: bool,
+    request: Weak<Job>,
+}
+
+static STARTUP: Mutex<Startup> = Mutex::new(Startup { deferred: false, request: Weak::new() });
+
+fn cached(root: &std::path::Path, files: &[&Model]) -> bool {
+    files.iter().all(|model| root.join(model.name).metadata()
+        .is_ok_and(|info| info.is_file() && info.len() == model.size as u64))
+}
+
+pub(crate) fn restore(enabled: bool) {
+    if !enabled {
+        set_enabled(false);
+        return;
+    }
+    let mut startup = STARTUP.lock().unwrap();
+    startup.deferred = true;
+    *STATUS.lock().unwrap() = "Запустится при воспроизведении".into();
+    std::thread::spawn(|| {
+        if !cached(&model_dir(), &MODELS) {
+            playback_started();
+        }
+    });
+}
+
+pub(crate) fn playback_started() {
+    let mut startup = STARTUP.lock().unwrap();
+    if std::mem::take(&mut startup.deferred) {
+        configure(true, &mut startup.request);
+    }
+}
+
 pub(crate) fn set_enabled(enabled: bool) {
-    static REQUEST: Mutex<Weak<Job>> = Mutex::new(Weak::new());
-    let mut request = REQUEST.lock().unwrap();
+    let mut startup = STARTUP.lock().unwrap();
+    if std::mem::take(&mut startup.deferred) && !enabled {
+        STATUS.lock().unwrap().clear();
+    }
+    configure(enabled, &mut startup.request);
+}
+
+fn configure(enabled: bool, request: &mut Weak<Job>) {
     if ENABLED.swap(enabled, Ordering::AcqRel) == enabled && (!enabled || ready() || request.strong_count() > 0) {
         return;
     }
     let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     READY.store(0, Ordering::Release);
     if !enabled {
-        if let Some(job) = std::mem::take(&mut *request).upgrade() { job.cancel(); }
+        if let Some(job) = std::mem::take(request).upgrade() { job.cancel(); }
         STATUS.lock().unwrap().clear();
         std::thread::spawn(|| {
             let mut sessions = sessions().lock().unwrap();
@@ -163,7 +203,6 @@ pub(crate) fn set_enabled(enabled: bool) {
     }
     let job = Arc::new(Job::default());
     *request = Arc::downgrade(&job);
-    drop(request);
     report(generation, "Подготовка моделей…".into());
     std::thread::spawn(move || {
         static PREPARING: Mutex<()> = Mutex::new(());
@@ -824,6 +863,22 @@ mod tests {
         assert!(sources(&[], 0, &|| true).is_err());
         assert!(sessions().lock().unwrap().is_empty());
         assert!(status().is_empty());
+    }
+
+    #[test]
+    fn only_a_complete_set_of_files_can_defer_studio_until_playback() {
+        let root = tempfile::tempdir().unwrap();
+        let a = Model { name: "one", url: "", sha: "", size: 2 };
+        let b = Model { name: "two", url: "", sha: "", size: 3 };
+        let models = [&a, &b];
+        let folder = root.path();
+        assert!(!cached(folder, &models));
+        std::fs::write(folder.join(a.name), "ok").unwrap();
+        std::fs::write(folder.join(b.name), "x").unwrap();
+        assert!(!cached(folder, &models));
+        std::fs::write(folder.join(b.name), "abc").unwrap();
+        assert!(cached(folder, &models));
+        assert!(!valid_file(&folder.join(a.name), &a));
     }
 
     #[test]
