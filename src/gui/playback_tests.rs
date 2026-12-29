@@ -1545,7 +1545,7 @@ fn landing_switches_identical_block_ids_and_forgets_hidden_tracks_and_chart_acti
     );
     let chart = |id| {
         Some(Ok(Data::Block(DataBlock {
-            tracks: vec![view_track(id)],
+            tracks: vec![view_track(id)].into(),
             chart: vec![(1, 0)],
             ..Default::default()
         })))
@@ -1883,6 +1883,52 @@ fn artist_preview_plays_the_full_list_and_an_older_selection_cannot_replace_the_
 }
 
 #[test]
+fn history_reusing_one_song_in_different_groups_loads_the_chosen_queue() {
+    use crate::history::{Day, Group, Kind};
+    let (ctx, ui, net, commands) = test_view(Api::new(""));
+    let app = ui.global::<App>();
+    history_ui::register(&app);
+    let list = |id| Arc::<[Track]>::from([view_track(5), view_track(id)]);
+    let a = list(6);
+    let b = list(7);
+    let group = |tracks| Group {
+        kind: Kind::Wave,
+        target: "user:onyourwave".into(),
+        title: "Моя волна".into(),
+        subtitle: String::new(),
+        cover: None,
+        bg: None,
+        tracks,
+    };
+    net.seed(
+        "history",
+        Some(Ok(Data::History(vec![Day {
+            date: "2026-03-16".into(),
+            groups: vec![group(a.clone()), group(b.clone())],
+        }]))),
+    );
+    app.set_page(Page::History);
+    ctx.refresh_history();
+    app.invoke_hist_play(2);
+    let Some(Cmd::PlayList { source, tracks, .. }) = commands().pop() else {
+        panic!()
+    };
+    assert!(Arc::ptr_eq(&tracks, &a));
+    ctx.player.set_snapshot(|s| {
+        s.track = Some(tracks[0].clone());
+        s.source = source;
+        s.list_origin = Some(Arc::downgrade(&tracks));
+    });
+    app.invoke_hist_play(2);
+    assert!(matches!(commands().as_slice(), [Cmd::PlayPause]));
+    app.invoke_hist_play(5);
+    assert!(
+        matches!(commands().as_slice(),[Cmd::PlayList {tracks,start:0,..}] if Arc::ptr_eq(tracks,&b)&&tracks[1].id=="7")
+    );
+    ctx.release_history();
+}
+
+#[test]
 fn history_keeps_only_visible_artwork_and_reopens_the_selected_group() {
     use crate::history::{Day, Group, Kind};
     let (ctx, ui, net, commands) = test_view(Api::new(""));
@@ -1899,7 +1945,7 @@ fn history_keeps_only_visible_artwork_and_reopens_the_selected_group() {
         subtitle: String::new(),
         cover: Some("test/artist/%%".into()),
         bg: None,
-        tracks,
+        tracks: tracks.into(),
     };
     net.seed(
         "history",
@@ -1927,6 +1973,13 @@ fn history_keeps_only_visible_artwork_and_reopens_the_selected_group() {
         for (i, r) in app.get_hist_rows().iter().enumerate() {
             let has_image = r.cover.size().width > 0 || r.item.cover.size().width > 0;
             assert_eq!(has_image, i > 0 && (initial..initial + len).contains(&i));
+            if i >= 2 {
+                let visible = (initial..initial + len).contains(&i);
+                assert_eq!(!r.item.id.is_empty(), visible);
+                if visible {
+                    assert_eq!(r.item.id.as_str(), (i - 2).to_string());
+                }
+            }
         }
     }
     ctx.player.set_snapshot(|s| s.track = Some(view_track(88)));

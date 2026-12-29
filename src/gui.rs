@@ -179,7 +179,7 @@ struct State {
     results: Vec<Track>,
     search_timer: Option<Timer>,
     quick: quick_actions::QuickState,
-    chart: Vec<Track>,
+    chart: Arc<[Track]>,
     artist_key: Option<String>,
     artist_shown: Option<Arc<Data>>,
     artist_tracks: Vec<Track>,
@@ -1305,10 +1305,10 @@ impl Ctx {
 
     fn make_track_item(player: &Player, t: &Track) -> TrackItem {
         TrackItem {
-            id: t.id.clone().into(),
-            title: t.title.clone().into(),
-            version: t.version.clone().into(),
-            artists: t.artists.clone().into(),
+            id: t.id.as_str().into(),
+            title: t.title.as_str().into(),
+            version: t.version.as_str().into(),
+            artists: t.artists.as_str().into(),
             duration: mm_ss(t.duration_ms).into(),
             cover: Image::default(),
             liked: player.is_liked(&t.id),
@@ -2408,7 +2408,7 @@ fn context(
             results: Vec::new(),
             search_timer: None,
             quick: Default::default(),
-            chart: Vec::new(),
+            chart: Arc::default(),
             artist_key: None,
             artist_shown: None,
             artist_tracks: Vec::new(),
@@ -3483,7 +3483,7 @@ impl Ctx {
             st.artist_key = None;
             st.playlists.clear();
             st.albums.clear();
-            st.chart.clear();
+            st.chart = Arc::default();
             st.artist_tracks.clear();
             st.started = false;
             st.uid.clear();
@@ -3661,7 +3661,7 @@ impl Ctx {
                 app.set_search_missed(self.card_model("search-missed", &l.missed, 186.0));
                 app.set_search_newpl(self.card_model("search-newpl", &l.new_playlists, 186.0));
                 app.set_search_history(self.card_model("search-history", &l.history, 186.0));
-                let tracks: Vec<Track> = l.chart.iter().map(|c| c.track.clone()).collect();
+                let tracks: Arc<[Track]> = l.chart.iter().map(|c| c.track.clone()).collect();
                 let rows = Rc::new(VecModel::from(
                     l.chart
                         .iter()
@@ -3944,18 +3944,33 @@ impl Ctx {
         self.toast(message);
     }
 
-    fn play_tracks(self: &Rc<Self>, tracks: Vec<Track>, start: usize, kind: ListKind, id: &str, title: &str) {
-        let Some(next) = tracks.get(start) else { return };
+    fn play_tracks(
+        self: &Rc<Self>,
+        tracks: Arc<[Track]>,
+        start: usize,
+        kind: ListKind,
+        id: &str,
+        title: &str,
+    ) {
+        let Some(next) = tracks.get(start) else {
+            return;
+        };
         let s = self.player.state();
         if matches!(&s.source, Source::List { kind: k, id: key, .. } if *k == kind && key == id)
-            && s.track.as_ref().is_some_and(|t| t.id == next.id && t.queue_index.is_none_or(|i| i == start))
+            && s.track
+                .as_ref()
+                .is_some_and(|t| t.id == next.id && t.queue_index.is_none_or(|i| i == start))
+            && s.list_origin
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .is_some_and(|current| Arc::ptr_eq(&current, &tracks) || current == tracks)
         {
             self.player.send(Cmd::PlayPause);
             return;
         }
         self.player.send(Cmd::PlayList {
             source: Source::List { kind, id: id.to_string(), title: title.to_string() },
-            tracks: tracks.into(),
+            tracks,
             start,
             selected: true,
             after: After::Wave(Source::Wave),
@@ -4914,7 +4929,7 @@ impl Ctx {
         for m in [app.get_queue(), app.get_likes_preview(), app.get_ar_popular(), app.get_sr_tracks()] { tracks(m); }
         chart(app.get_chart_rows());
         chart(app.get_search_chart());
-        sync_rows(&app.get_hist_rows(), &likes, |r| &mut r.item);
+        self.sync_history_likes(app, &likes);
         for block in app.get_landing_blocks().iter() {
             tracks(block.tracks);
             chart(block.chart);

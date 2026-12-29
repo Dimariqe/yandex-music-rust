@@ -101,6 +101,7 @@ pub struct Shared {
     audio: std::sync::Weak<Buf>,
     pub source: Source,
     pub upcoming: Arc<[Track]>,
+    pub(crate) list_origin: Option<std::sync::Weak<[Track]>>,
     pub likes_revision: u64,
     pub library_revision: u64,
     like_notice: Option<(Arc<Track>, bool)>,
@@ -1646,6 +1647,7 @@ impl Engine {
         let mut s = self.sh();
         s.track = None;
         s.source = Source::Wave;
+        s.list_origin = None;
         s.audio = Default::default();
         s.loading = false;
         s.playing = false;
@@ -1666,7 +1668,9 @@ impl Engine {
             self.sh().track = None;
         }
         self.source = src.clone();
-        self.sh().source = src;
+        let mut s = self.sh();
+        s.list_origin = self.list.as_ref().map(|l| Arc::downgrade(&l.all.source));
+        s.source = src;
     }
 
     /// Состояние движка → Shared для UI.

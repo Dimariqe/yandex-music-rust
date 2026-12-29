@@ -63,7 +63,7 @@ pub struct LBlock {
     pub cards: Vec<LCard>,
     /// Вкладки внутри блока («топ / по жанру», исполнители «В стиле»): название, обложка, карточки.
     pub tabs: Vec<(String, Option<String>, Vec<LCard>)>,
-    pub tracks: Vec<Track>,
+    pub tracks: std::sync::Arc<[Track]>,
     /// Место и движение для треков чарта.
     pub chart: Vec<(u32, i32)>,
     pub cover: Option<String>,
@@ -308,7 +308,7 @@ fn vibe_card(it: &Value) -> Option<LCard> {
     })
 }
 
-fn tracks_of(v: &Value) -> Vec<Track> {
+fn tracks_of(v: &Value) -> std::sync::Arc<[Track]> {
     v.as_array().map(|a| a.iter().filter_map(|t| parse_track(t.get("track").unwrap_or(t))).collect()).unwrap_or_default()
 }
 
@@ -407,13 +407,15 @@ pub fn parse_block(kind: &str, v: &Value) -> LBlock {
             }
         }
         "CHART_TRACKS" => {
+            let mut tracks = Vec::new();
             for t in v.pointer("/chart/tracks").and_then(|t| t.as_array()).into_iter().flatten() {
                 let Some(tr) = parse_track(t.get("track").unwrap_or(t)) else { continue };
                 let pos = t.pointer("/chart/position").and_then(|p| p.as_u64()).unwrap_or(0) as u32;
                 let progress = t.pointer("/chart/progress").and_then(|p| p.as_str()).unwrap_or("same");
-                b.tracks.push(tr);
+                tracks.push(tr);
                 b.chart.push((pos, trend(progress)));
             }
+            b.tracks = tracks.into();
             b.target = Some("chart".into());
         }
         "DONATIONS" => {

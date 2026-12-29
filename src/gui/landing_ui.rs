@@ -50,14 +50,14 @@ impl LandingState {
         selection.source(data).get(*selection.indices.get(index)?)
     }
 
-    fn tracks(&self, block: Option<usize>) -> &[Track] {
+    fn tracks(&self, block: Option<usize>) -> Option<&Arc<[Track]>> {
         let data = match block {
             Some(i) => self.shown.get(i).and_then(Option::as_deref),
             None => self.chart_shown.as_deref(),
         };
         match data {
-            Some(Data::Block(data)) => &data.tracks,
-            _ => &[],
+            Some(Data::Block(data)) => Some(&data.tracks),
+            _ => None,
         }
     }
 }
@@ -189,7 +189,12 @@ impl Ctx {
 fn track_artwork(block: Option<usize>, index: usize, px: u32) -> Option<(String, u32)> {
     LS.with(|l| {
         let l = l.borrow();
-        let uri = l.tracks(block).get(index)?.cover.as_deref().filter(|s| !s.is_empty())?;
+        let uri = l
+            .tracks(block)?
+            .get(index)?
+            .cover
+            .as_deref()
+            .filter(|s| !s.is_empty())?;
         Some((crate::api::pic(uri, px), px))
     })
 }
@@ -696,9 +701,16 @@ impl Ctx {
     fn landing_open(self: &Rc<Self>, b: usize, i: usize, play: bool) {
         let kind = LS.with(|l| l.borrow().defs.get(b).map(|d| d.kind.clone())).unwrap_or_default();
         // Треки в колонках: клик — играть с этого трека.
-        if matches!(kind.as_str(), "SMART_OPEN_PLAYLIST" | "OPEN_PLAYLIST" | "NON_MUSIC_OPEN_PLAYLIST" | "CHART_TRACKS") {
-            let tracks = LS.with(|l| l.borrow().tracks(Some(b)).to_vec());
-            let title = LS.with(|l| l.borrow().defs.get(b).map(|d| d.title.clone())).unwrap_or_default();
+        if matches!(
+            kind.as_str(),
+            "SMART_OPEN_PLAYLIST" | "OPEN_PLAYLIST" | "NON_MUSIC_OPEN_PLAYLIST" | "CHART_TRACKS"
+        ) {
+            let Some(tracks) = LS.with(|l| l.borrow().tracks(Some(b)).cloned()) else {
+                return;
+            };
+            let title = LS
+                .with(|l| l.borrow().defs.get(b).map(|d| d.title.clone()))
+                .unwrap_or_default();
             let id = LS.with(|l| {
                 let l = l.borrow();
                 l.shown.get(b).cloned().flatten().and_then(|d| match &*d {
@@ -766,7 +778,7 @@ impl Ctx {
 
     pub(super) fn landing_track(&self, block: &str, i: usize) -> Option<Track> {
         let index = if block == "chart-page" { None } else { Some(block.strip_prefix('L')?.parse().ok()?) };
-        LS.with(|l| l.borrow().tracks(index).get(i).cloned())
+        LS.with(|l| l.borrow().tracks(index)?.get(i).cloned())
     }
 
     fn landing_like(self: &Rc<Self>, b: usize, i: usize) {
@@ -889,8 +901,16 @@ pub(super) fn register(app: &App) {
     app.on_landing_hide(|b| with_ctx(|c| c.landing_hide(b as usize)));
     app.on_chart_play(|i| {
         with_ctx(|c| {
-            let tracks = LS.with(|l| l.borrow().tracks(None).to_vec());
-            c.play_tracks(tracks, i as usize, ListKind::Playlist, "414787002:1076", "Чарт");
+            let Some(tracks) = LS.with(|l| l.borrow().tracks(None).cloned()) else {
+                return;
+            };
+            c.play_tracks(
+                tracks,
+                i as usize,
+                ListKind::Playlist,
+                "414787002:1076",
+                "Чарт",
+            );
         })
     });
     app.on_chart_like(|i| {

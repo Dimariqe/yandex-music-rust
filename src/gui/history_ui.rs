@@ -113,12 +113,10 @@ impl Ctx {
                     y += h + 12.0;
                 }
                 let album = g.kind == Kind::Album;
-                for (ti, t) in g.tracks.iter().enumerate() {
+                for ti in 0..g.tracks.len() {
                     let row = HistRow {
                         kind: if album { 3 } else { 2 },
                         y,
-                        pos: t.position.map(|p| p.to_string()).unwrap_or_default().into(),
-                        item: self.track_item(t),
                         ..Default::default()
                     };
                     push(row, Row::Track(di, gi, ti), 56.0);
@@ -176,15 +174,22 @@ impl Ctx {
             for i in old..old + old_count {
                 if visible.contains(&i) { continue; }
                 if let Some(mut row) = model.row_data(i) {
-                    if row.cover.size().width == 0 && row.item.cover.size().width == 0 { continue; }
+                    if row.cover.size().width == 0 && row.item.id.is_empty() {
+                        continue;
+                    }
                     row.cover = Image::default();
-                    row.item.cover = Image::default();
+                    row.item = TrackItem::default();
+                    row.pos = SharedString::new();
                     model.set_row_data(i, row);
                 }
             }
             app.set_hist_first(first as i32);
             app.set_hist_count(count as i32);
-            for i in visible { self.hist_cover(i); }
+            for i in visible {
+                if !(old..old + old_count).contains(&i) {
+                    self.hist_fill(i);
+                }
+            }
         }
         app.set_hist_tab(tab as i32);
     }
@@ -201,17 +206,44 @@ impl Ctx {
         days(&data).get(d)?.groups.get(g)?.tracks.get(t).cloned()
     }
 
-    fn hist_cover(&self, i: usize) {
+    pub(super) fn sync_history_likes(&self, app: &App, likes: &std::collections::HashSet<String>) {
+        let first = app.get_hist_first() as usize;
+        let model = app.get_hist_rows();
+        for i in first..first + app.get_hist_count() as usize {
+            let Some(mut row) = model.row_data(i) else {
+                continue;
+            };
+            let liked = likes.contains(row.item.id.as_str());
+            if row.item.liked != liked {
+                row.item.liked = liked;
+                model.set_row_data(i, row);
+            }
+        }
+    }
+
+    fn hist_fill(&self, i: usize) {
         let Some((data, row)) = self.hist_row(i) else { return };
         let Some(model) = HS.with(|h| h.borrow().model.clone()) else { return };
-        let has = |r: &HistRow| if r.kind == 1 { r.cover.size().width > 0 } else { r.item.cover.size().width > 0 };
-        if model.row_data(i).is_none_or(|r| has(&r)) {
-            return;
-        }
         let days = days(&data);
         let (uri, size) = match row {
             Row::Group(d, g) => (days[d].groups[g].cover.clone(), self.size_for(58.0)),
-            Row::Track(d, g, t) if days[d].groups[g].kind != Kind::Album => (days[d].groups[g].tracks[t].cover.clone(), self.size_for(40.0)),
+            Row::Track(d, g, t) => {
+                let group = &days[d].groups[g];
+                let track = &group.tracks[t];
+                if let Some(mut item) = model.row_data(i) {
+                    item.item = self.track_item(track);
+                    item.pos = track
+                        .position
+                        .map(|p| p.to_string())
+                        .unwrap_or_default()
+                        .into();
+                    model.set_row_data(i, item);
+                }
+                if group.kind == Kind::Album {
+                    return;
+                }
+                (track.cover.clone(), self.size_for(40.))
+            }
             _ => return,
         };
         let Some(uri) = uri else { return };

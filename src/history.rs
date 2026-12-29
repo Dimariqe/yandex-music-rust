@@ -29,7 +29,7 @@ pub struct Group {
     pub subtitle: String,
     pub cover: Option<String>,
     pub bg: Option<[u8; 3]>,
-    pub tracks: Vec<Track>,
+    pub tracks: std::sync::Arc<[Track]>,
 }
 
 /// Больше оригинал не показывает.
