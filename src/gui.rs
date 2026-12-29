@@ -2044,6 +2044,27 @@ fn set_icons(ui: &AppWindow, sprite: &Sprite) {
     icons.set_upload(get("upload_xxs"));
 }
 
+pub(crate) fn play_from_controls(toggle: bool) {
+    with_ctx(|ctx| {
+        let ui = ctx.ui();
+        let app = ui.global::<App>();
+        if app.get_page() == Page::Downloads && !app.get_has_track() {
+            ctx.download_pick(0, "all");
+        } else if !ctx.st.borrow().started {
+            ctx.start();
+        } else {
+            ctx.player.send(if toggle { Cmd::PlayPause } else { Cmd::Resume });
+        }
+    });
+}
+
+fn set_speed(app: &App<'_>, player: &Player, index: usize) {
+    let Some(&speed) = crate::player::SPEEDS.get(index) else { return };
+    player.send(Cmd::Speed(speed));
+    app.set_speed_index(index as i32);
+    app.set_rate_label(format!("{speed}×").into());
+}
+
 pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformError> {
     let saved_login = cfg.has_saved_login().then(|| cfg.clone());
     crate::api::set_lang(&cfg.lang);
@@ -2209,24 +2230,7 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
     });
     CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
 
-    let p = player.clone();
-    app.on_play_pause(move || {
-        let downloads = CTX.with(|c| c.borrow().as_ref().is_some_and(|c| {
-            let ui = c.ui();
-            let app = ui.global::<App>();
-            app.get_page() == Page::Downloads && !app.get_has_track()
-        }));
-        if downloads {
-            with_ctx(|c| c.download_pick(0, "all"));
-            return;
-        }
-        let started = CTX.with(|c| c.borrow().as_ref().map(|c| c.st.borrow().started)).unwrap_or(true);
-        if started {
-            p.send(Cmd::PlayPause);
-        } else {
-            with_ctx(|c| c.start());
-        }
-    });
+    app.on_play_pause(|| play_from_controls(true));
     let p = player.clone();
     app.on_next(move || p.send(Cmd::Next));
     let p = player.clone();
@@ -2711,15 +2715,14 @@ fn install_mpris(ui: &AppWindow, player: &Player) {
         let _ = weak.upgrade_in_event_loop(move |ui| {
             use crate::mpris::Event;
             let app = ui.global::<App>();
-            let s = p.state();
             match e {
                 Event::PlayPause => app.invoke_play_pause(),
-                Event::Play if !s.playing => app.invoke_play_pause(),
-                Event::Pause if s.playing => app.invoke_play_pause(),
-                Event::Play | Event::Pause => {}
+                Event::Play => play_from_controls(false),
+                Event::Pause => p.send(Cmd::Pause),
+                Event::Speed(index) => set_speed(&app, &p, index),
                 Event::Next => p.send(Cmd::Next),
                 Event::Prev => p.send(Cmd::Prev),
-                Event::Seek(sec) => p.send(Cmd::Seek(sec)),
+                Event::Seek { id, seconds } => p.send(Cmd::SeekTrack { id, seconds }),
                 Event::SeekBy(sec) => p.send(Cmd::SeekBy(sec)),
                 Event::Volume(v) => app.invoke_set_volume(v),
                 Event::Raise => reveal(&ui),
@@ -3667,11 +3670,8 @@ impl Ctx {
         if id == "speed" {
             let ui = self.ui();
             let app = ui.global::<App>();
-            let speeds = [0.75, 1.0, 1.25, 1.5, 2.0];
-            let i = (app.get_speed_index() as usize + 1) % speeds.len();
-            self.player.send(Cmd::Speed(speeds[i]));
-            app.set_speed_index(i as i32);
-            app.set_rate_label(format!("{}×",speeds[i]).into());
+            let i = (app.get_speed_index() as usize + 1) % crate::player::SPEEDS.len();
+            set_speed(&app, &self.player, i);
             return;
         }
         if let Some(artist) = id.strip_prefix("unblock:") {

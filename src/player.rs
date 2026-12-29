@@ -112,15 +112,20 @@ pub struct Shared {
     pub error: Option<(String, Instant)>,
 }
 
+pub const SPEEDS: [f32; 5] = [0.75, 1.0, 1.25, 1.5, 2.0];
+
 pub enum Cmd {
     Login { token: String, account: Account },
     Logout,
     PlayPause,
+    Pause,
     /// Снять с паузы (если уже играет — ничего не делать).
     Resume,
     Next,
     Prev,
     Seek(f32),
+    #[cfg(any(target_os = "linux", test))]
+    SeekTrack { id: String, seconds: f32 },
     SeekBy(f32),
     Volume(f32),
     Speed(f32),
@@ -197,7 +202,7 @@ impl Player {
 
     pub fn send(&self, c: Cmd) {
         if matches!(c, Cmd::PlayList { .. } | Cmd::TrackWave(_) | Cmd::Wave(_) | Cmd::Prev | Cmd::Next
-            | Cmd::Jump(_) | Cmd::Login { .. } | Cmd::Logout | Cmd::PlayPause | Cmd::Dislike | Cmd::SetWaveFilters { .. }) {
+            | Cmd::Jump(_) | Cmd::Login { .. } | Cmd::Logout | Cmd::PlayPause | Cmd::Pause | Cmd::Dislike | Cmd::SetWaveFilters { .. }) {
             self.select();
         }
         let _ = self.tx.send(Msg::Cmd(c));
@@ -1603,7 +1608,8 @@ impl Engine {
             }
             Cmd::Resume => self.resume(),
             Cmd::PlayPause if self.paused => self.resume(),
-            Cmd::PlayPause => {
+            Cmd::Pause if self.paused => {}
+            Cmd::PlayPause | Cmd::Pause => {
                 self.paused = true;
                 if let Some(l) = &mut self.listen {
                     l.stop();
@@ -1619,6 +1625,13 @@ impl Engine {
                 }
             }
             Cmd::Prev => { self.cancel_overlap(); self.prev(); }
+            #[cfg(any(target_os = "linux", test))]
+            Cmd::SeekTrack { id, seconds } => {
+                if self.current.as_ref().is_some_and(|t| t.id == id) && seconds >= 0.0
+                    && (self.media_seconds <= 0.0 || seconds <= self.media_seconds) {
+                    self.cmd(Cmd::Seek(seconds));
+                }
+            }
             Cmd::Seek(sec) | Cmd::SeekBy(sec) => {
                 if !self.loaded || !sec.is_finite() { return; }
                 let sec = if matches!(c, Cmd::SeekBy(_)) { self.seek_position() + sec } else { sec };
@@ -1629,7 +1642,7 @@ impl Engine {
                 self.seek_track(sec);
             }
             Cmd::Speed(speed) => {
-                if ![0.75,1.0,1.25,1.5,2.0].contains(&speed) || speed == self.speed { return; }
+                if !SPEEDS.contains(&speed) || speed == self.speed { return; }
                 let pos = self.seek_position();
                 self.cancel_overlap();
                 self.mix_probe = None;
@@ -1638,6 +1651,7 @@ impl Engine {
                 if self.loaded { self.seek_track(pos); }
             }
             Cmd::Volume(v) => {
+                if !v.is_finite() { return; }
                 self.volume = v.clamp(0.0, 1.0);
                 let gain = self.volume * self.volume;
                 if let Some(overlap) = &self.overlap { overlap.sink.set_volume(gain); }
@@ -3350,6 +3364,30 @@ mod tests {
     }
 
     #[test]
+    fn system_pause_during_loading_survives_the_first_audio_packet() {
+        let mut engine = test_engine();
+        attach_mixer(&mut engine);
+        engine.current = Some(test_song(1));
+        engine.paused = false;
+        engine.sh().loading = true;
+        engine.cmd(Cmd::Pause);
+        engine.cmd(Cmd::Pause);
+        let mut frame = vec![0u8; 417];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0]);
+        let buf = Buf::completed_bytes(frame.repeat(160));
+        engine.play_loaded((buf.clone(), Decoder::new(buf.reader()).unwrap()));
+        engine.sync();
+        assert!(!engine.sh().playing);
+        assert!(engine.loaded && engine.paused && engine.sink().unwrap().is_paused());
+        engine.cmd(Cmd::Resume);
+        engine.cmd(Cmd::Resume);
+        engine.sync();
+        assert!(engine.sh().playing);
+        engine.cmd(Cmd::Volume(f32::NAN));
+        assert_eq!(engine.volume, 0.6);
+    }
+
+    #[test]
     fn shutdown_stops_both_sinks_and_rejects_late_commands() {
         let (tx, rx) = mpsc::channel();
         let mut engine = Engine::new(tx.clone(), Default::default(), Default::default(), Arc::new(|| panic!("unexpected update")), Default::default());
@@ -3413,7 +3451,18 @@ mod tests {
         }
         assert!(e.loaded && e.api.is_none() && e.listen.is_none());
         assert!((e.sh().duration-2.0).abs()<0.001);
-        e.seek_track(0.8);
+        e.cmd(Cmd::Pause);
+        e.cmd(Cmd::Pause);
+        assert!(e.paused && e.sink().unwrap().is_paused());
+        for (id, seconds) in [("2", 1.3), ("1", -0.5), ("1", 10.0), ("1", f32::NAN)] {
+            e.cmd(Cmd::SeekTrack { id: id.into(), seconds });
+            assert!(e.pos() < 0.3);
+        }
+        e.cmd(Cmd::SeekTrack { id: "1".into(), seconds: 0.8 });
+        assert!((e.pos()-0.8).abs()<0.03);
+        e.cmd(Cmd::Resume);
+        e.cmd(Cmd::Resume);
+        assert!(!e.paused && !e.sink().unwrap().is_paused());
         e.cmd(Cmd::Speed(1.25));
         assert!((e.pos()-0.8).abs()<0.15);
         assert_eq!(e.health.speed,1.25);

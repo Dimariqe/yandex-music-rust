@@ -49,13 +49,11 @@ pub fn install(
             let player = remote_player.clone();
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 let app = ui.global::<App>();
-                let state = player.state();
                 match event {
                     MediaControlEvent::Toggle => app.invoke_play_pause(),
-                    MediaControlEvent::Play if !state.playing => app.invoke_play_pause(),
-                    MediaControlEvent::Pause | MediaControlEvent::Stop if state.playing => {
-                        app.invoke_play_pause()
-                    }
+                    MediaControlEvent::Play => crate::gui::play_from_controls(false),
+                    MediaControlEvent::Pause | MediaControlEvent::Stop => player.send(Cmd::Pause),
+                    MediaControlEvent::SetVolume(v) if v.is_finite() => app.invoke_set_volume(v.clamp(0.0, 1.0) as f32),
                     MediaControlEvent::Next => player.send(Cmd::Next),
                     MediaControlEvent::Previous => player.send(Cmd::Prev),
                     MediaControlEvent::Seek(direction) => {

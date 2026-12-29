@@ -17,7 +17,8 @@ pub enum Event {
     Pause,
     Next,
     Prev,
-    Seek(f32),
+    Seek { id: String, seconds: f32 },
+    Speed(usize),
     SeekBy(f32),
     Volume(f32),
     Raise,
@@ -45,7 +46,9 @@ async fn run(player: Player, on_event: impl Fn(Event) + 'static) -> mpris_server
         .can_quit(true)
         .can_play(true)
         .can_pause(true)
-        .can_seek(true)
+        .can_seek(false)
+        .minimum_rate(0.75)
+        .maximum_rate(2.0)
         .build()
         .await?;
 
@@ -65,7 +68,20 @@ async fn run(player: Player, on_event: impl Fn(Event) + 'static) -> mpris_server
     let f = on_event.clone();
     server.connect_seek(move |_, offset| f(Event::SeekBy(secs(offset))));
     let f = on_event.clone();
-    server.connect_set_position(move |_, _, pos| f(Event::Seek(secs(pos))));
+    let current = player.clone();
+    server.connect_set_position(move |_, id, pos| {
+        if let Some(event) = seek_for(&current.state(), id, pos) {
+            f(event);
+        }
+    });
+    let f = on_event.clone();
+    server.connect_set_rate(move |_, rate| {
+        if rate == 0.0 {
+            f(Event::Pause);
+        } else if let Some(i) = crate::player::SPEEDS.iter().position(|&s| f64::from(s) == rate) {
+            f(Event::Speed(i));
+        }
+    });
     let f = on_event.clone();
     server.connect_set_volume(move |_, v| f(Event::Volume(v.clamp(0.0, 1.0) as f32)));
 
@@ -73,30 +89,43 @@ async fn run(player: Player, on_event: impl Fn(Event) + 'static) -> mpris_server
     Ok(())
 }
 
+fn seek_for(state: &Shared, id: &TrackId, pos: Time) -> Option<Event> {
+    let track = state.track.as_ref()?;
+    if state.loading || &track_id(&track.id) != id || pos.as_micros() < 0
+        || state.duration <= 0.0 || pos.as_micros() > time(state.duration).as_micros() {
+        return None;
+    }
+    Some(Event::Seek { id: track.id.clone(), seconds: secs(pos) })
+}
+
 /// Раз в полсекунды переносит состояние плеера в свойства MPRIS. Сигналы об изменениях
 /// сервер шлёт сам, но только когда значение действительно поменялось.
 async fn follow(server: &Server, player: &Player) {
-    let mut track: Option<String> = None;
+    let mut track = None;
+    let mut length = 0.0;
     // Где была позиция при прошлой проверке: скачок больше пары секунд — это перемотка,
     // о ней клиентам нужно сообщить сигналом Seeked.
     let mut last: Option<(Instant, f32)> = None;
     loop {
         Timer::after(Duration::from_millis(500)).await;
         let s = player.state();
-        let id = s.track.as_ref().map(|t| t.id.clone());
-        if id != track {
+        let id = s.track.as_ref().map(|t| t.id.as_str());
+        if id != track.as_deref() || length != s.duration {
             let metadata = s.track.as_ref().map_or_else(Metadata::new, |t| metadata(t, s.duration));
             let has = s.track.is_some();
             let _ = server.set_metadata(metadata).await;
             let _ = server.set_can_go_next(has).await;
             let _ = server.set_can_go_previous(has).await;
-            track = id;
+            track = id.map(str::to_owned);
+            length = s.duration;
             last = None;
         }
+        let _ = server.set_can_seek(s.track.is_some() && !s.loading && s.duration > 0.0).await;
+        let _ = server.set_rate(f64::from(s.speed)).await;
         let _ = server.set_playback_status(status(&s)).await;
         let _ = server.set_volume(f64::from(s.volume)).await;
         server.set_position(time(s.position));
-        let expected = last.map(|(at, pos)| if s.playing { pos + at.elapsed().as_secs_f32() } else { pos });
+        let expected = last.map(|(at, pos)| if s.playing { pos + at.elapsed().as_secs_f32() * s.speed } else { pos });
         if expected.is_some_and(|e| (e - s.position).abs() > 2.0) {
             let _ = server.seeked(time(s.position)).await;
         }
@@ -145,6 +174,23 @@ fn secs(t: Time) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stale_position_never_moves_the_new_track() {
+        use super::{seek_for, Event, Shared, Time, Track};
+        let track = Track::on_device("music.ogg".into(), "Tone".into(), String::new());
+        let id = super::track_id(&track.id);
+        let mut state = Shared::default();
+        state.track = Some(track);
+        state.duration = 23.0;
+        let sec = Time::from_micros(1_000_000);
+        assert!(seek_for(&state, &super::track_id("previous"), sec).is_none());
+        assert!(seek_for(&state, &id, Time::from_micros(-1)).is_none());
+        assert!(seek_for(&state, &id, Time::from_micros(23_000_001)).is_none());
+        assert!(matches!(seek_for(&state, &id, sec), Some(Event::Seek { seconds: 1.0, .. })));
+        state.loading = true;
+        assert!(seek_for(&state, &id, sec).is_none());
+    }
+
     #[test]
     fn track_id() {
         let ok = |id: &str| super::track_id(id) != mpris_server::TrackId::NO_TRACK;
