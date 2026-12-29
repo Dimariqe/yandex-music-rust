@@ -145,6 +145,10 @@ impl Ctx {
     pub(super) fn quick_key(self: &Rc<Self>, key: PhysicalKey, repeat: bool, mods: winit::keyboard::ModifiersState) -> bool {
         let ui = self.ui();
         let app = ui.global::<App>();
+        if app.get_wave_rooms_open() && key == PhysicalKey::Code(KeyCode::Escape) {
+            app.invoke_wave_room_action("close".into(), "".into(), "".into());
+            return true;
+        }
         if app.get_folder_open() {
             if key == PhysicalKey::Code(KeyCode::Escape) {
                 app.set_folder_open(false);

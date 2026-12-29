@@ -843,6 +843,52 @@ fn search_replaces_actions_immediately_and_allows_retrying_the_same_query() {
 }
 
 #[test]
+fn closing_shared_wave_cancels_the_pending_room_list_before_a_new_request() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use winit::keyboard::{KeyCode, PhysicalKey};
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (ctx, ui, _, _) = test_view(Api::local(server.local_addr().unwrap()));
+    let app = ui.global::<App>();
+    multivibe::register(&app);
+    let (sent, received) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut client, _) = server.accept().unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+            let mut reader = BufReader::new(&client);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("GET /wave/rooms "));
+            for line in reader.lines() {
+                if line.unwrap().is_empty() { break; }
+            }
+            client.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8192\r\nConnection: close\r\n\r\n[").unwrap();
+            sent.send("started").unwrap();
+            match client.read(&mut [0]) {
+                Ok(n) => assert_eq!(n, 0),
+                Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset),
+            }
+            sent.send("closed").unwrap();
+        }
+    });
+    for escape in [true, false] {
+        app.invoke_open_wave_rooms();
+        assert_eq!(received.recv_timeout(Duration::from_secs(10)).unwrap(), "started");
+        assert!(app.get_wave_rooms_busy());
+        if escape {
+            assert!(ctx.quick_key(PhysicalKey::Code(KeyCode::Escape), false, Default::default()));
+        } else {
+            app.invoke_wave_room_action("close".into(), "".into(), "".into());
+        }
+        assert!(!app.get_wave_rooms_open() && !app.get_wave_rooms_busy());
+        assert_eq!(received.recv_timeout(Duration::from_secs(10)).unwrap(), "closed");
+    }
+    worker.join().unwrap();
+}
+
+#[test]
 fn normal_and_quick_search_release_the_socket_only_after_both_leave_the_query() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;

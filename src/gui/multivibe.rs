@@ -5,6 +5,11 @@ use crate::sys;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::rc::Rc;
 
+pub(super) struct RoomJob {
+    pending: crate::stream::Pending,
+    reading: bool,
+}
+
 enum Request {
     List,
     Create,
@@ -21,9 +26,9 @@ enum Change {
 }
 
 impl Request {
-    fn execute(self, api: &Api) -> Res<Change> {
+    fn execute(self, api: &Api, load: &crate::stream::Load) -> Res<Change> {
         match self {
-            Self::List => api.wave_rooms().map(Change::List),
+            Self::List => api.wave_rooms(load).map(Change::List),
             Self::Create => api.create_wave_room().map(|room| Change::Put(room, true)),
             Self::Join(id) => api.join_wave_room(&id).map(|room| Change::Put(room, false)),
             Self::Rename(id, name) => api.rename_wave_room(&id, &name).map(|_| Change::Rename(id, name)),
@@ -71,6 +76,13 @@ impl Ctx {
     fn wave_room_action(self: &Rc<Self>, action: &str, id: &str, value: &str) {
         let ui = self.ui();
         let app = ui.global::<App>();
+        if action == "close" {
+            app.set_wave_rooms_open(false);
+            if self.st.borrow_mut().wave_room_request.take_if(|job| job.reading).is_some() {
+                app.set_wave_rooms_busy(false);
+            }
+            return;
+        }
         if !app.get_wave_rooms_open() || app.get_wave_rooms_busy() {
             return;
         }
@@ -96,12 +108,15 @@ impl Ctx {
                         return;
                     }
                     "play" if room.playable() => {
-                        let source = Source::SharedWave { id: id.to_owned(), seeds: room.seeds.clone(), title: title(room) };
-                        drop(st);
                         let state = self.player.state();
-                        if !matches!(&state.source, Source::SharedWave { id: current, .. } if current == id) {
-                            self.player.send(Cmd::Wave(source));
+                        if !matches!(&state.source, Source::SharedWave { id: current, seeds, .. }
+                            if current == id && seeds == &room.seeds)
+                        {
+                            self.player.send(Cmd::Wave(Source::SharedWave {
+                                id: id.to_owned(), seeds: room.seeds.clone(), title: title(room),
+                            }));
                         }
+                        drop(st);
                         app.set_wave_rooms_open(false);
                         self.navigate(Page::Wave, None, true);
                         self.start();
@@ -124,21 +139,24 @@ impl Ctx {
         if app.get_wave_rooms_busy() {
             return;
         }
-        let (api, generation) = {
+        let (api, load) = {
             let mut st = self.st.borrow_mut();
             let Some(api) = st.net.as_ref().map(|net| net.api.clone()) else { return };
-            st.wave_room_request += 1;
-            (api, st.wave_room_request)
+            let mut job = RoomJob { pending: Default::default(), reading: matches!(request, Request::List) };
+            let load = job.pending.begin();
+            st.wave_room_request = Some(job);
+            (api, load)
         };
         app.set_wave_rooms_busy(true);
         app.set_wave_rooms_error(SharedString::new());
-        std::thread::spawn(move || {
+        crate::net::interactive(move || {
+            if load.cancelled() { return; }
             let message = request.error_message();
-            let result = request.execute(&api);
+            let result = request.execute(&api, &load);
+            if load.cancelled() { return; }
             let _ = slint::invoke_from_event_loop(move || with_ctx(|ctx| {
-                if ctx.st.borrow().wave_room_request != generation {
-                    return;
-                }
+                if load.cancelled() { return; }
+                ctx.st.borrow_mut().wave_room_request = None;
                 let ui = ctx.ui();
                 let app = ui.global::<App>();
                 app.set_wave_rooms_busy(false);
@@ -155,6 +173,7 @@ impl Ctx {
         let app = ui.global::<App>();
         let mut invitation = None;
         let mut st = self.st.borrow_mut();
+        let refresh = matches!(change, Change::List(_));
         match change {
             Change::List(rooms) => st.wave_rooms = rooms,
             Change::Put(room, copy) => {
@@ -175,6 +194,19 @@ impl Ctx {
             Change::Leave(id) => {
                 st.wave_rooms.retain(|room| room.id != id);
                 self.player.send(Cmd::WaveRoomLeft(id));
+            }
+        }
+        if let Source::SharedWave { id, title: playing, .. } = self.player.state().source {
+            match st.wave_rooms.iter().find(|room| room.id == id) {
+                Some(room) if room.playable() => {
+                    let name = title(room);
+                    if name != playing {
+                        self.player.send(Cmd::WaveRoomTitle { id, title: name });
+                    }
+                }
+                Some(room) if room.status.trim().is_empty() || room.status == "ENABLED" => {}
+                _ if refresh => self.player.send(Cmd::WaveRoomLeft(id)),
+                _ => {}
             }
         }
         let rows: Vec<_> = st.wave_rooms.iter().map(|room| WaveRoomItem {

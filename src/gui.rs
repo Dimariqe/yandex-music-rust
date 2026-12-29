@@ -142,7 +142,7 @@ struct State {
     wave_filter_request: u64,
     wave_filters_applying: bool,
     wave_rooms: Vec<crate::api::WaveRoom>,
-    wave_room_request: u64,
+    wave_room_request: Option<multivibe::RoomJob>,
     toast_timer: Option<Timer>,
     cards: HashMap<String, Vec<Card>>,
     search_shown: Option<Arc<Data>>,
@@ -2247,7 +2247,7 @@ fn context(
             wave_filter_request: 0,
             wave_filters_applying: false,
             wave_rooms: Vec::new(),
-            wave_room_request: 0,
+            wave_room_request: None,
             toast_timer: None,
             cards: HashMap::new(),
             search_shown: None,
@@ -3343,7 +3343,7 @@ impl Ctx {
             st.wave_filter_request += 1;
             st.wave_filters_applying = false;
             st.wave_rooms.clear();
-            st.wave_room_request += 1;
+            st.wave_room_request = None;
             st.pins.clear();
             st.search_suggestions_shown = None;
             st.history.clear();

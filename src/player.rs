@@ -139,6 +139,7 @@ pub enum Cmd {
     TrackWave(Track),
     SetWaveFilters { source: Source, finish: WaveFilterResult },
     WaveRoomLeft(String),
+    WaveRoomTitle { id: String, title: String },
     PlayDownloads { tracks: TrackSequence, start: usize },
     PlayList { source: Source, tracks: Arc<[Track]>, start: usize, selected: bool, after: After },
     /// Перейти к треку из очереди (индекс в `upcoming`).
@@ -1991,6 +1992,14 @@ impl Engine {
                 self.resume();
             }
             Cmd::SetWaveFilters { source, finish } => self.request_wave_filters(source, finish),
+            Cmd::WaveRoomTitle { id, title } => {
+                if let Source::SharedWave { id: current, title: name, .. } = &mut self.source {
+                    if current == &id {
+                        *name = title;
+                        self.sh().source = self.source.clone();
+                    }
+                }
+            }
             Cmd::WaveRoomLeft(id) => {
                 if matches!(&self.source, Source::SharedWave { id: current, .. } if current == &id) {
                     self.reset();
@@ -4870,6 +4879,30 @@ mod tests {
         assert_eq!(engine.filtered_cursor.as_deref(), Some("7"));
         engine.advance(End::Finished);
         assert!(engine.current.is_none() && engine.paused && !engine.sh().loading);
+    }
+
+    #[test]
+    fn renaming_the_active_shared_wave_preserves_playback_and_rejects_old_room_changes() {
+        let mut e = test_engine();
+        let seeds = vec!["station:room".to_owned()];
+        e.set_source(Source::SharedWave { id: "pair".into(), title: "A".into(), seeds: seeds.clone() });
+        e.current = Some(test_song(1));
+        e.queue.push_back(test_song(2));
+        e.session = "live".into();
+        e.paused = false;
+        let gen = e.gen;
+        e.cmd(Cmd::WaveRoomTitle { id: "pair".into(), title: "B".into() });
+        e.cmd(Cmd::WaveRoomTitle { id: "old".into(), title: "C".into() });
+        e.cmd(Cmd::WaveRoomLeft("old".into()));
+        assert_eq!(e.source, Source::SharedWave { id: "pair".into(), title: "B".into(), seeds });
+        assert_eq!(e.sh().source, e.source);
+        assert_eq!(e.gen, gen);
+        assert!(!e.paused);
+        assert_eq!(e.session, "live");
+        assert_eq!(e.current.as_ref().unwrap().id, "1");
+        assert_eq!(e.queue[0].id, "2");
+        e.cmd(Cmd::WaveRoomLeft("pair".into()));
+        assert!(e.paused && e.current.is_none() && e.queue.is_empty());
     }
 
     #[test]

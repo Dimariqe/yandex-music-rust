@@ -137,7 +137,7 @@ component RoomRow inherits Rectangle {
 export component SharedWaveDialog inherits Rectangle {
     property <string> invitation-link;
     background: Theme.background-color-primary-enabled-overlay;
-    TouchArea { clicked => { App.wave-rooms-open = false; } }
+    TouchArea { clicked => { App.wave-room-action("close", "", ""); } }
     Rectangle {
         width: min(680px, parent.width - 48px);
         height: min(566px, parent.height - 64px);
@@ -160,7 +160,7 @@ export component SharedWaveDialog inherits Rectangle {
                 }
                 PillButton {
                     text: T.t("Закрыть");
-                    clicked => { App.wave-rooms-open = false; }
+                    clicked => { App.wave-room-action("close", "", ""); }
                 }
             }
             if App.wave-rooms-busy || App.wave-rooms-error != "": Text {

@@ -1254,6 +1254,19 @@ fn wheel_keeps_all_reshuffle_seeds_and_card_actions() {
 
 #[cfg(test)]
 #[test]
+fn shared_wave_changes_accept_empty_success_and_reject_errors_inside_http_success() {
+    for reply in ["", "ok", "true", r#"{"result":true}"#, r#"{"error":null,"result":{}}"#] {
+        assert!(Api::wave_room_result(reply).is_ok(), "{reply}");
+    }
+    for reply in ["false", "{", r#"{"result":false}"#, r#"{"result":{"success":false}}"#,
+        r#"{"error":{"name":"denied"}}"#, r#"{"result":{"error":"denied"}}"#]
+    {
+        assert!(Api::wave_room_result(reply).is_err(), "{reply}");
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn shared_wave_requires_server_seeds_and_accepts_only_music_invites() {
     let draft = parse_wave_room(&json!({
         "id": "room-uid", "status": "DRAFT",
@@ -2291,10 +2304,11 @@ impl Api {
         Ok(batch)
     }
 
-    pub fn wave_rooms(&self) -> Res<Vec<WaveRoom>> {
-        let rooms = self.get_raw("/wave/rooms")?;
+    pub fn wave_rooms(&self, load: &Load) -> Res<Vec<WaveRoom>> {
+        let rooms = Self::parse_raw(load.metadata(self.desktop_req(Method::GET, "/wave/rooms"))?)?;
         let rooms = rooms.as_array().ok_or("Некорректный список совместных волн")?;
-        Ok(rooms.iter().filter_map(parse_wave_room).collect())
+        rooms.iter().map(parse_wave_room).collect::<Option<Vec<_>>>()
+            .ok_or_else(|| "Некорректный список совместных волн".into())
     }
 
     pub fn create_wave_room(&self) -> Res<WaveRoom> {
@@ -2329,8 +2343,21 @@ impl Api {
     }
 
     fn wave_room_change(&self, request: RequestBuilder) -> Res<()> {
-        let status = request.send().map_err(|e| format!("сеть: {}", crate::config::chain(&e)))?.status();
-        if status.is_success() { Ok(()) } else { Err(format!("HTTP {status}")) }
+        let (status, text) = self.send_text(request)?;
+        if !status.is_success() { return Err(format!("HTTP {status}")); }
+        Self::wave_room_result(&text)
+    }
+
+    fn wave_room_result(text: &str) -> Res<()> {
+        if text.trim().is_empty() || text.trim().eq_ignore_ascii_case("ok") { return Ok(()); }
+        let response: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let failed = |value: &Value| value == false
+            || value.get("success").is_some_and(|ok| ok == false)
+            || value.get("error").is_some_and(|error| !error.is_null() && error != false);
+        if failed(&response) || response.get("result").is_some_and(failed) {
+            return Err("Не удалось изменить совместную волну".into());
+        }
+        Ok(())
     }
 
     /// История прослушиваний: оригинал шлёт её при каждой смене трека. Без неё сервер не знает,
