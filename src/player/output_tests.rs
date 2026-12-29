@@ -168,6 +168,34 @@ fn trailer_seek_cannot_change_a_full_play_of_the_same_recording() {
 }
 
 #[test]
+fn changing_device_preserves_the_excerpt_boundary_only_until_the_trailer_finishes() {
+    let (tx, rx) = mpsc::channel();
+    let mut e = tests::test_engine();
+    e.tx = tx;
+    let (input, _mix) = mixer::<f32>(2, 48_000);
+    let output = || (PlaybackOutput::Mixer(input.clone()), Sink::new_idle().0);
+    e.audio = Some(output());
+    e.paused = false;
+    start_test_trailer(&mut e, 1);
+    e.play_loaded(pcm_audio(8192, 48_000 * 20));
+    e.handle(rx.recv_timeout(Duration::from_secs(8)).unwrap());
+    e.cmd(Cmd::Seek(12.0));
+    e.switch_output(false);
+    assert!(e.paused && e.audio.is_none());
+    e.audio = Some(output());
+    e.cmd(Cmd::Resume);
+    assert_eq!(e.trailer_end, Some(19.0));
+    assert_eq!(e.pos(), 12.0);
+    let end = e.trailer_end.take().unwrap();
+    e.finish_trailer_part(end);
+    assert!(e.paused && e.trailer_end.is_none());
+    e.switch_output(true);
+    e.audio = Some(output());
+    e.cmd(Cmd::Resume);
+    assert!(!e.paused && e.trailer_end.is_none());
+}
+
+#[test]
 fn trailer_restart_uses_the_cue_and_a_wave_pending_at_the_end_does_not_pause() {
     let (input, _mix) = mixer::<f32>(2, 48_000);
     let mut e = tests::test_engine();

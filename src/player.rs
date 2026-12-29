@@ -1170,35 +1170,37 @@ impl Engine {
             return;
         }
         log(format!("аудиовыход: {} → {}", self.out_name.as_deref().unwrap_or("нет"), now.as_deref().unwrap_or("нет")));
-        let pos = self.pos();
-        self.cancel_seek();
+        self.switch_output(now.is_some());
+    }
+
+    #[cfg(any(windows, test))]
+    fn switch_output(&mut self, available: bool) {
+        let pos = self.seek_position();
         self.cancel_overlap(OverlapExit::KeepNext);
         self.health.cancel();
         self.audio = None;
-        self.out_name = None;
+        #[cfg(windows)]
+        {
+            self.out_name = None;
+        }
         if !self.loaded {
             return;
         }
-        if now.is_none() || !self.restore_at(pos) {
-            // Выхода нет: трек встаёт на паузу и ждёт Play с того же места.
-            self.held_pos = Some(pos);
-            if !self.paused {
-                self.paused = true;
-                if let Some(l) = &mut self.listen {
-                    l.stop();
-                    l.pause = true;
-                }
-            }
-            (self.notify)();
+        self.held_pos = Some(pos);
+        if let Some(listen) = &mut self.listen {
+            listen.stop();
         }
+        if !available {
+            self.cmd(Cmd::Pause);
+        } else if !self.paused {
+            self.resume();
+        }
+        (self.notify)();
     }
 
     /// Открыть выход заново и продолжить текущий трек из скачанного буфера с места `pos`.
     fn restore_at(&mut self, pos: f32) -> bool {
         let Some(buf) = self.current_buf.clone() else { return false };
-        if self.cued.is_none() && !self.ensure_audio() {
-            return false;
-        }
         let Some((decoder,at))=Self::prepare_seek(buf.reader(),pos) else {return false;};
         self.apply_seek(decoder,at)
     }
@@ -1212,21 +1214,14 @@ impl Engine {
     }
 
     fn apply_seek(&mut self,decoder:Decoder,at:f32)->bool{
-        if self.cued.is_some() {
+        if self.held_pos.is_some() {
             self.cued = Some(decoder);
             self.song_cue = at;
             self.song_tempo = None;
             self.held_pos = Some(at);
             return true;
         }
-        let limit = self.trailer_end.map(|end| {
-            let left = end - at;
-            if left > 0.001 && left <= TRAILER_PART {
-                left
-            } else {
-                Self::trailer_length(self.media_seconds, at)
-            }
-        });
+        let limit = self.trailer_limit(at);
         let Some((output,current)) = &mut self.audio else { return false };
         let start = self.health.after();
         let Ok(sink) = output.connect_after(&decoder, &start) else { return false };
@@ -1267,7 +1262,14 @@ impl Engine {
         } else {
             pos.max(0.0)
         };
-        if let Some(buf) = self.current_buf.as_ref().filter(|b| !b.complete() && (self.audio.is_some() || self.cued.is_some())).cloned() {
+        if self.audio.is_none() && self.cued.is_none() && self.paused {
+            if self.held_pos.is_none() { return; }
+            self.cancel_seek();
+            self.held_pos = Some(pos);
+            self.after_seek();
+            return;
+        }
+        if let Some(buf) = self.current_buf.as_ref().filter(|b| !b.complete()).cloned() {
             if self.overlap.is_some() {
                 self.cancel_overlap(OverlapExit::KeepNext);
             }
@@ -1289,10 +1291,7 @@ impl Engine {
             return;
         }
         self.cancel_seek();
-        if self.audio.is_none() && self.cued.is_none() {
-            if self.held_pos.is_none() { return; }
-            self.held_pos = Some(pos);
-        } else if !self.restore_at(pos) {
+        if !self.restore_at(pos) {
             self.seek_failed();
             return;
         }
@@ -1300,7 +1299,16 @@ impl Engine {
     }
 
     fn seek_failed(&mut self) {
-        self.speed = if self.health.speed > 0.0 { self.health.speed } else { 1.0 };
+        if self.held_pos.is_some() {
+            self.paused = true;
+            if self.current_buf.as_ref().is_some_and(|buf| buf.failed()) {
+                self.retry_current = true;
+                self.error("Загрузка прервалась. Нажмите воспроизведение, чтобы повторить");
+                return;
+            }
+        } else {
+            self.speed = if self.health.speed > 0.0 { self.health.speed } else { 1.0 };
+        }
         self.error("Не удалось перемотать трек");
     }
 
@@ -1309,6 +1317,9 @@ impl Engine {
             self.cancel_overlap(OverlapExit::KeepNext);
         }
         let at = self.pos();
+        if !self.paused && self.cued.is_some() {
+            self.resume_ready();
+        }
         {
             let mut s = self.sh();
             s.completed_seeks = s.completed_seeks.wrapping_add(1);
@@ -1661,6 +1672,9 @@ impl Engine {
         let upcoming = self.queue.iter().take(30);
         let mut s = self.shared.lock().unwrap();
         s.playing = playing;
+        if self.loaded {
+            s.loading = self.held_pos.is_some() && self.pending_seek.is_some() && !self.paused;
+        }
         s.position = pos;
         s.volume = self.volume;
         s.speed = self.speed;
@@ -2719,14 +2733,18 @@ impl Engine {
             self.start_current();
             return;
         }
-        if !self.start_cued() { return; }
-        if let Some(pos) = self.held_pos.filter(|_| self.loaded && self.audio.is_none()) {
-            if !self.restore_at(pos) {
-                self.paused = true;
-                self.error("Не найдено аудиоустройство");
+        if let Some(pos) = self.held_pos.filter(|_| self.loaded) {
+            if self.pending_seek.is_some() { return; }
+            if self.cued.is_none() {
+                self.seek_track(pos);
                 return;
             }
         }
+        self.resume_ready();
+    }
+
+    fn resume_ready(&mut self) {
+        if !self.start_cued() { return; }
         let loaded = self.loaded;
         if let Some(l) = self.listen.as_mut().filter(|_| loaded) {
             l.go();
@@ -2886,6 +2904,7 @@ impl Engine {
         self.listen = None;
         self.current_buf = None;
         self.cued = None;
+        self.held_pos = None;
         let Some(t) = self.current.clone() else {
             return;
         };
@@ -3304,6 +3323,15 @@ impl Engine {
         }
     }
 
+    fn trailer_limit(&self, at: f32) -> Option<f32> {
+        let left = self.trailer_end? - at;
+        Some(if left > 0.001 && left <= TRAILER_PART {
+            left
+        } else {
+            Self::trailer_length(self.media_seconds, at)
+        })
+    }
+
     fn finish_trailer_part(&mut self, end: f32) {
         if !self.trailer_list() {
             self.advance(End::Finished);
@@ -3333,9 +3361,7 @@ impl Engine {
         }
         self.fade = Default::default();
         let layout = src.layout();
-        let limit = self
-            .trailer_slot()
-            .then(|| Self::trailer_length(self.media_seconds, self.song_cue));
+        let limit = self.trailer_limit(self.song_cue);
         self.trailer_end = limit.map(|seconds| self.song_cue + seconds);
         let src = Eq::new(
             output::Buffered::bounded(src, &mut self.health, self.speed, limit),
@@ -3348,6 +3374,7 @@ impl Engine {
             self.paused = true;
             self.loaded = false;
             self.retry_current = true;
+            self.sh().loading = false;
             self.error("Не удалось запустить воспроизведение");
             return false;
         };
@@ -3401,6 +3428,8 @@ impl Engine {
         self.current_buf = Some(buf);
         self.loaded = true;
         self.held_pos = Some(self.song_cue);
+        self.trailer_end = self.trailer_slot()
+            .then(|| self.song_cue + Self::trailer_length(self.media_seconds, self.song_cue));
         self.errors_in_row = 0;
         {
             let mut state = self.sh();
@@ -4339,8 +4368,7 @@ mod tests {
         assert!(wanted.cancelled());
     }
 
-    #[test]
-    fn seeks_during_download_keep_only_the_latest_target_and_accumulate_offsets() {
+    fn half_loaded_waveform() -> Arc<Buf> {
         let mut audio = b"RIFF".to_vec();
         audio.extend(1152036u32.to_le_bytes());
         audio.extend(b"WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00");
@@ -4349,7 +4377,77 @@ mod tests {
         audio.extend(b"\x02\x00\x10\x00data");
         audio.extend(1152000u32.to_le_bytes());
         audio.resize(576044, 0);
-        let buf = Buf::receiving(audio, 1152044);
+        Buf::receiving(audio, 1152044)
+    }
+
+    #[test]
+    fn play_waits_for_the_latest_seek_after_a_device_change_or_cold_start() {
+        for scenario in 0..4 {
+            let (tx, rx) = mpsc::channel();
+            let mut e = Engine::new(tx, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+            let mut song = test_song(1);
+            song.user_requested = true;
+            e.current = Some(song);
+            let buf = half_loaded_waveform();
+            if scenario != 0 {
+                attach_mixer(&mut e);
+                e.paused = false;
+            }
+            e.play_loaded((buf.clone(), Decoder::new(buf.reader()).unwrap()));
+            if scenario == 3 {
+                e.switch_output(false);
+            }
+            e.cmd(Cmd::Seek(10.0));
+            if scenario == 1 || scenario == 2 {
+                e.switch_output(scenario == 1);
+            }
+            assert_eq!(e.seek_position(), 10.0);
+            if scenario != 1 {
+                e.cmd(Cmd::Resume);
+            }
+            e.sync();
+            assert!(e.pending_seek.is_some() && e.audio.is_none());
+            assert!(e.sh().loading);
+            assert!(!e.sh().playing);
+            e.cmd(Cmd::Seek(2.5));
+            e.cmd(Cmd::Speed(1.25));
+            attach_mixer(&mut e);
+            while e.pending_seek.is_some() {
+                e.handle(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+            }
+            e.sync();
+            assert!(e.sh().playing && !e.paused);
+            assert!(!e.sh().loading);
+            assert_eq!(e.song_cue, 2.5);
+            assert_eq!(e.health.speed, 1.25);
+            assert!(e.cued.is_none() && e.held_pos.is_none());
+        }
+    }
+
+    #[test]
+    fn changing_output_does_not_open_a_paused_track_or_revive_it_after_logout() {
+        let (tx, rx) = mpsc::channel();
+        let mut e = Engine::new(tx, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+        attach_mixer(&mut e);
+        e.current = Some(test_song(1));
+        let buf = half_loaded_waveform();
+        e.play_loaded((buf.clone(), Decoder::new(buf.reader()).unwrap()));
+        e.switch_output(true);
+        assert!(e.paused && e.audio.is_none() && e.loaded);
+        e.cmd(Cmd::Seek(10.0));
+        e.cmd(Cmd::Resume);
+        assert!(e.pending_seek.is_some() && e.audio.is_none());
+        e.cmd(Cmd::Logout);
+        e.handle(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        e.sync();
+        assert!(e.audio.is_none() && e.pending_seek.is_none() && e.current_buf.is_none());
+        assert!(!e.sh().loading);
+        assert!(!e.sh().playing);
+    }
+
+    #[test]
+    fn seeks_during_download_keep_only_the_latest_target_and_accumulate_offsets() {
+        let buf = half_loaded_waveform();
         let (tx, rx) = mpsc::channel();
         let mut engine = Engine::new(tx, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
         attach_mixer(&mut engine);
