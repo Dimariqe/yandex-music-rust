@@ -2543,7 +2543,7 @@ impl Engine {
         let gen = self.batch_gen;
         let tx = self.tx.clone();
         let load = self.filter_request.begin();
-        let _ = self.bg.send(Box::new(move || {
+        crate::net::playback(move || {
             let query = WaveQuery {
                 station: &station,
                 selected_seeds: seeds,
@@ -2556,7 +2556,7 @@ impl Engine {
                 if batch.session.is_empty() { Err("Сервер не вернул сессию волны".into()) } else { Ok(batch) }
             });
             let _ = tx.send(Msg::WaveFilters { source, res, gen, finish });
-        }));
+        });
     }
 
     fn fetch_batch_with(&mut self, replace: bool) {
@@ -2588,8 +2588,8 @@ impl Engine {
         let seeds = self.source.explicit_seeds().map(<[String]>::to_vec);
         let saved_seeds = self.personal_seeds.clone();
         let incognito = self.source.private_wave();
-        // В очереди фонового потока: запрос уйдёт после уже отправленных фидбеков.
-        let _ = self.bg.send(Box::new(move || {
+        let continuation = matches!(session, WaveSession::Next(_));
+        let fetch = move || {
             if load.cancelled() { return; }
             let (session, selected_seeds) = if seeds.is_none() && station == WAVE {
                 choose_personal_session(session, saved_seeds, || api.wave_settings(&load))
@@ -2606,7 +2606,12 @@ impl Engine {
             };
             let res = api.wave_session(query, &load);
             let _ = tx.send(Msg::Batch { res, feedbacks, replace, gen });
-        }));
+        };
+        if continuation {
+            let _ = self.bg.send(Box::new(fetch));
+        } else {
+            crate::net::playback(fetch);
+        }
     }
 
     fn on_batch(&mut self, b: Batch, replace: bool) {
@@ -3793,6 +3798,56 @@ mod tests {
         assert!(!engine.fetching && engine.retry_at.is_some());
     }
 
+    #[test]
+    fn a_new_station_does_not_wait_for_old_feedback_or_reassign_it() {
+        for filters in [false, true] {
+            let server = crate::test_server::Server::new();
+            let (tx, rx) = mpsc::channel();
+            let mut e = test_engine();
+            e.tx = tx;
+            e.api = Some(server.api());
+            e.session = "old".into();
+            let mut track = test_song(7);
+            track.batch_id = "previous".into();
+            e.feedback("skip", Some(&track), Some(3.0));
+            e.fetch_batch();
+            let old = server.request();
+            assert_eq!(old.path, "/rotor/session/old/tracks");
+            let body: serde_json::Value = serde_json::from_str(&old.body).unwrap();
+            assert_eq!(body["feedbacks"][0]["event"]["trackId"], "7");
+            let source = Source::Seed {
+                station: "artist:23".into(),
+                header: String::new(),
+                title: String::new(),
+            };
+            if filters {
+                e.request_wave_filters(source, Box::new(|result| result.unwrap()));
+            } else {
+                e.cmd(Cmd::Wave(source));
+            }
+            let new = server.request();
+            assert_eq!(new.path, "/rotor/session/new");
+            let body: serde_json::Value = serde_json::from_str(&new.body).unwrap();
+            assert_eq!(body["seeds"][0], "artist:23");
+            assert!(body.get("feedbacks").is_none() && body.get("sessions").is_none());
+            e.api = None;
+            let response = |session: &str, id| {
+                serde_json::json!({"result":{
+                "radioSessionId":session,"batchId":session,"sequence":[{"track":{"id":id,"title":"Test"}}]
+            }}).to_string()
+            };
+            let timeout = Duration::from_secs(5);
+            new.respond(200, &response("new", 23));
+            e.handle(rx.recv_timeout(timeout).unwrap());
+            old.respond(200, &response("old", 7));
+            e.handle(rx.recv_timeout(timeout).unwrap());
+            assert_eq!(e.source.station(), Some("artist:23"));
+            assert_eq!(e.session, "new");
+            assert_eq!(e.current.as_ref().unwrap().id, "23");
+            assert!(e.queue.is_empty() && e.deferred.is_empty());
+            server.assert_idle();
+        }
+    }
 
     #[test]
     fn changing_station_releases_an_unanswered_request_and_starts_the_new_one() {
