@@ -70,7 +70,7 @@ impl Ctx {
         ModelRc::from(Rc::new(VecModel::from(items)))
     }
 
-    fn set_artwork_range<T: Clone + 'static, const N: usize>(
+    pub(super) fn set_artwork_range<T: Clone + 'static, const N: usize>(
         &self,
         view: &Rc<ImageWindow>,
         rows: ModelRc<T>,

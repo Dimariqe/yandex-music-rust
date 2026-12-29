@@ -355,6 +355,8 @@ export component ListPage inherits Rectangle {
         }
 
         if App.familiar-albums.length > 0: Shelf {
+            view-offset: -flick.content-y;
+            view-height: flick.height;
             x: pad;
             y: shelf-y;
             width: parent.width - 2 * pad;

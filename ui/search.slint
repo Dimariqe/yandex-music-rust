@@ -117,6 +117,17 @@ component SearchSuggestions inherits Rectangle {
 export component SearchPage inherits Rectangle {
     property <length> pad: App.macos ? 24px : 25px;
     property <bool> typing: App.searching;
+    property <int> active-section: typing ? 2 : App.search-tab;
+    changed active-section => {
+        if active-section != 0 {
+            App.visible-shelf("search-mixes", 0, 0);
+            App.visible-shelf("search-missed", 0, 0);
+            App.visible-shelf("search-newpl", 0, 0);
+        }
+        if active-section != 1 {
+            App.visible-shelf("search-history", 0, 0);
+        }
+    }
     property <bool> show-suggest: !typing && App.search-suggest.length > 0;
     property <length> header-h: typing ? 92px : show-suggest ? 252px : 172px;
     property <length> col-w: (self.width - 2 * pad - 24px) / 2;
@@ -149,9 +160,24 @@ export component SearchPage inherits Rectangle {
                         border-radius: Theme.radius-size-l;
                     }
                 }
-                Shelf { title: T.t("Подборки музыки"); block: "search-mixes"; items: App.search-mixes; size: 186px; arrows: false; mix: true; }
-                Shelf { title: T.t("Вы могли пропустить"); block: "search-missed"; items: App.search-missed; size: 186px; arrows: false; }
-                Shelf { title: T.t("Больше новой музыки"); block: "search-newpl"; items: App.search-newpl; size: 186px; arrows: false; }
+                Shelf {
+                    view-offset: -flick.content-y - content.y;
+                    view-height: flick.height;
+                    title: T.t("Подборки музыки"); block: "search-mixes"; items: App.search-mixes;
+                    size: 186px; arrows: false; mix: true;
+                }
+                Shelf {
+                    view-offset: -flick.content-y - content.y;
+                    view-height: flick.height;
+                    title: T.t("Вы могли пропустить"); block: "search-missed"; items: App.search-missed;
+                    size: 186px; arrows: false;
+                }
+                Shelf {
+                    view-offset: -flick.content-y - content.y;
+                    view-height: flick.height;
+                    title: T.t("Больше новой музыки"); block: "search-newpl"; items: App.search-newpl;
+                    size: 186px; arrows: false;
+                }
                 if App.search-chart.length > 0: Rectangle {
                     height: 44px + 4 * 56px + 40px;
                     BlockHeader { x: 0; y: 0; text: T.t("Чарт"); clicked => { App.open-card("chart", 0); } }
@@ -175,7 +201,12 @@ export component SearchPage inherits Rectangle {
                     font-weight: 500;
                     color: Theme.controls-color-primary-text-enabled;
                 }
-                Shelf { title: T.t("История поиска"); block: "search-history"; items: App.search-history; size: 186px; arrows: false; }
+                Shelf {
+                    view-offset: -flick.content-y - content.y;
+                    view-height: flick.height;
+                    title: T.t("История поиска"); block: "search-history"; items: App.search-history;
+                    size: 186px; arrows: false;
+                }
             }
 
             // Результаты по запросу
@@ -212,9 +243,24 @@ export component SearchPage inherits Rectangle {
                         like => { App.like-result(i); }
                     }
                 }
-                Shelf { title: T.t("Исполнители"); block: "sr-artists"; items: App.sr-artists; size: 186px; arrows: false; }
-                Shelf { title: T.t("Альбомы"); block: "sr-albums"; items: App.sr-albums; size: 186px; arrows: false; }
-                Shelf { title: T.t("Плейлисты"); block: "sr-playlists"; items: App.sr-playlists; size: 186px; arrows: false; }
+                Shelf {
+                    view-offset: -flick.content-y - content.y;
+                    view-height: flick.height;
+                    title: T.t("Исполнители"); block: "sr-artists"; items: App.sr-artists;
+                    size: 186px; arrows: false;
+                }
+                Shelf {
+                    view-offset: -flick.content-y - content.y;
+                    view-height: flick.height;
+                    title: T.t("Альбомы"); block: "sr-albums"; items: App.sr-albums;
+                    size: 186px; arrows: false;
+                }
+                Shelf {
+                    view-offset: -flick.content-y - content.y;
+                    view-height: flick.height;
+                    title: T.t("Плейлисты"); block: "sr-playlists"; items: App.sr-playlists;
+                    size: 186px; arrows: false;
+                }
             }
         }
     }

@@ -12,6 +12,55 @@ pub(super) fn item(c: &Card) -> CardItem {
     }
 }
 
+pub(super) struct Shelf {
+    pub(super) cards: Rc<[Card]>,
+    pub(super) rows: ModelRc<CardItem>,
+    view: Rc<crate::images::ImageWindow>,
+    size: f32,
+}
+
+impl Shelf {
+    pub(super) fn new(cards: &[Card], size: f32) -> Rc<Self> {
+        let rows = ModelRc::from(Rc::new(VecModel::from(
+            cards.iter().map(item).collect::<Vec<_>>(),
+        )));
+        Rc::new(Self {
+            cards: cards.into(),
+            rows,
+            view: Rc::default(),
+            size,
+        })
+    }
+}
+
+impl Ctx {
+    pub(super) fn visible_shelf(&self, block: &str, first: i32, last: i32) {
+        let Some(shelf) = self.st.borrow().cards.get(block).cloned() else {
+            return;
+        };
+        let full = self.size_for(shelf.size);
+        let small = self.size_for(shelf.size * 0.6);
+        let stacked = block == "search-mixes";
+        self.set_artwork_range(
+            &shelf.view,
+            shelf.rows.clone(),
+            (first, last),
+            |index| {
+                let covers = &shelf.cards[index].covers;
+                std::array::from_fn(|i| {
+                    if i > 0 && !stacked {
+                        return None;
+                    }
+                    let uri = covers.get(i).filter(|s| !s.is_empty())?;
+                    let px = if i == 0 { full } else { small };
+                    Some((crate::api::pic(uri, px), px))
+                })
+            },
+            |item| [&mut item.cover, &mut item.cover2, &mut item.cover3],
+        );
+    }
+}
+
 pub(super) struct Tiles {
     block: &'static str,
     cards: Rc<[Card]>,

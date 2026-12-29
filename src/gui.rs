@@ -171,7 +171,7 @@ struct State {
     wave_rooms: Vec<crate::api::WaveRoom>,
     wave_room_request: Option<multivibe::RoomJob>,
     toast_timer: Option<Timer>,
-    cards: HashMap<String, Vec<Card>>,
+    cards: HashMap<String, Rc<card_tiles::Shelf>>,
     search_shown: Option<Arc<Data>>,
     search_suggestions_shown: Option<Arc<Data>>,
     results_key: Option<String>,
@@ -3593,16 +3593,18 @@ impl Ctx {
 
     // ---------- карточки ----------
 
-    fn card_model(self: &Rc<Self>, block: &str, cards: &[Card], css: f32) -> ModelRc<CardItem> {
-        let items: Vec<CardItem> = cards.iter().map(card_tiles::item).collect();
-        let model = Rc::new(VecModel::from(items));
-        for (i, c) in cards.iter().enumerate() {
-            self.load_cover(&model, i, c.covers.first().map(|s| s.as_str()), css, |r, img| r.cover = img);
-            self.load_cover(&model, i, c.covers.get(1).map(|s| s.as_str()), css * 0.6, |r, img| r.cover2 = img);
-            self.load_cover(&model, i, c.covers.get(2).map(|s| s.as_str()), css * 0.6, |r, img| r.cover3 = img);
+    fn card_model(&self, block: &str, cards: &[Card], css: f32) -> ModelRc<CardItem> {
+        let shelf = card_tiles::Shelf::new(cards, css);
+        let rows = shelf.rows.clone();
+        let old = self.st.borrow_mut().cards.insert(block.to_owned(), shelf);
+        if old.is_some() {
+            drop(old);
+            self.images.prune();
         }
-        self.st.borrow_mut().cards.insert(block.to_string(), cards.to_vec());
-        ModelRc::from(model)
+        if block == "ar-release" {
+            self.visible_shelf(block, 0, 1);
+        }
+        rows
     }
 
     fn track_model(self: &Rc<Self>, tracks: &[Track]) -> ModelRc<TrackItem> {
@@ -3650,7 +3652,7 @@ impl Ctx {
             let st = self.st.borrow();
             match block {
                 "grid" | "my-artists" => st.tiles.as_ref().and_then(|v| v.get(block, i)),
-                _ => st.cards.get(block).and_then(|c| c.get(i)),
+                _ => st.cards.get(block).and_then(|shelf| shelf.cards.get(i)),
             }.cloned()
         };
         if let Some(c) = card {
@@ -3780,10 +3782,7 @@ impl Ctx {
                 st.cards.remove(block);
             }
         }
-        self.images.release_models(&[
-            app.get_sr_tracks().as_any(), app.get_sr_artists().as_any(),
-            app.get_sr_albums().as_any(), app.get_sr_playlists().as_any(),
-        ]);
+        self.images.release_models(&[app.get_sr_tracks().as_any()]);
         app.set_sr_tracks(ModelRc::default());
         app.set_sr_artists(ModelRc::default());
         app.set_sr_albums(ModelRc::default());
@@ -5350,14 +5349,17 @@ fn register_extra(app: &App) {
             let cards = match block.as_str() {
                 "playlists" | "albums" | "ar-studio" | "ar-albums" | "ar-compilations" | "ar-similar" => None,
                 _ => {
-                    let Some(cards) = c.st.borrow().cards.get(block.as_str()).cloned() else { return };
-                    Some(cards.into())
+                    let Some(shelf) = c.st.borrow().cards.get(block.as_str()).cloned() else {
+                        return;
+                    };
+                    Some(shelf.cards.clone())
                 }
             };
             c.st.borrow_mut().grids.insert(key.clone(), GridPage { title: title.to_string(), cards });
             c.navigate(Page::Grid, Some(key), true);
         })
     });
+    app.on_visible_shelf(|block, first, last| with_ctx(|c| c.visible_shelf(&block, first, last)));
     app.on_visible_cards(|block, first, last| with_ctx(|c| c.visible_cards(&block, first, last)));
     app.on_select_grid_tab(|i| {
         with_ctx(|c| {

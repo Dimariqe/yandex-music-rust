@@ -1932,6 +1932,177 @@ fn artists_reuse_the_monthly_top_without_loading_the_album_tab() {
     assert!(app.get_albums().row_data(0).unwrap().cover.size().width > 0);
 }
 
+fn shelf_cards(name: &str, covers: usize) -> Vec<Card> {
+    (0..54)
+        .map(|id| Card {
+            title: format!("{name}-{id}"),
+            target: format!("album:{name}-{id}"),
+            subtitle: String::new(),
+            year: String::new(),
+            likes: None,
+            covers: (0..covers)
+                .map(|s| format!("avatars.mds.yandex.net/test/b{name}/card{id}/a{s}/%%"))
+                .collect(),
+            round: false,
+            explicit: false,
+        })
+        .collect()
+}
+
+fn paint_shelves(ctx: &Ctx, ui: &AppWindow) {
+    for _ in 0..6 {
+        view_time(60);
+        ui.window().dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(737., 470.),
+        });
+    }
+    ctx.images.paint_pending();
+    view_time(60);
+}
+
+#[test]
+fn artist_shelves_load_the_viewport_and_open_absolute_indices_after_scrolling() {
+    let (ctx, ui, net, _) = test_view(Api::local("127.0.0.1:1".parse().unwrap()));
+    let app = ui.global::<App>();
+    let artist = |block: &str| {
+        Data::Artist(crate::api::ArtistFull {
+            id: "42".into(),
+            name: "Тест".into(),
+            studio: shelf_cards(block, 1),
+            albums: shelf_cards("albums", 1),
+            compilations: shelf_cards("comp", 1),
+            playlists: shelf_cards("pls", 1),
+            similar: shelf_cards("sim", 1),
+            ..Default::default()
+        })
+    };
+    net.seed("artist:42", Some(Ok(artist("studio"))));
+    app.set_motion(true);
+    app.set_macos(false);
+    app.set_windows(true);
+    ui.window().set_size(slint::LogicalSize::new(1170., 756.));
+    ctx.navigate(Page::Artist, Some("artist:42".into()), true);
+    ui.show().unwrap();
+    let paint = || paint_shelves(&ctx, &ui);
+    let visible = |m: ModelRc<CardItem>, i| m.row_data(i).unwrap().cover.size().width > 0;
+    paint();
+    assert!(visible(app.get_ar_studio(), 0));
+    assert!(!visible(app.get_ar_studio(), 16));
+    assert!(!visible(app.get_ar_similar(), 0));
+    let scroll = |delta_y| {
+        let position = slint::LogicalPosition::new(654., 460.);
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position,
+            delta_x: 0.,
+            delta_y,
+        });
+        view_time(530);
+        paint();
+    };
+    scroll(-2300.);
+    assert!(!visible(app.get_ar_studio(), 0));
+    assert!(visible(app.get_ar_similar(), 0));
+    scroll(2350.);
+    let click = |x, y| {
+        let position = slint::LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        view_time(44);
+        ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        paint();
+    };
+    click(1108., 365.);
+    assert!(!visible(app.get_ar_studio(), 0));
+    net.seed("artist:42", Some(Ok(artist("reloaded"))));
+    ctx.refresh_artist();
+    paint();
+    assert_eq!(app.get_ar_studio().row_data(0).unwrap().title, "reloaded-0");
+    assert!(visible(app.get_ar_studio(), 0));
+    for _ in 0..4 {
+        click(1108., 365.);
+    }
+    assert!(visible(app.get_ar_studio(), 16));
+    assert!(!visible(app.get_ar_studio(), 0));
+    net.seed("album:reloaded-16", None);
+    click(360., 467.);
+    assert_eq!(ctx.here(), (Page::List, Some("album:reloaded-16".into())));
+    ui.hide().unwrap();
+}
+
+#[test]
+fn search_shelves_release_hidden_tabs_and_restore_all_three_layers_and_the_full_grid() {
+    let (ctx, ui, net, _) = test_view(Api::local("127.0.0.1:1".parse().unwrap()));
+    let app = ui.global::<App>();
+    net.seed(
+        "search-landing",
+        Some(Ok(Data::SearchLanding(crate::api::SearchLanding {
+            mixes: shelf_cards("mix", 3),
+            missed: shelf_cards("missed", 1),
+            new_playlists: shelf_cards("newpl", 1),
+            history: shelf_cards("old", 1),
+            ..Default::default()
+        }))),
+    );
+    app.set_motion(false);
+    ui.window().set_size(slint::LogicalSize::new(1170., 756.));
+    ctx.refresh_search();
+    ui.show().unwrap();
+    let layers = |i| {
+        let row = app.get_search_mixes().row_data(i).unwrap();
+        [row.cover, row.cover2, row.cover3].map(|image| image.size().width > 0)
+    };
+    let paint = || paint_shelves(&ctx, &ui);
+    paint();
+    assert_eq!(layers(0), [true; 3]);
+    assert_eq!(layers(8), [false; 3]);
+    assert_eq!(
+        app.get_search_history()
+            .row_data(0)
+            .unwrap()
+            .cover
+            .size()
+            .width,
+        0
+    );
+    app.set_search_tab(1);
+    paint();
+    assert_eq!(layers(0), [false; 3]);
+    assert!(
+        app.get_search_history()
+            .row_data(0)
+            .unwrap()
+            .cover
+            .size()
+            .width
+            > 0
+    );
+    app.set_searching(true);
+    paint();
+    assert_eq!(
+        app.get_search_history()
+            .row_data(0)
+            .unwrap()
+            .cover
+            .size()
+            .width,
+        0
+    );
+    app.set_search_tab(0);
+    app.set_searching(false);
+    ui.window().set_size(slint::LogicalSize::new(1780., 956.));
+    paint();
+    assert_eq!(layers(0), [true; 3]);
+    assert_eq!(layers(8), [true; 3]);
+    app.invoke_open_grid("search-mixes".into(), "Подборки музыки".into());
+    assert_eq!(app.get_grid_cards().row_count(), 54);
+    assert_eq!(app.get_grid_cards().row_data(53).unwrap().title, "mix-53");
+    ui.hide().unwrap();
+}
+
 #[test]
 fn search_chart_previews_eight_rows_but_continues_through_the_entire_list() {
     use crate::api::{ChartTrack, SearchLanding};
