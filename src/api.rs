@@ -1834,8 +1834,13 @@ impl Api {
     }
 
     /// Настройки аккаунта: `aiContentReductionEnabled` и прочее.
-    pub fn account_settings(&self) -> Res<Value> {
-        self.get("/account/settings", &[])
+    async fn get_result(&self, path: &str, limit: usize) -> Res<Value> {
+        let (status, text) = Load::get_text(self.req(Method::GET, path), limit).await?;
+        Self::parse_result(status, &text)
+    }
+
+    pub fn account_settings(&self, load: &Load) -> Res<Value> {
+        load.wait(self.get_result("/account/settings", 2 << 20))
     }
 
     pub fn set_account_setting(&self, key: &str, value: &str) -> Res<()> {
@@ -1934,10 +1939,13 @@ impl Api {
     }
 
     /// Имя для показа и ссылка на аватар 100×100.
-    pub fn about(&self) -> Res<(String, Option<String>)> {
-        let v = self.get("/account/about", &[])?;
-        let name = s(v.get("publicName")).filter(|n| !n.is_empty()).unwrap_or_else(|| str_of(&v, "login"));
-        let avatar = s(v.get("avatarId")).map(|id| format!("https://avatars.yandex.net/get-yapic/{id}/islands-retina-50"));
+    pub fn about(&self, load: &Load) -> Res<(String, Option<String>)> {
+        let v = load.wait(self.get_result("/account/about", 2 << 20))?;
+        let name = s(v.get("publicName"))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| str_of(&v, "login"));
+        let avatar = s(v.get("avatarId"))
+            .map(|id| format!("https://avatars.yandex.net/get-yapic/{id}/islands-retina-50"));
         Ok((name, avatar))
     }
 
@@ -2262,22 +2270,69 @@ impl Api {
 
     /// Понравившиеся исполнители, как на странице «Исполнители» коллекции.
     pub fn liked_artists(&self, uid: &str, load: &Load) -> Res<Vec<Artist>> {
+        load.wait(self.artist_pages(uid, parse_artist))
+    }
+
+    async fn artist_pages<T>(&self, uid: &str, parse: fn(&Value) -> Option<T>) -> Res<Vec<T>> {
         let mut out = Vec::new();
-        for page in 0..10 {
-            let v = self.landing_data(&format!("/users/{uid}/likes/artists/page?page={page}&pageSize=100"), load)?;
-            let batch: Vec<Artist> = v.get("artists").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(parse_artist).collect()).unwrap_or_default();
-            let n = batch.len();
-            out.extend(batch);
-            if n < 100 {
+        let mut seen = std::collections::HashSet::new();
+        for page in 0..100 {
+            let path = format!("/users/{uid}/likes/artists/page?page={page}&pageSize=100");
+            let request = self.desktop_req(Method::GET, &path);
+            let v = Self::parse_raw(Load::get_text(request, 16 << 20).await?)?;
+            let Some(rows) = v.get("artists").and_then(Value::as_array) else {
+                break;
+            };
+            let before = seen.len();
+            for row in rows {
+                if let Some(id) = s(row.get("id")) {
+                    if seen.insert(id) {
+                        out.extend(parse(row));
+                    }
+                }
+            }
+            if rows.len() < 100
+                || seen.len() == before
+                || v.pointer("/pager/total")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|total| total > 0 && seen.len() as u64 >= total)
+            {
                 break;
             }
         }
         Ok(out)
     }
 
+    pub fn entity_likes(
+        &self,
+        uid: &str,
+        load: &Load,
+        apply: impl Fn(&'static str, Res<Vec<String>>),
+    ) -> Res<()> {
+        use futures_lite::future::zip;
+        let artists = async {
+            apply(
+                "artists",
+                self.artist_pages(uid, |row| s(row.get("id"))).await,
+            );
+        };
+        let albums = async {
+            apply("albums", self.liked_album_ids(uid).await);
+        };
+        let playlists = async {
+            apply("playlists", self.liked_playlist_keys(uid).await);
+        };
+        load.wait(async {
+            zip(artists, zip(albums, playlists)).await;
+            Ok(())
+        })
+    }
+
     /// Понравившиеся плейлисты как цели: playlist:UID:KIND.
-    pub fn liked_playlist_keys(&self, uid: &str) -> Res<Vec<String>> {
-        let v = self.get(&format!("/users/{uid}/likes/playlists"), &[])?;
+    async fn liked_playlist_keys(&self, uid: &str) -> Res<Vec<String>> {
+        let v = self
+            .get_result(&format!("/users/{uid}/likes/playlists"), 32 << 20)
+            .await?;
         Ok(v.as_array()
             .map(|a| {
                 a.iter()
@@ -2290,14 +2345,25 @@ impl Api {
             .unwrap_or_default())
     }
 
-    pub fn liked_album_ids(&self, uid: &str) -> Res<Vec<String>> {
-        let v = self.get(&format!("/users/{uid}/likes/albums"), &[])?;
-        Ok(v.as_array().map(|a| a.iter().filter_map(|x| s(x.get("id"))).collect()).unwrap_or_default())
+    async fn liked_album_ids(&self, uid: &str) -> Res<Vec<String>> {
+        let v = self
+            .get_result(&format!("/users/{uid}/likes/albums"), 32 << 20)
+            .await?;
+        Ok(v.as_array()
+            .map(|a| a.iter().filter_map(|x| s(x.get("id"))).collect())
+            .unwrap_or_default())
     }
 
-    pub fn wheel(&self) -> Res<Vec<WheelItem>> {
-        let v = self.post_raw("/wheel/new", &json!({}))?;
-        Ok(v.get("items").and_then(Value::as_array).into_iter().flatten().filter_map(parse_wheel_item).collect())
+    pub fn wheel(&self, load: &Load) -> Res<Vec<WheelItem>> {
+        let v = Self::parse_raw(
+            load.post_json(self.desktop_req(Method::POST, "/wheel/new"), &json!({}))?,
+        )?;
+        Ok(v.get("items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(parse_wheel_item)
+            .collect())
     }
 
     pub fn wave_cutout(&self, track: &Track, load: &Load) -> Res<Option<String>> {
@@ -2334,9 +2400,12 @@ impl Api {
         parse_wave_filters(&self.send_raw(request)?, seeds)
     }
 
-    pub fn pins(&self) -> Res<Vec<Pin>> {
-        let v = self.get("/pins", &[])?;
-        Ok(v.get("pins").and_then(|p| p.as_array()).map(|a| a.iter().filter_map(parse_pin).collect()).unwrap_or_default())
+    pub fn pins(&self, load: &Load) -> Res<Vec<Pin>> {
+        let v = load.wait(self.get_result("/pins", 8 << 20))?;
+        Ok(v.get("pins")
+            .and_then(|p| p.as_array())
+            .map(|a| a.iter().filter_map(parse_pin).collect())
+            .unwrap_or_default())
     }
 
     fn track_page(&self, ids: &[String], enabled: bool) -> Res<Vec<Track>> {
@@ -2954,6 +3023,65 @@ let mp3 = || arr.iter().filter(|x| x.get("codec").and_then(|c| c.as_str()) == So
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn favorite_artist_pages_count_raw_rows_and_stop_on_a_repeated_page() {
+        let server = crate::test_server::Server::new();
+        let api = server.api();
+        let reader = std::thread::spawn(move || api.liked_artists("42", &Load::default()).unwrap());
+        for page in 0..3 {
+            let request = server.request();
+            assert!(request.path.contains(&format!("page={page}&pageSize=100")));
+            let start = page.min(1) * 100;
+            let mut data = (start..start + 100)
+                .map(|id| json!({"id":id,"name":"A"}))
+                .collect::<Vec<_>>();
+            if page == 0 {
+                data[3] = Value::Null;
+            }
+            request.respond(200, &json!({"result":{"artists":data}}).to_string());
+        }
+        let artists = reader.join().unwrap();
+        assert_eq!(artists.len(), 199);
+        assert_eq!(artists.last().unwrap().id, "199");
+        server.assert_idle();
+    }
+
+    #[test]
+    fn favorite_playlists_and_albums_do_not_wait_for_artists() {
+        let server = crate::test_server::Server::new();
+        let api = server.api();
+        let (send, recv) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            api.entity_likes("42", &Load::default(), |kind, values| {
+                send.send((kind, values.unwrap())).unwrap();
+            })
+        });
+        let mut delayed = None;
+        for r in (0..3).map(|_| server.request()).collect::<Vec<_>>() {
+            if r.path.contains("/artists/") {
+                delayed = Some(r);
+            } else if r.path.contains("/playlists") {
+                r.respond(
+                    200,
+                    r#"{"result":[{"playlist":{"owner":{"uid":17},"kind":"3"}}]}"#,
+                );
+            } else {
+                r.respond(200, r#"{"result":[{"id":"456"}]}"#);
+            }
+        }
+        let next = || recv.recv_timeout(Duration::from_secs(8)).unwrap();
+        let mut pairs = [next(), next()];
+        pairs.sort();
+        assert_eq!(pairs[0], ("albums", vec!["456".into()]));
+        assert_eq!(pairs[1], ("playlists", vec!["playlist:17:3".into()]));
+        delayed
+            .unwrap()
+            .respond(200, r#"{"result":{"artists":[{"id":84}]}}"#);
+        assert_eq!(next(), ("artists", vec!["84".into()]));
+        thread.join().unwrap().unwrap();
+        server.assert_idle();
+    }
 
     #[test]
     fn lrc() {

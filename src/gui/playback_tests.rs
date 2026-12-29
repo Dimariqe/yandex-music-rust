@@ -2188,6 +2188,54 @@ fn stale_lyrics_close_the_connection_then_fall_back_to_plain_text_and_retry() {
 }
 
 #[test]
+fn logout_drops_every_pending_profile_read_and_stops_wheel_retry() {
+    let server = crate::test_server::Server::new();
+    let (ctx, ui, net, commands) = test_view(server.api());
+    ui.global::<App>().set_page(Page::Settings);
+    ctx.load_account(net.clone());
+    let pending: Vec<_> = (0..7).map(|_| server.request()).collect();
+    for path in [
+        "/account/settings",
+        "/account/about",
+        "/likes/albums",
+        "/likes/artists",
+        "/likes/playlists",
+        "/pins",
+        "/wheel/new",
+    ] {
+        assert!(pending.iter().any(|r| r.path.contains(path)));
+    }
+    assert!(net.peek("collection").is_none());
+    ctx.end_session();
+    assert!(matches!(commands().as_slice(), [Cmd::Logout]));
+    for request in pending {
+        request.expect_closed();
+    }
+    assert!(ctx.st.borrow().entity_changes.is_empty());
+    server.assert_idle();
+}
+
+#[test]
+fn pending_likes_are_merged_only_into_their_own_section() {
+    let (ctx, _ui, _, _) = test_view(Api::new(""));
+    let mut st = ctx.st.borrow_mut();
+    st.entity_changes.insert(
+        "artists",
+        HashMap::from([("17".into(), false), ("22".into(), true)]),
+    );
+    st.entity_changes
+        .insert("albums", HashMap::from([("4".into(), true)]));
+    st.liked_albums.insert("4".into());
+    st.finish_entity_likes("artists", Some(["17".into(), "18".into()].into()));
+    assert_eq!(st.liked_artists, ["18".into(), "22".into()].into());
+    assert!(!st.entity_changes.contains_key("artists"));
+    assert!(st.entity_changes.contains_key("albums"));
+    st.finish_entity_likes("albums", None);
+    assert!(st.liked_albums.contains("4"));
+    assert!(st.entity_changes.is_empty());
+}
+
+#[test]
 fn end_session_releases_views_and_rejects_late_results_from_the_previous_player() {
     let (ctx, ui, net, commands) = test_view(Api::local("127.0.0.1:1".parse().unwrap()));
     let app = ui.global::<App>();

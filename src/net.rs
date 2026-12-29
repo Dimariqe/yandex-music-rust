@@ -41,6 +41,7 @@ struct Slot {
     data: Option<Result<Arc<Data>, String>>,
     loading: bool,
     refresh_again: bool,
+    idle: bool,
     at: Instant,
 }
 
@@ -372,10 +373,18 @@ impl Net {
 
     #[cfg(test)]
     pub(crate) fn seed(&self, key: &str, data: Option<Result<Data, String>>) {
-        self.store.lock().unwrap().insert(Self::cache_key(key).into_owned(), Slot {
-            request: None, lyrics_track: None, loading: data.is_none(), data: data.map(|v| v.map(Arc::new)),
-            refresh_again: false, at: Instant::now(),
-        });
+        self.store.lock().unwrap().insert(
+            Self::cache_key(key).into_owned(),
+            Slot {
+                request: None,
+                lyrics_track: None,
+                loading: data.is_none(),
+                data: data.map(|v| v.map(Arc::new)),
+                refresh_again: false,
+                idle: false,
+                at: Instant::now(),
+            },
+        );
     }
 
     pub fn same_session(&self, other: &Self) -> bool {
@@ -425,6 +434,12 @@ impl Net {
         .then(|| Arc::new(Load::default()))
     }
 
+    pub fn leave_collection(&self) {
+        if let Some(slot) = self.store.lock().unwrap().get_mut("collection") {
+            slot.idle = true;
+        }
+    }
+
     pub fn invalidate_idle(&self, key: &str) {
         let cache_key = Self::cache_key(key);
         let mut store = self.store.lock().unwrap();
@@ -458,15 +473,25 @@ impl Net {
         let mut st = self.store.lock().unwrap();
         let cache_key = Self::cache_key(key);
         if let Some(s) = st.get_mut(cache_key.as_ref()) {
+            s.idle = false;
             if s.loading || !matches!(s.data, Some(Err(_))) || s.at.elapsed().as_secs() < 15 {
                 if !matches!(s.data, Some(Err(_))) { s.at = Instant::now(); }
                 return s.data.clone();
             }
         }
         let request = Self::request(key);
-        st.insert(cache_key.to_string(), Slot {
-            request: request.clone(), lyrics_track: track.cloned(), data: None, loading: true, refresh_again: false, at: Instant::now(),
-        });
+        st.insert(
+            cache_key.to_string(),
+            Slot {
+                request: request.clone(),
+                lyrics_track: track.cloned(),
+                data: None,
+                loading: true,
+                refresh_again: false,
+                idle: false,
+                at: Instant::now(),
+            },
+        );
         drop(st);
         self.load(key, cache_key.into_owned(), track.cloned(), request);
         None
@@ -484,6 +509,12 @@ impl Net {
     pub fn refresh(&self, key: &str) {
         let mut st = self.store.lock().unwrap();
         let cache_key = Self::cache_key(key);
+        if st.get(cache_key.as_ref()).is_some_and(|s| s.idle) {
+            if let Some(request) = st.remove(cache_key.as_ref()).and_then(|s| s.request) {
+                request.cancel();
+            }
+            return;
+        }
         let request = Self::request(key);
         let track = match st.get_mut(cache_key.as_ref()) {
             Some(s) if s.loading => { s.refresh_again = true; return; }
@@ -581,6 +612,35 @@ impl Net {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_collection_reuses_unchanged_results_and_drops_invalidated_reads() {
+        let server = crate::test_server::Server::new();
+        let net = Net::new(server.api(), "42".into(), Arc::new(|| {}));
+        net.seed(
+            "collection",
+            Some(Ok(Data::Collection(Collection::default()))),
+        );
+        net.leave_collection();
+        assert!(matches!(net.get("collection"), Some(Ok(_))));
+        net.refresh("collection");
+        let inflight = server.request();
+        assert!(inflight.path.contains("playlist-with-likes"));
+        net.leave_collection();
+        net.refresh("collection");
+        inflight.expect_closed();
+        for _ in 0..15 {
+            net.refresh("collection");
+        }
+        assert!(net.peek("collection").is_none());
+        server.assert_idle();
+        assert!(net.get("collection").is_none());
+        let next = server.request();
+        assert!(next.path.contains("playlist-with-likes"));
+        net.end_session();
+        next.expect_closed();
+        server.assert_idle();
+    }
 
     #[test]
     fn slow_collection_art_does_not_hide_results_and_arrives_later() {
@@ -719,9 +779,18 @@ mod tests {
         assert!(net.same_session(&net.clone()));
         assert!(!net.same_session(&Net::new(api, "1".into(), Arc::new(|| {}))));
         let key = Net::cache_key("album:42").into_owned();
-        net.store.lock().unwrap().insert(key, Slot {
-            request:None, lyrics_track:None, data:Some(Err("offline".into())), loading:false, refresh_again:false, at:Instant::now(),
-        });
+        net.store.lock().unwrap().insert(
+            key,
+            Slot {
+                request: None,
+                lyrics_track: None,
+                data: Some(Err("offline".into())),
+                loading: false,
+                refresh_again: false,
+                idle: false,
+                at: Instant::now(),
+            },
+        );
         assert!(matches!(net.get("album:42"), Some(Err(_))));
         net.retry_failed("album:42");
         assert!(net.peek("album:42").is_none());
@@ -805,9 +874,18 @@ mod tests {
                 tracks:vec![crate::api::parse_track(&serde_json::json!({"id":1,"title":"A"})).unwrap()].into(),
                 album:None, playlist:None, artist:None,
             });
-            store.insert(key.to_string(), Slot {
-                request:None, lyrics_track:None, data:Some(Ok(Arc::new(item))), loading:key == "loading", refresh_again:false, at:Instant::now(),
-            });
+            store.insert(
+                key.to_string(),
+                Slot {
+                    request: None,
+                    lyrics_track: None,
+                    data: Some(Ok(Arc::new(item))),
+                    loading: key == "loading",
+                    refresh_again: false,
+                    idle: false,
+                    at: Instant::now(),
+                },
+            );
         }
         trim_store(&mut store, "new", 1);
         assert!(store.contains_key("loading") && store.contains_key("new") && !store.contains_key("old"));

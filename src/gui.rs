@@ -50,6 +50,23 @@ fn show_playback_rules(app: &App<'_>, rules: &crate::playback_rules::PlaybackRul
 }
 
 impl State {
+    fn finish_entity_likes(
+        &mut self,
+        kind: &'static str,
+        values: Option<std::collections::HashSet<String>>,
+    ) {
+        let changes = self.entity_changes.remove(kind).unwrap_or_default();
+        let Some(values) = values else { return };
+        match kind {
+            "artists" => self.liked_artists = values,
+            "albums" => self.liked_albums = values,
+            _ => self.liked_playlists = values,
+        }
+        for (key, liked) in changes {
+            self.mark_entity(kind, key, liked);
+        }
+    }
+
     fn mark_entity(&mut self, kind: &str, key: String, liked: bool) {
         let set = match kind {
             "artists" => &mut self.liked_artists,
@@ -107,8 +124,17 @@ impl WaveRequest {
     }
 }
 
+#[derive(Default)]
+struct AccountReads {
+    likes: crate::stream::Pending,
+    profile: crate::stream::Pending,
+    settings: crate::stream::Pending,
+    wheel: crate::stream::Pending,
+}
+
 struct State {
     cfg: Config,
+    account_reads: AccountReads,
     dark: bool,
     uid: String,
     /// Пока пользователь ничего не включил, плеер показывается пустым — как в официальном приложении.
@@ -175,7 +201,7 @@ struct State {
     likes_revision: u64,
     library_revision: u64,
     pending_entities: std::collections::HashSet<String>,
-    entity_changes: HashMap<(String, String), bool>,
+    entity_changes: HashMap<&'static str, HashMap<String, bool>>,
     blob_src: Option<SharedPixelBuffer<Rgba8Pixel>>,
     blob_requested: Option<Instant>,
     vibe_key: Option<(bool, Option<[u8; 3]>)>,
@@ -672,58 +698,100 @@ impl Ctx {
         let token = self.st.borrow().cfg.token.clone().unwrap_or_default();
         let notify = notifier();
         let net = Net::new(Api::new(&token), uid.to_string(), notify);
-        self.st.borrow_mut().net = Some(net.clone());
-        self.st.borrow_mut().uid = uid.to_string();
-        net.get("collection");
+        self.load_account(net);
+    }
 
-        let weak = self.ui.clone();
-        let api = net.api.clone();
-        let uid = uid.to_string();
+    fn load_account(self: &Rc<Self>, net: Net) {
+        {
+            let mut st = self.st.borrow_mut();
+            st.net = Some(net.clone());
+            st.uid = net.uid.clone();
+        }
+        let page = self.ui().global::<App>().get_page();
+        match page {
+            Page::Artists => self.refresh_my_artists(),
+            Page::Grid => self.refresh_grid(),
+            Page::Wave | Page::Settings => {}
+            _ => self.refresh(),
+        }
+
+        let (likes, profile, prefs, wheel) = {
+            let mut st = self.st.borrow_mut();
+            st.entity_changes = ["artists", "albums", "playlists"]
+                .into_iter()
+                .map(|kind| (kind, HashMap::new()))
+                .collect();
+            let reads = &mut st.account_reads;
+            (
+                reads.likes.begin(),
+                reads.profile.begin(),
+                reads.settings.begin(),
+                reads.wheel.begin(),
+            )
+        };
         let library = net.clone();
         crate::net::background(move || {
-            let artists = library.api.liked_artists(&library.uid, &crate::stream::Load::default());
-            let albums = library.api.liked_album_ids(&library.uid);
-            let playlists = library.api.liked_playlist_keys(&library.uid);
-            let _ = slint::invoke_from_event_loop(move || with_ctx(|c| {
-                if !c.current_session(&library) { return; }
-                let mut st = c.st.borrow_mut();
-                if let Ok(artists) = artists { st.liked_artists = artists.into_iter().map(|a| a.id).collect(); }
-                if let Ok(ids) = albums { st.liked_albums = ids.into_iter().collect(); }
-                if let Ok(keys) = playlists { st.liked_playlists = keys.into_iter().collect(); }
-                for ((kind, key), liked) in std::mem::take(&mut st.entity_changes) {
-                    st.mark_entity(&kind, key, liked);
-                }
-                drop(st);
-                c.sync_entity_likes();
-            }));
+            let _ = library
+                .api
+                .entity_likes(&library.uid, &likes, |kind, values| {
+                    let library = library.clone();
+                    let values = values.ok().map(|items| items.into_iter().collect());
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_ctx(|c| {
+                            if !c.current_session(&library) {
+                                return;
+                            }
+                            c.st.borrow_mut().finish_entity_likes(kind, values);
+                            c.sync_entity_likes();
+                        })
+                    });
+                });
         });
-        let wheel_net=net.clone();
-        crate::net::interactive(move||{
-            let mut result=wheel_net.api.wheel();
-            if result.is_err(){
-                std::thread::sleep(Duration::from_millis(650));
-                result=wheel_net.api.wheel();
-            }
-            let _=slint::invoke_from_event_loop(move||with_ctx(|c|{
-                if !c.current_session(&wheel_net){return;}
-                match result{
-                    Ok(items)=>c.set_wheel(items),
-                    Err(e)=>log(format!("wheel: {e}")),
+        let wheel_net = net.clone();
+        crate::net::interactive(move || {
+            let mut result = wheel_net.api.wheel(&wheel);
+            if result.is_err() {
+                if wheel
+                    .wait(async {
+                        tokio::time::sleep(Duration::from_millis(650)).await;
+                        Ok(())
+                    })
+                    .is_err()
+                {
+                    return;
                 }
-            }));
+                result = wheel_net.api.wheel(&wheel);
+            }
+            if wheel.cancelled() {
+                return;
+            }
+            let _ = slint::invoke_from_event_loop(move || {
+                with_ctx(|c| {
+                    if !c.current_session(&wheel_net) {
+                        return;
+                    }
+                    match result {
+                        Ok(items) => c.set_wheel(items),
+                        Err(e) => log(format!("wheel: {e}")),
+                    }
+                })
+            });
         });
         self.reload_pins();
-        let revision=AI_REVISION.load(Ordering::Acquire);
+        let weak = self.ui.clone();
+        let profile_net = net.clone();
         crate::net::background(move || {
-            let about = api.about();
-            let settings = api.account_settings().ok();
-            let less_ai = settings.as_ref().and_then(|v| v.get("aiContentReductionEnabled")).and_then(|v| v.as_bool());
-            let collection_hue = settings.as_ref().and_then(|v| v.get("userCollectionHue")).and_then(|v| v.as_f64());
+            let about = profile_net.api.about(&profile);
+            if profile.cancelled() {
+                return;
+            }
             let _ = slint::invoke_from_event_loop(move || {
                 with_ctx(|c| {
                     let Some(ui) = weak.upgrade() else { return };
                     let app = ui.global::<App>();
-                    if !c.current_session(&net) { return; }
+                    if !c.current_session(&profile_net) {
+                        return;
+                    }
                     match about {
                         Ok((name, avatar)) => {
                             app.set_login(name.into());
@@ -731,7 +799,10 @@ impl Ctx {
                                 let w = weak.clone();
                                 let ctx = Rc::downgrade(c);
                                 c.images.get(&url, 100, move |img| {
-                                    if let Some(ui) = w.upgrade().filter(|_| ctx.upgrade().is_some_and(|c| c.current_session(&net))) {
+                                    if let Some(ui) = w.upgrade().filter(|_| {
+                                        ctx.upgrade()
+                                            .is_some_and(|c| c.current_session(&profile_net))
+                                    }) {
                                         ui.global::<App>().set_avatar(img.clone());
                                     }
                                 });
@@ -739,11 +810,37 @@ impl Ctx {
                         }
                         Err(e) => log(format!("профиль: {e}")),
                     }
-                    if let Some(on) = less_ai.filter(|_|AI_REVISION.load(Ordering::Acquire)==revision) {
+                });
+            });
+        });
+        let revision = AI_REVISION.load(Ordering::Acquire);
+        crate::net::background(move || {
+            let settings = net.api.account_settings(&prefs).ok();
+            if prefs.cancelled() {
+                return;
+            }
+            let less_ai = settings
+                .as_ref()
+                .and_then(|v| v.get("aiContentReductionEnabled"))
+                .and_then(|v| v.as_bool());
+            let collection_hue = settings
+                .as_ref()
+                .and_then(|v| v.get("userCollectionHue"))
+                .and_then(|v| v.as_f64());
+            let _ = slint::invoke_from_event_loop(move || {
+                with_ctx(|c| {
+                    if !c.current_session(&net) {
+                        return;
+                    }
+                    let ui = c.ui();
+                    let app = ui.global::<App>();
+                    if let Some(on) =
+                        less_ai.filter(|_| AI_REVISION.load(Ordering::Acquire) == revision)
+                    {
                         crate::api::LESS_AI.store(on, std::sync::atomic::Ordering::Relaxed);
                         app.set_less_ai(on);
                     }
-                    if app.get_macos() && !app.get_logged_out() && c.st.borrow().uid == uid {
+                    if app.get_macos() && !app.get_logged_out() && c.st.borrow().uid == net.uid {
                         let color = collection_hue
                             .filter(|&hue| hue != 0.0)
                             .map(|hue| from_hsl((hue + 280.0).rem_euclid(360.0) as f32, 80.0, 46.0))
@@ -808,6 +905,9 @@ impl Ctx {
         let from = app.get_page();
         let key = key.or_else(|| (page == Page::Search).then(|| app.get_search_text().to_string()));
         if let Some(net) = self.st.borrow().net.clone() {
+            if !matches!(page, Page::Collection | Page::Artists) {
+                net.leave_collection();
+            }
             if let Some(k) = key.as_deref().filter(|_| matches!(page, Page::List | Page::Artist)) { net.retry_failed(k); }
             match page {
                 Page::Collection => net.retry_failed("collection"),
@@ -2296,6 +2396,7 @@ fn context(
             library_revision: 0,
             pending_entities: Default::default(),
             entity_changes: HashMap::new(),
+            account_reads: Default::default(),
             blob_src: None,
             blob_requested: None,
             vibe_key: None,
@@ -3326,6 +3427,7 @@ impl Ctx {
             st.pending_entities.clear();
             st.playlist_edits = Default::default();
             st.entity_changes.clear();
+            st.account_reads = Default::default();
             st.wheel.clear();
             st.cards.clear();
             st.grids.clear();
@@ -4052,7 +4154,7 @@ impl Ctx {
                     let _lock=SERIAL.lock().unwrap();
                     if AI_REVISION.load(Ordering::Acquire)!=revision{return;}
                     if let Err(e)=net.api.set_account_setting("aiContentReductionEnabled",if on {"true"}else{"false"}){
-                        let actual=net.api.account_settings().ok().and_then(|v|v.get("aiContentReductionEnabled")?.as_bool()).unwrap_or(!on);
+                        let actual=net.api.account_settings(&crate::stream::Load::default()).ok().and_then(|v|v.get("aiContentReductionEnabled")?.as_bool()).unwrap_or(!on);
                         let _=slint::invoke_from_event_loop(move||with_ctx(|c|{
                             if revision!=AI_REVISION.load(Ordering::Acquire)||!c.current_session(&net){return;}
                             c.ui().global::<App>().set_less_ai(actual);
@@ -4279,25 +4381,48 @@ impl Ctx {
     }
 
     fn like_entity(&self, kind: &'static str, id: String, key: String, title: String, liked: bool) {
-        let Some(net) = self.st.borrow().net.clone() else { return };
+        let Some(net) = self.st.borrow().net.clone() else {
+            return;
+        };
         let request = format!("{kind}:{id}");
-        if !self.st.borrow_mut().pending_entities.insert(request.clone()) { return; }
+        if !self
+            .st
+            .borrow_mut()
+            .pending_entities
+            .insert(request.clone())
+        {
+            return;
+        }
         crate::net::background(move || {
             let result = net.api.like_entity(&net.uid, kind, &id, !liked);
-            let _ = slint::invoke_from_event_loop(move || with_ctx(|c| {
-                if !c.current_session(&net) { return; }
-                c.st.borrow_mut().pending_entities.remove(&request);
-                if let Err(e) = result { return c.toast(format!("Не удалось сохранить: {e}")); }
-                {
-                    let mut st = c.st.borrow_mut();
-                    st.entity_changes.insert((kind.to_owned(), key.clone()), liked);
-                    st.mark_entity(kind, key, liked);
-                }
-                c.sync_entity_likes();
-                net.refresh("collection");
-                if kind == "playlists" { net.refresh("playlists"); }
-                c.toast(if liked { format!("«{title}» в коллекции") } else { format!("«{title}» удалён из коллекции") });
-            }));
+            let _ = slint::invoke_from_event_loop(move || {
+                with_ctx(|c| {
+                    if !c.current_session(&net) {
+                        return;
+                    }
+                    c.st.borrow_mut().pending_entities.remove(&request);
+                    if let Err(e) = result {
+                        return c.toast(format!("Не удалось сохранить: {e}"));
+                    }
+                    {
+                        let mut st = c.st.borrow_mut();
+                        if let Some(changes) = st.entity_changes.get_mut(kind) {
+                            changes.insert(key.clone(), liked);
+                        }
+                        st.mark_entity(kind, key, liked);
+                    }
+                    c.sync_entity_likes();
+                    net.refresh("collection");
+                    if kind == "playlists" {
+                        net.refresh("playlists");
+                    }
+                    c.toast(if liked {
+                        format!("«{title}» в коллекции")
+                    } else {
+                        format!("«{title}» удалён из коллекции")
+                    });
+                })
+            });
         });
     }
 

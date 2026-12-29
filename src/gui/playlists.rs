@@ -7,6 +7,7 @@ pub(super) struct PlaylistEdits {
     creating: bool,
     pins: HashMap<String, PinEdit>,
     pub(super) pin_revision: u64,
+    pin_read: crate::stream::Pending,
     pub(super) deleting: HashSet<String>,
     fields: HashMap<(String, &'static str), FieldEdit>,
 }
@@ -306,13 +307,19 @@ impl Ctx {
         let Some(net) = self.st.borrow().net.clone() else {
             return;
         };
-        let revision = {
+        let (revision, load) = {
             let mut st = self.st.borrow_mut();
             st.playlist_edits.pin_revision += 1;
-            st.playlist_edits.pin_revision
+            (
+                st.playlist_edits.pin_revision,
+                st.playlist_edits.pin_read.begin(),
+            )
         };
         crate::net::background(move || {
-            let pins = net.api.pins();
+            let pins = net.api.pins(&load);
+            if load.cancelled() {
+                return;
+            }
             let _ = slint::invoke_from_event_loop(move || {
                 with_ctx(|c| {
                     if !c.current_session(&net)
