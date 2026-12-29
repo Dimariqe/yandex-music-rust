@@ -35,7 +35,7 @@ impl Intro {
 }
 
 use symphonia::core::{
-    audio::{Channels, SampleBuffer},
+    audio::{AudioBufferRef, Channels, SampleBuffer},
     errors::{Error, Result},
     formats::{FormatReader, SeekMode, SeekTo},
     io::{MediaSource, MediaSourceStream},
@@ -62,6 +62,39 @@ impl Frames {
             Self::Wide(audio) => &audio.samples,
         }
     }
+}
+
+fn repair_nonfinite(pcm: &mut [f32], channels: usize, rate: u32) -> bool {
+    let Some(start) = pcm.iter().position(|x| !x.is_finite()) else {
+        return true;
+    };
+    let limit = rate.div_ceil(1000) as usize;
+    for i in start..pcm.len() {
+        if pcm[i].is_finite() {
+            continue;
+        }
+        let mut count = 1;
+        while pcm
+            .get(i + count * channels)
+            .is_some_and(|s| !s.is_finite())
+        {
+            count += 1;
+            if count > limit {
+                return false;
+            }
+        }
+        let left = i.checked_sub(channels).map(|p| pcm[p]);
+        let right = pcm.get(i + count * channels).copied();
+        let Some(a) = left.or(right) else {
+            return false;
+        };
+        let b = right.unwrap_or(a);
+        for n in 0..count {
+            let t = (n + 1) as f64 / (count + 1) as f64;
+            pcm[i + n * channels] = ((1.0 - t) * f64::from(a) + t * f64::from(b)) as f32;
+        }
+    }
+    true
 }
 
 pub(crate) struct Decoder {
@@ -248,8 +281,21 @@ impl Decoder {
             if samples.as_ref().is_none_or(|buf| buf.capacity() < pcm.frames() * channels) {
                 *samples = Some(SampleBuffer::new(pcm.capacity() as u64, spec));
             }
-            samples.as_mut().unwrap().copy_interleaved_ref(pcm);
+            let floating = matches!(pcm, AudioBufferRef::F32(_) | AudioBufferRef::F64(_));
+            let buffer = samples.as_mut().unwrap();
+            buffer.copy_interleaved_ref(pcm);
             window.samples = first * channels..last * channels;
+            if floating
+                && !repair_nonfinite(
+                    &mut buffer.samples_mut()[window.samples.clone()],
+                    channels,
+                    spec.rate,
+                )
+            {
+                window.samples = 0..0;
+                self.offset = 0;
+                return Err(Error::DecodeError("invalid floating point samples"));
+            }
             self.rate = spec.rate;
             self.channels = channels as u16;
             self.layout = Some(spec.channels);
@@ -360,6 +406,60 @@ mod tests {
         CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_PCM_S16LE,
         CODEC_TYPE_VORBIS,
     };
+
+    fn floating_wave(samples: &[f32]) -> Vec<u8> {
+        let bytes = (samples.len() * 4) as u32;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + bytes).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x03\0\x02\0");
+        wav.extend(48000u32.to_le_bytes());
+        wav.extend(384000u32.to_le_bytes());
+        wav.extend(b"\x08\0\x20\0data");
+        wav.extend(bytes.to_le_bytes());
+        wav.extend(samples.iter().flat_map(|x| x.to_le_bytes()));
+        wav
+    }
+
+    #[test]
+    fn short_nonfinite_samples_are_repaired_only_within_their_own_channel() {
+        let data = [
+            f32::NAN,
+            -0.5,
+            0.125,
+            -0.25,
+            f32::INFINITY,
+            -0.125,
+            f32::NEG_INFINITY,
+            0.0,
+            0.875,
+            f32::NAN,
+            1.125,
+            0.5,
+        ];
+        let wav = floating_wave(&data);
+        let mut audio = Decoder::new(std::io::Cursor::new(wav)).unwrap();
+        let actual: Vec<_> = audio.by_ref().collect();
+        assert_eq!(
+            actual,
+            [0.125, -0.5, 0.125, -0.25, 0.375, -0.125, 0.625, 0.0, 0.875, 0.25, 1.125, 0.5]
+        );
+        assert!(!audio.failed());
+    }
+
+    #[test]
+    fn unusable_floating_audio_reports_a_decode_error_and_ends_the_frame() {
+        let silent = floating_wave(&[f32::NAN; 512]);
+        assert!(Decoder::new(std::io::Cursor::new(silent)).is_err());
+        let mut input = vec![0.125; 96_000];
+        input[64_000..].fill(f32::INFINITY);
+        let mut audio = Decoder::new(std::io::Cursor::new(floating_wave(&input))).unwrap();
+        let samples: Vec<_> = audio.by_ref().collect();
+        assert!(!samples.is_empty() && samples.len() <= 64_000);
+        assert!(samples.iter().all(|&x| x == 0.125));
+        assert!(audio.failed());
+        assert_eq!(audio.next(), None);
+        assert_eq!(audio.current_frame_len(), None);
+    }
 
     #[test]
     fn offline_formats_have_registered_decoders() {
