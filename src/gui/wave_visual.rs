@@ -23,6 +23,12 @@ struct Style {
     liked_at: Option<Instant>,
 }
 
+impl Style {
+    fn animated(self) -> bool {
+        self.playing || self.liked_at.is_some_and(|at| at.elapsed() < Duration::from_millis(1650))
+    }
+}
+
 enum Renderer {
     New,
     Loading(std::sync::mpsc::Receiver<Result<Painter, String>>),
@@ -54,7 +60,7 @@ impl WaveVisual {
             let window = ui.as_weak();
             let mut animation = Animation::new();
             let mut cadence=Duration::from_millis(33);
-            state.fallback.start(slint::TimerMode::Repeated, Duration::from_millis(400), move || {
+            state.fallback.start(slint::TimerMode::Repeated, Duration::from_millis(33), move || {
                 let (Some(wave), Some(ui)) = (weak.upgrade(), window.upgrade()) else { return };
                 let style = wave.style.get();
                 if !wave.enabled.get() || !style.playing { return; }
@@ -62,7 +68,7 @@ impl WaveVisual {
                 let interval = Duration::from_millis(if gpu { 400 } else { cadence.as_millis() as u64 });
                 if wave.fallback.interval() != interval { wave.fallback.set_interval(interval); }
                 if !gpu {
-                    wave.spectrum.active.store(true, Ordering::Relaxed);
+                    wave.spectrum.active.store(style.volume > 0.0, Ordering::Relaxed);
                     let start=Instant::now();
                     let frame = software_frame(&animation.advance(style, &wave.spectrum));
                     let target=(start.elapsed().as_millis()*5).clamp(16,66) as u64;
@@ -75,6 +81,7 @@ impl WaveVisual {
         let wave = state.clone();
         let window = ui.as_weak();
         let mut renderer = Renderer::New;
+        let mut settled = false;
         let mut animation = Animation::new();
         let result = ui.window().set_rendering_notifier(move |stage, api| {
             let Some(ui) = window.upgrade() else { return };
@@ -82,6 +89,7 @@ impl WaveVisual {
             if matches!(stage, RenderingState::RenderingTeardown) {
                 app.set_wave_frame(Image::default());
                 renderer = Renderer::New;
+                settled = false;
                 return;
             }
             if !matches!(stage, RenderingState::BeforeRendering) || !wave.enabled.get() {
@@ -115,15 +123,21 @@ impl WaveVisual {
             }
             if let Renderer::Ready(painter) = &renderer {
                 let style = wave.style.get();
-                wave.spectrum.active.store(style.playing, Ordering::Relaxed);
+                let has_frame = app.get_wave_frame().size().width == SIDE;
+                let animated = style.animated();
+                if settled && has_frame && !animated {
+                    return;
+                }
+                settled = !animated;
+                wave.spectrum.active.store(style.playing && style.volume > 0.0, Ordering::Relaxed);
                 let uniforms = animation.advance(style, &wave.spectrum);
                 painter.draw(device, queue, &uniforms);
-                if app.get_wave_frame().size().width != SIDE {
+                if !has_frame {
                     app.set_wave_frame(Image::try_from(painter.texture.clone()).expect("RGBA8 wave texture"));
                 }
                 #[cfg(windows)]
                 wave.last_gpu.set(Some(Instant::now()));
-                if !style.playing && style.liked_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(1650)) {
+                if !animated {
                     return;
                 }
                 #[cfg(windows)]
@@ -148,7 +162,10 @@ impl WaveVisual {
         let previous = self.style.replace(Style { color, playing, volume, liked_at });
         #[cfg(windows)]
         if enabled && playing {
-            if !self.fallback.running() { self.fallback.restart(); }
+            if !self.fallback.running() {
+                self.fallback.set_interval(Duration::from_millis(33));
+                self.fallback.restart();
+            }
         } else {
             self.fallback.stop();
             self.last_gpu.set(None);
@@ -181,23 +198,28 @@ fn software_frame(u: &[[f32; 4]; 14]) -> slint::SharedPixelBuffer<slint::Rgba8Pi
         let radius = 0.32 + 0.12 * u[11][i].clamp(0.0, 1.0) + 0.05 * u[12][i];
         (angle.cos() * 0.28, angle.sin() * 0.28, 1.0 / (radius * radius))
     });
-    for (i, pixel) in buffer.make_mut_bytes().as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let x = (i as u32 % N) as f32 * (2.0 / N as f32) - 1.0;
-        let y = (i as u32 / N) as f32 * (2.0 / N as f32) - 1.0;
-        let mut rgb = [0.0; 3];
-        let mut total = 0.0;
-        for (j, (cx, cy, scale)) in lobes.iter().enumerate() {
-            let d = 1.0 + ((x - cx) * (x - cx) + (y - cy) * (y - cy)) * scale;
-            let w = 1.0 / (d * d);
-            total += w;
-            for (channel, color) in rgb.iter_mut().zip(u[j + 2]) { *channel += color * w; }
+    let coordinate = |i: usize| i as f32 * (2.0 / N as f32) - 1.0;
+    let x: [f32; N as usize] = std::array::from_fn(coordinate);
+    let edge_x = x.map(|p| 1.0 - p * p);
+    let dx = lobes.map(|(cx, _, _)| x.map(|p| (p - cx) * (p - cx)));
+    let pixels = buffer.make_mut_bytes().as_chunks_mut::<4>().0;
+    for (i, row) in pixels.as_chunks_mut::<{ N as usize }>().0.iter_mut().enumerate() {
+        let y = coordinate(i);
+        let dy = lobes.map(|(_, cy, _)| (y - cy) * (y - cy));
+        for (k, pixel) in row.iter_mut().enumerate() {
+            let [w0, w1, w2] = std::array::from_fn(|j| {
+                let d = 1.0 + (dx[j][k] + dy[j]) * lobes[j].2;
+                1.0 / (d * d)
+            });
+            let total = w0 + w1 + w2;
+            let light = (total * 0.55).min(0.65);
+            for c in 0..3 {
+                let value = u[2][c] * w0 + u[3][c] * w1 + u[4][c] * w2;
+                pixel[c] = (255.0 * (value / total * (1.0 - light) + light)) as u8;
+            }
+            let edge = (edge_x[k] - y * y).max(0.0);
+            pixel[3] = (255.0 * (2.7 * total * edge * edge).min(1.0)) as u8;
         }
-        let edge = (1.0 - x * x - y * y).max(0.0);
-        let light = (total * 0.55).min(0.65);
-        for (channel, value) in pixel.iter_mut().zip(rgb) {
-            *channel = (255.0 * (value / total * (1.0 - light) + light)) as u8;
-        }
-        pixel[3] = (255.0 * (2.7 * total * edge * edge).min(1.0)) as u8;
     }
     buffer
 }
@@ -215,14 +237,11 @@ fn load_painter(device: &wgpu::Device) -> Result<Painter, String> {
     let result = source()
         .ok_or_else(|| "не найден исходный шейдер".to_string())
         .and_then(|source| Painter::new(device, &source));
-    #[cfg(windows)]
-    return result.or_else(|_| {
+    result.or_else(|error| {
         let fallback = shader_source(include_str!("wave_fallback.glsl"))
             .ok_or_else(|| "не удалось подготовить шейдер «Моей волны»".to_string())?;
-        Painter::new(device, &fallback)
-    });
-    #[cfg(not(windows))]
-    result
+        Painter::new(device, &fallback).map_err(|other| format!("{error}, {other}"))
+    })
 }
 
 struct Animation {
@@ -414,6 +433,48 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn software_wave_starts_on_time_and_stops_when_paused_or_hidden() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = AppWindow::new().unwrap();
+        let app = ui.global::<App>();
+        let spectrum = Arc::new(Spectrum::default());
+        let wave = WaveVisual::attach(&ui, spectrum.clone());
+        let tick = |ms| {
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(ms));
+            slint::platform::update_timers_and_animations();
+        };
+        wave.show(&ui, true, true, None, 0.6);
+        tick(36);
+        assert!(wave.fallback.running());
+        assert!(spectrum.active.load(Ordering::Relaxed));
+        let frame = app.get_wave_frame();
+        assert_eq!(frame.size().width, 112);
+        wave.show(&ui, true, false, None, 0.6);
+        tick(450);
+        assert!(!wave.fallback.running());
+        assert!(!spectrum.active.load(Ordering::Relaxed));
+        assert_eq!(app.get_wave_frame(), frame);
+        wave.show(&ui, true, true, Some([25, 70, 180]), 0.0);
+        tick(36);
+        assert!(wave.fallback.running());
+        assert!(!spectrum.active.load(Ordering::Relaxed));
+        assert_ne!(app.get_wave_frame(), frame);
+        wave.show(&ui, false, true, None, 0.6);
+        tick(450);
+        assert!(!wave.fallback.running());
+        assert_eq!(app.get_wave_frame().size().width, 0);
+    }
+
+    #[test]
+    fn paused_wave_only_animates_during_a_reaction() {
+        let paused = Style::default();
+        assert!(!paused.animated());
+        assert!(Style { playing: true, ..paused }.animated());
+        assert!(Style { liked_at: Some(Instant::now()), ..paused }.animated());
+        assert!(!Style { liked_at: Some(Instant::now() - Duration::from_secs(2)), ..paused }.animated());
+    }
+
+    #[test]
     fn windows_fallback_shader_is_valid() {
         use wgpu::naga::{front::glsl, valid, ShaderStage};
         let source = shader_source(include_str!("wave_fallback.glsl")).unwrap();
@@ -434,10 +495,21 @@ mod tests {
             assert!(Asar::open().is_none(), "installed archive has no compatible wave shader");
             return;
         };
+        assert_motion(&source);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fallback_shader_renders_on_metal_without_external_assets() {
+        let source = shader_source(include_str!("wave_fallback.glsl")).unwrap();
+        assert_motion(&source);
+    }
+
+    fn assert_motion(source: &str) {
         let instance = wgpu::Instance::default();
         let adapter = futures_lite::future::block_on(instance.request_adapter(&Default::default())).unwrap();
         let (device, queue) = futures_lite::future::block_on(adapter.request_device(&Default::default())).unwrap();
-        let painter = Painter::new(&device, &source).unwrap();
+        let painter = Painter::new(&device, source).unwrap();
         let colors = palette(Some([91, 144, 158]));
         let render = |phase, audio, reaction| {
             painter.draw(&device, &queue, &uniforms(phase, &colors, &audio, &reaction));
