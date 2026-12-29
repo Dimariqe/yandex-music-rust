@@ -2,7 +2,7 @@
 
 import { Theme } from "theme.slint";
 import { Icons, Icon, Cover, NavCircle } from "widgets.slint";
-import { T, App } from "state.slint";
+import { T, App, CardItem } from "state.slint";
 
 // «Исполнители» из коллекции: топ месяца (карточки от 228) и понравившиеся (от 178).
 export component MyArtistsPage inherits Rectangle {
@@ -19,6 +19,16 @@ export component MyArtistsPage inherits Rectangle {
         property <length> ls: (w - (lc - 1) * 24px) / lc;
         property <length> liked-y: top-y + top-h;
         property <int> lrows: ceil(App.my-artists.length / lc);
+        property <int> first: max(0, floor((-self.content-y - liked-y - 80px) / (ls + 92px)) - 1) * lc;
+        property <int> last: min(App.my-artists.length, max(0, ceil((self.height - self.content-y - liked-y - 80px) / (ls + 92px)) + 1) * lc);
+        property <int> revision: App.cards-revision;
+        function update-range() {
+            App.visible-cards("my-artists", self.first, max(self.first, self.last));
+        }
+        init => { self.update-range(); }
+        changed first => { self.update-range(); }
+        changed last => { self.update-range(); }
+        changed revision => { self.update-range(); }
         content-height: liked-y + (App.my-artists.length > 0 ? 80px + lrows * (ls + 92px) : 0px) + 24px;
 
         if App.can-back: NavCircle {
@@ -115,7 +125,9 @@ export component MyArtistsPage inherits Rectangle {
             font-weight: 700;
             color: Theme.controls-color-primary-text-enabled-variant;
         }
-        for a[i] in App.my-artists: Rectangle {
+        for j in max(0, flick.last - flick.first): Rectangle {
+            property <int> i: flick.first + j;
+            property <CardItem> a: App.my-artists[self.i];
             x: pad + mod(i, flick.lc) * (flick.ls + 24px);
             y: flick.liked-y + 80px + floor(i / flick.lc) * (flick.ls + 92px);
             width: flick.ls;

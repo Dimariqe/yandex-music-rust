@@ -10,6 +10,7 @@ mod landing_ui;
 mod multivibe;
 mod quick_actions;
 mod track_rows;
+mod card_tiles;
 use track_rows::TrackRows;
 #[cfg(test)]
 mod playback_tests;
@@ -80,7 +81,8 @@ struct State {
     /// «Смотреть всё»: ключ страницы, её вкладки и выбранная вкладка.
     grid_key: Option<String>,
     grid_titles: HashMap<String, String>,
-    grid: Vec<(String, Vec<Card>)>,
+    grid: Vec<(String, Rc<[Card]>)>,
+    tiles: Option<Rc<card_tiles::Tiles>>,
     grid_tab: usize,
     net: Option<Net>,
     pins: Vec<Pin>,
@@ -822,6 +824,7 @@ impl Ctx {
         {
             let mut st = self.st.borrow_mut();
             st.grid.clear();
+            st.tiles = None;
             st.grid_tab = 0;
         }
         let Some(net) = self.st.borrow().net.clone() else { return };
@@ -845,7 +848,7 @@ impl Ctx {
                     }
                     match res {
                         Ok(tabs) => {
-                            c.st.borrow_mut().grid = tabs;
+                            c.st.borrow_mut().grid = tabs.into_iter().map(|(name, items)| (name, items.into())).collect();
                             c.show_grid_tab();
                         }
                         Err(e) => c.toast(format!("Не удалось загрузить: {e}")),
@@ -874,8 +877,7 @@ impl Ctx {
         app.set_grid_tabs(ModelRc::from(Rc::new(VecModel::from(names))));
         app.set_grid_tab(tab as i32);
         app.set_grid_create(playlists && tab == 0);
-        let model = self.card_model("grid", &cards, 204.0);
-        app.set_grid_cards(model);
+        self.set_tiles("grid", cards);
     }
 
     /// «Исполнители»: топ месяца из коллекции и понравившиеся — отдельным запросом.
@@ -890,7 +892,7 @@ impl Ctx {
                         if !c.current_session(&net) || c.ui().global::<App>().get_page() != Page::Artists {
                             return;
                         }
-                        let cards: Vec<Card> = list
+                        let cards: Rc<[Card]> = list
                             .iter()
                             .map(|a| Card {
                                 title: a.name.clone(),
@@ -903,8 +905,7 @@ impl Ctx {
                                 target: format!("artist:{}", a.id),
                             })
                             .collect();
-                        let model = c.card_model("my-artists", &cards, 178.0);
-                        c.ui().global::<App>().set_my_artists(model);
+                        c.set_tiles("my-artists", cards);
                     })
                 });
             }
@@ -979,8 +980,9 @@ impl Ctx {
     fn load_cover<T: Clone + 'static>(&self, model: &Rc<VecModel<T>>, i: usize, uri: Option<&str>, css: f32, set: fn(&mut T, Image)) {
         let Some(uri) = uri else { return };
         let size = self.size_for(css);
-        let m = model.clone();
+        let weak = Rc::downgrade(model);
         self.images.get(&crate::api::pic(uri, size), size, move |img| {
+            let Some(m) = weak.upgrade() else { return };
             if let Some(mut row) = m.row_data(i) {
                 set(&mut row, img.clone());
                 m.set_row_data(i, row);
@@ -2138,6 +2140,7 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
             grid_key: None,
             grid_titles: HashMap::new(),
             grid: Vec::new(),
+            tiles: None,
             grid_tab: 0,
             net: None,
             pins: Vec::new(),
@@ -3140,6 +3143,7 @@ impl Ctx {
             st.entity_changes.clear();
             st.wheel.clear();
             st.cards.clear();
+            st.tiles = None;
             st.grid.clear();
             st.coll_shown = None;
             st.search_timer = None;
@@ -3196,18 +3200,7 @@ impl Ctx {
     // ---------- карточки ----------
 
     fn card_model(self: &Rc<Self>, block: &str, cards: &[Card], css: f32) -> ModelRc<CardItem> {
-        let items: Vec<CardItem> = cards
-            .iter()
-            .map(|c| CardItem {
-                title: c.title.clone().into(),
-                subtitle: c.subtitle.clone().into(),
-                round: c.round,
-                year: c.year.clone().into(),
-                likes: c.likes.map(group_digits).unwrap_or_default().into(),
-                explicit: c.explicit,
-                ..Default::default()
-            })
-            .collect();
+        let items: Vec<CardItem> = cards.iter().map(card_tiles::item).collect();
         let model = Rc::new(VecModel::from(items));
         for (i, c) in cards.iter().enumerate() {
             self.load_cover(&model, i, c.covers.first().map(|s| s.as_str()), css, |r, img| r.cover = img);
@@ -3220,8 +3213,16 @@ impl Ctx {
 
     fn track_model(self: &Rc<Self>, tracks: &[Track]) -> ModelRc<TrackItem> {
         let model = Rc::new(VecModel::from(tracks.iter().map(|t| self.track_item(t)).collect::<Vec<_>>()));
+        let px = self.size_for(40.0);
         for (i, t) in tracks.iter().enumerate() {
-            self.load_cover(&model, i, t.cover.as_deref(), 40.0, |r, img| r.cover = img);
+            let weak = Rc::downgrade(&model);
+            self.images.track(t, px, false, move |image| {
+                let Some(rows) = weak.upgrade() else { return };
+                if let Some(mut item) = rows.row_data(i) {
+                    item.cover = image.clone();
+                    rows.set_row_data(i, item);
+                }
+            });
         }
         ModelRc::from(model)
     }
@@ -3257,7 +3258,13 @@ impl Ctx {
             }
             _ => {}
         }
-        let card = self.st.borrow().cards.get(block).and_then(|c| c.get(i).cloned());
+        let card = {
+            let st = self.st.borrow();
+            match block {
+                "grid" | "my-artists" => st.tiles.as_ref().and_then(|v| v.get(block, i)),
+                _ => st.cards.get(block).and_then(|c| c.get(i)),
+            }.cloned()
+        };
         if let Some(c) = card {
             self.open_target(&c.target, &c.title);
         }
@@ -4670,12 +4677,13 @@ impl Ctx {
             }
             Page::Grid => {
                 st.grid.clear();
-                st.cards.remove("grid");
+                st.tiles = None;
                 drop(st);
                 app.set_grid_cards(ModelRc::default());
                 app.set_grid_tabs(ModelRc::default());
             }
             Page::Artists => {
+                st.tiles = None;
                 drop(st);
                 app.set_top_artists(ModelRc::default());
                 app.set_my_artists(ModelRc::default());
@@ -4886,6 +4894,7 @@ fn register_extra(app: &App) {
             c.navigate(Page::Grid, Some(key), true);
         })
     });
+    app.on_visible_cards(|block, first, last| with_ctx(|c| c.visible_cards(&block, first, last)));
     app.on_select_grid_tab(|i| {
         with_ctx(|c| {
             c.st.borrow_mut().grid_tab = i.max(0) as usize;

@@ -508,6 +508,8 @@ export global App {
     in property <int> grid-tab;
     in property <[CardItem]> grid-cards;
     in property <bool> grid-create;
+    in property <int> cards-revision;
+    callback visible-cards(string, int, int);
     callback open-grid(string, string);
     callback select-grid-tab(int);
 

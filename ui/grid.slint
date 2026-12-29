@@ -16,7 +16,18 @@ export component GridPage inherits Rectangle {
         property <int> cols: max(2, floor((w + 24px) / 228px));
         property <length> size: (w - (cols - 1) * 24px) / cols;
         property <length> top: App.grid-tabs.length > 1 ? 133px : 97px;
-        property <int> n: App.grid-cards.length + (App.grid-create ? 1 : 0);
+        property <int> shift: App.grid-create ? 1 : 0;
+        property <int> n: App.grid-cards.length + shift;
+        property <int> first: max(0, (floor((-self.content-y - self.top) / (size + 112px)) - 1) * cols - shift);
+        property <int> last: min(App.grid-cards.length, (ceil((self.height - self.content-y - self.top) / (size + 112px)) + 1) * cols - shift);
+        property <int> revision: App.cards-revision;
+        function update-range() {
+            App.visible-cards("grid", self.first, max(self.first, self.last));
+        }
+        init => { self.update-range(); }
+        changed first => { self.update-range(); }
+        changed last => { self.update-range(); }
+        changed revision => { self.content-y = 0px; self.update-range(); }
         content-height: top + ceil(n / cols) * (size + 112px) + 24px;
 
         if App.can-back: NavCircle {
@@ -76,13 +87,14 @@ export component GridPage inherits Rectangle {
                 clicked => { App.create-playlist(); }
             }
         }
-        for c[i] in App.grid-cards: CardTile {
-            property <int> k: i + (App.grid-create ? 1 : 0);
+        for j in max(0, flick.last - flick.first): CardTile {
+            property <int> index: flick.first + j;
+            property <int> k: index + flick.shift;
             x: pad + mod(k, flick.cols) * (flick.size + 24px);
             y: flick.top + floor(k / flick.cols) * (flick.size + 112px);
             size: flick.size;
-            item: c;
-            clicked => { App.open-card("grid", i); }
+            item: App.grid-cards[self.index];
+            clicked => { App.open-card("grid", self.index); }
         }
     }
 }

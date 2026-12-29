@@ -243,6 +243,82 @@ fn windows_wave_renders_continuously_and_accepts_native_mouse_clicks() {
 }
 
 #[test]
+fn large_grids_request_only_their_viewport_and_open_absolute_card_indices() {
+    i_slint_backend_testing::init_no_event_loop();
+    for (page, create, n, block, bottom) in [
+        (Page::Grid, false, 500, "grid", 496),
+        (Page::Grid, true, 500, "grid", 499),
+        (Page::Artists, false, 1000, "my-artists", 995),
+    ] {
+        let ui = AppWindow::new().unwrap();
+        let app = ui.global::<App>();
+        app.set_windows(true);
+        app.set_macos(false);
+        app.set_motion(false);
+        app.set_has_track(true);
+        app.set_grid_create(create);
+        app.set_page(page);
+        let view = Rc::new(Cell::new((0, 0)));
+        let visible = view.clone();
+        app.on_visible_cards(move |kind, a, b| {
+            assert_eq!(block, kind.as_str());
+            assert!(a <= b && b - a <= 30, "{kind} {a}..{b}");
+            visible.set((a, b));
+        });
+        let result = Rc::new(Cell::new(-1));
+        let opened = result.clone();
+        app.on_open_card(move |kind, index| {
+            assert_eq!(block, kind.as_str());
+            opened.set(index);
+        });
+        let model = ModelRc::from(Rc::new(VecModel::from(vec![CardItem::default(); n])));
+        if page == Page::Grid {
+            app.set_grid_cards(model);
+        } else {
+            app.set_my_artists(model);
+        }
+        app.set_cards_revision(1);
+        ui.window().set_size(slint::LogicalSize::new(1280.0, 800.0));
+        ui.show().unwrap();
+        let tick = || {
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(1));
+            slint::platform::update_timers_and_animations();
+        };
+        let click = |x, y| {
+            let position = slint::LogicalPosition::new(x, y);
+            let button = PointerEventButton::Left;
+            ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+            ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+            ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+        };
+        tick();
+        assert_eq!(view.get().0, 0);
+        assert!(view.get().1 > 0);
+        click(if create { 612.0 } else { 335.0 }, 250.0);
+        assert_eq!(result.replace(-1), 0);
+        let position = slint::LogicalPosition::new(335.0, 476.0);
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position,
+            delta_x: 0.0,
+            delta_y: -100_000.0,
+        });
+        tick();
+        assert_eq!(view.get().1 as usize, n, "{block} {:?}", view.get());
+        click(position.x, position.y);
+        assert_eq!(result.replace(-1), bottom, "{block} {:?}", view.get());
+        if page == Page::Grid {
+            app.set_grid_cards(ModelRc::from(Rc::new(VecModel::from(vec![CardItem::default(); 2]))));
+            app.set_cards_revision(2);
+            tick();
+            assert_eq!(view.get(), (0, 2));
+            click(if create { 612.0 } else { 335.0 }, 250.0);
+            assert_eq!(result.get(), 0);
+        }
+        ui.hide().unwrap();
+    }
+}
+
+#[test]
 fn offline_library_accepts_clicks_above_login_on_desktop() {
     i_slint_backend_testing::init_no_event_loop();
     for (mac, win) in [(true, false), (false, true), (false, false)] {
