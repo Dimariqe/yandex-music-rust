@@ -91,6 +91,28 @@ pub enum Repeat {
     One,
 }
 
+#[derive(Clone)]
+struct LyricClock {
+    progress: Arc<output::Progress>,
+    cue: f32,
+    speed: f32,
+    tempo: Option<crate::crossfade::tempo::Tempo>,
+    outgoing: Option<(crate::crossfade::Control, f32)>,
+}
+
+impl LyricClock {
+    fn position(&self) -> f32 {
+        let mut elapsed = self.progress.elapsed() * self.speed;
+        if let Some((control, skip)) = &self.outgoing {
+            elapsed += skip + control.correction();
+        }
+        self.cue
+            + self
+                .tempo
+                .map_or(elapsed, |tempo| tempo.media_time(elapsed))
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Shared {
     pub status: Status,
@@ -108,6 +130,7 @@ pub struct Shared {
     pub playing: bool,
     pub loading: bool,
     pub position: f32,
+    lyric_clock: Option<LyricClock>,
     pub completed_seeks: u64,
     pub duration: f32,
     pub volume: f32,
@@ -119,6 +142,15 @@ pub struct Shared {
 }
 
 impl Shared {
+    pub fn lyric_position(&self) -> f32 {
+        if self.playing && !self.loading {
+            if let Some(clock) = &self.lyric_clock {
+                return clock.position();
+            }
+        }
+        self.position
+    }
+
     pub fn media_duration(&self) -> f32 {
         if self.duration.is_finite() && self.duration > 0.0 {
             self.duration
@@ -327,8 +359,13 @@ impl Player {
         Some((state.track.as_ref()?.id.clone(), state.audio.upgrade()?))
     }
 
-    pub fn position(&self) -> f32 {
-        self.shared.lock().unwrap().position
+    pub fn lyric_position(&self, id: &str) -> Option<f32> {
+        let state = self.shared.lock().unwrap();
+        state
+            .track
+            .as_ref()
+            .filter(|track| track.id == id)
+            .map(|_| state.lyric_position())
     }
 
     pub fn take_like_notice(&self) -> Option<(Arc<Track>, bool)> {
@@ -1160,6 +1197,27 @@ impl Engine {
         self.audio.is_some()
     }
 
+    fn lyric_clock(&self) -> LyricClock {
+        if let Some(overlap) = &self.overlap {
+            if let Some((cue, tempo, skip)) = overlap.outgoing {
+                return LyricClock {
+                    progress: overlap.health.progress.clone(),
+                    cue,
+                    speed: 1.0,
+                    tempo: Some(tempo),
+                    outgoing: Some((overlap.control.clone(), skip)),
+                };
+            }
+        }
+        LyricClock {
+            progress: self.health.progress.clone(),
+            cue: self.song_cue,
+            speed: self.health.speed,
+            tempo: self.song_tempo,
+            outgoing: None,
+        }
+    }
+
     fn pos(&self) -> f32 {
         if let Some(overlap) = &self.overlap {
             if let Some((start,tempo,skip)) = overlap.outgoing {
@@ -1345,6 +1403,7 @@ impl Engine {
             let mut s = self.sh();
             s.completed_seeks = s.completed_seeks.wrapping_add(1);
             s.position = at;
+            s.lyric_clock = None;
         }
         if let Some(probe) = self.mix_probe.as_ref().filter(|p| p.advanced) {
             let rendered = probe.prepared.as_ref().filter(|m| m.style.is_some());
@@ -1695,6 +1754,7 @@ impl Engine {
         s.playing = false;
         s.duration = 0.0;
         s.position = 0.0;
+        s.lyric_clock = None;
         s.upcoming = Arc::default();
         s.mix_transition.clear();
     }
@@ -1739,6 +1799,7 @@ impl Engine {
             s.loading = self.held_pos.is_some() && self.pending_seek.is_some() && !self.paused;
         }
         s.position = pos;
+        s.lyric_clock = playing.then(|| self.lyric_clock());
         s.volume = self.volume;
         s.speed = self.speed;
         s.repeat = self.repeat;
@@ -3134,6 +3195,7 @@ impl Engine {
             s.audio = Default::default();
             s.track = Some(t.clone());
             s.position = 0.0;
+            s.lyric_clock = None;
             s.duration = t.duration_ms as f32 / 1000.0;
             s.loading = true;
         }
@@ -4565,6 +4627,52 @@ mod tests {
                 thread::sleep(deadline.saturating_duration_since(Instant::now()));
             }
         });
+    }
+
+    #[test]
+    fn lyric_clock_follows_rendered_frames_between_polls_and_checks_the_track() {
+        let mut frame = vec![0u8; 417];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0]);
+        let buf = Buf::completed_bytes(frame.repeat(160));
+        for speed in SPEEDS {
+            let mut e = test_engine();
+            let (mut player, _) = Player::recording();
+            player.shared = e.shared.clone();
+            let (input, mut mixer) = rodio::dynamic_mixer::mixer::<f32>(2, 44100);
+            let (sink, _) = Sink::new_idle();
+            e.audio = Some((PlaybackOutput::Mixer(input), sink));
+            let t = test_song(23);
+            e.current = Some(t.clone());
+            e.sh().track = Some(t);
+            e.speed = speed;
+            e.paused = false;
+            e.play_loaded((buf.clone(), Decoder::new(buf.reader()).unwrap()));
+            e.sync();
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut played = 0;
+            while player.lyric_position("23").unwrap() < 0.1 {
+                for _ in 0..882 {
+                    assert!(mixer.next().is_some_and(f32::is_finite));
+                }
+                played += 441;
+                let seconds = (played - 2) as f32 / 44100.0 - e.health.gap();
+                let lag = seconds.max(0.0) - player.lyric_position("23").unwrap() / speed;
+                assert!((-0.001..=0.003).contains(&lag), "{speed}: {lag}");
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(player.lyric_position("24"), None);
+            assert_eq!(e.sh().position, 0.0);
+            let stopped = player.lyric_position("23");
+            thread::sleep(Duration::from_millis(8));
+            assert_eq!(player.lyric_position("23"), stopped);
+            e.cmd(Cmd::Pause);
+            e.cmd(Cmd::Seek(1.0));
+            e.sync();
+            assert!((player.lyric_position("23").unwrap() - 1.0).abs() < 0.03);
+            e.reset();
+            assert_eq!(player.lyric_position("23"), None);
+        }
     }
 
     #[test]

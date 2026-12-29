@@ -2809,6 +2809,53 @@ fn lyrics_recover_after_a_failed_request_and_follow_seeks_across_silence() {
 }
 
 #[test]
+fn lyrics_wait_for_the_window_and_cancel_pending_reads_while_hidden() {
+    let server = crate::test_server::Server::new();
+    let (ctx, ui, net, commands) = test_view(server.api());
+    let app = ui.global::<App>();
+    ui.show().unwrap();
+    let current = |id| {
+        ctx.player.set_snapshot(|s| {
+            let mut track = view_track(id);
+            track.lyrics = true;
+            s.track = Some(track);
+            s.position = 2.5;
+            s.playing = true;
+        });
+        ctx.sync_player();
+    };
+    current(71000021);
+    app.invoke_open_fullscreen(2);
+    let req = server.request();
+    assert!(req.path.contains("71000021/lyrics"));
+    ui.window().set_minimized(true);
+    ctx.sync_player();
+    req.expect_closed();
+    assert!(!app.get_lyrics_loading());
+    for id in 71000022..71000029 {
+        current(id);
+        assert!(ctx.st.borrow().lyrics_track.is_none());
+        assert!(!net.is_loading(&format!("lyrics:{id}")));
+    }
+    app.set_mini(true);
+    ui.window().set_minimized(false);
+    ctx.sync_player();
+    server.assert_idle();
+    assert!(!app.get_lyrics_loading());
+    app.set_mini(false);
+    ctx.sync_player();
+    let req = server.request();
+    assert!(req.path.contains("71000028/lyrics"));
+    app.set_fullscreen(false);
+    ctx.sync_player();
+    req.expect_closed();
+    assert!(commands().is_empty());
+    assert!(!ctx.lyric_tick.running());
+    server.assert_idle();
+    ui.hide().unwrap();
+}
+
+#[test]
 fn stale_lyrics_close_the_connection_then_fall_back_to_plain_text_and_retry() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;

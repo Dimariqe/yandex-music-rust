@@ -506,7 +506,7 @@ impl Ctx {
             app.set_cover_big(Image::default());
             self.images.trim();
         }
-        self.sync_lyric_timer(visible && s.playing && app.get_fullscreen()
+        self.sync_lyric_timer(visible && s.playing && !app.get_mini() && app.get_fullscreen()
             && app.get_fs_mode() == 2 && !self.st.borrow().lyrics.is_empty());
         let Some(t) = s.track.filter(|_| started) else {
             if !app.get_track_id().is_empty() || self.st.borrow().displayed_track.is_some() {
@@ -597,7 +597,7 @@ impl Ctx {
             return false;
         }
         #[cfg(windows)]
-        return !window.is_minimized() && sys::is_shown(window);
+        return !window.is_minimized() && (!sys::created(window) || sys::is_shown(window));
         #[cfg(not(windows))]
         return !window.is_minimized()
             && window.with_winit_window(|native| native.is_visible()).flatten().unwrap_or(true);
@@ -612,8 +612,10 @@ impl Ctx {
                 if let Some(ctx) = weak.upgrade() {
                     let ui = ctx.ui();
                     let app = ui.global::<App>();
-                    if app.get_fullscreen() && app.get_fs_mode() == 2 && app.get_playing() && ctx.window_visible(&ui) {
-                        ctx.update_lyric_current(ctx.player.position());
+                    if app.get_fullscreen() && !app.get_mini() && app.get_fs_mode() == 2 && app.get_playing() && ctx.window_visible(&ui) {
+                        if let Some(position) = ctx.player.lyric_position(app.get_track_id().as_str()) {
+                            ctx.update_lyric_current(position);
+                        }
                     } else {
                         ctx.lyric_tick.stop();
                     }
@@ -4987,13 +4989,13 @@ impl Ctx {
             })
         };
         if stale { self.reset_lyrics(); }
-        if !app.get_fullscreen() || app.get_fs_mode() != 2 {
+        if !app.get_fullscreen() || app.get_fs_mode() != 2 || app.get_mini() || !self.window_visible(&ui) {
             if app.get_lyrics_loading() { self.reset_lyrics(); }
             return;
         }
         let Some(t) = track else { return };
         if self.st.borrow().lyrics_loaded {
-            self.update_lyric_current(s.position);
+            self.update_lyric_current(s.lyric_position());
             return;
         }
         let Some(net) = self.st.borrow().net.clone() else { return };
@@ -5025,7 +5027,7 @@ impl Ctx {
         app.set_lyrics_scrolled(!synced && !items.is_empty());
         app.set_lyrics(ModelRc::from(Rc::new(VecModel::from(items))));
         app.set_lyrics_epoch(app.get_lyrics_epoch().wrapping_add(1));
-        self.update_lyric_current(s.position);
+        self.update_lyric_current(s.lyric_position());
     }
 
     fn catalog_changed(self: &Rc<Self>) {

@@ -109,10 +109,22 @@ impl Drop for StartAfter {
 }
 
 #[derive(Default)]
+pub(super) struct Progress {
+    rate: u64,
+    played: AtomicU64,
+    silence: AtomicU64,
+}
+
+impl Progress {
+    pub(super) fn elapsed(&self) -> f32 {
+        (self.played.load(Ordering::Relaxed) as f64 / self.rate.max(1) as f64) as f32
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Health {
     interrupt: Option<crate::stream::ReadCancel>,
-    silence: Arc<AtomicU64>,
-    rate: u64,
+    pub(super) progress: Arc<Progress>,
     pub(super) speed: f32,
     state: Arc<AtomicU8>,
 }
@@ -131,7 +143,7 @@ impl Health {
     }
 
     pub(super) fn gap(&self) -> f32 {
-        self.silence.load(Ordering::Relaxed) as f32 / self.rate.max(1) as f32
+        self.progress.silence.load(Ordering::Relaxed) as f32 / self.progress.rate.max(1) as f32
     }
     pub(super) fn failed(&self) -> bool {
         self.state.load(Ordering::Acquire) == FAILED
@@ -160,10 +172,13 @@ pub(super) struct Buffered {
     queue: Receiver<Block>,
     current: Block,
     offset: usize,
+    publish_at: usize,
+    stride: usize,
     channels: u16,
     rate: u32,
     duration: Option<Duration>,
-    silence: Arc<AtomicU64>,
+    progress: Arc<Progress>,
+    played: u64,
     silent: usize,
     fade: usize,
 }
@@ -274,8 +289,10 @@ impl Buffered {
         *health = Health {
             interrupt: src.take_interrupt(),
             speed,
-            rate: u64::from(rate) * u64::from(channels),
-            silence: Default::default(),
+            progress: Arc::new(Progress {
+                rate: u64::from(rate) * u64::from(channels),
+                ..Default::default()
+            }),
             state: Arc::new(AtomicU8::new(DECODING)),
         };
         let state = health.state.clone();
@@ -326,7 +343,10 @@ impl Buffered {
                 Ordering::Release,
             );
         });
+        let stride = (rate / 400).max(1) as usize * usize::from(channels);
         Self {
+            publish_at: stride.min(current.len),
+            stride,
             head,
             state: health.state.clone(),
             queue,
@@ -335,7 +355,8 @@ impl Buffered {
             channels,
             rate,
             duration,
-            silence: health.silence.clone(),
+            progress: health.progress.clone(),
+            played: 0,
             silent: 0,
             fade: 0,
         }
@@ -347,37 +368,17 @@ impl Iterator for Buffered {
     fn next(&mut self) -> Option<f32> {
         if let Some(head) = &mut self.head {
             if let Some(v) = head.sample(self.rate, self.channels) {
+                self.played += 1;
+                if self.played & 63 == 0 {
+                    self.progress.played.store(self.played, Ordering::Relaxed);
+                }
                 return Some(v);
             }
+            self.progress.played.store(self.played, Ordering::Relaxed);
             self.head = None;
         }
-        if self.offset == self.current.len && self.silent == 0 {
-            let next = match self.queue.try_recv() {
-                Err(TryRecvError::Empty) if self.state.load(Ordering::Acquire) != DECODING => {
-                    self.queue.try_recv().map_err(|_| TryRecvError::Disconnected)
-                }
-                next => next,
-            };
-            match next {
-                Ok(block) => {
-                    self.current = block;
-                    self.offset = 0;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    let end = match self.state.load(Ordering::Acquire) {
-                        DRAINING | ENDED => ENDED,
-                        _ => FAILED,
-                    };
-                    self.state.store(end, Ordering::Release);
-                    return None;
-                }
-                Err(TryRecvError::Empty) => {
-                    self.silent = usize::from(self.channels) * 32;
-                    self.silence
-                        .fetch_add(self.silent as u64, Ordering::Relaxed);
-                    self.fade = self.silent;
-                }
-            }
+        if self.offset == self.publish_at && self.silent == 0 {
+            self.publish()?;
         }
         if self.silent > 0 {
             self.silent -= 1;
@@ -390,6 +391,49 @@ impl Iterator for Buffered {
             value *= 1.0 - (self.fade / usize::from(self.channels)) as f32 / 32.0;
         }
         Some(value)
+    }
+}
+
+impl Buffered {
+    fn publish(&mut self) -> Option<()> {
+        if self.offset > 0 {
+            self.progress
+                .played
+                .store(self.played + self.offset as u64, Ordering::Relaxed);
+        }
+        if self.offset == self.current.len {
+            self.played += self.offset as u64;
+            self.offset = 0;
+            self.current.len = 0;
+            self.publish_at = 0;
+            let next = match self.queue.try_recv() {
+                Err(TryRecvError::Empty) if self.state.load(Ordering::Acquire) != DECODING => self
+                    .queue
+                    .try_recv()
+                    .map_err(|_| TryRecvError::Disconnected),
+                next => next,
+            };
+            match next {
+                Ok(block) => self.current = block,
+                Err(TryRecvError::Disconnected) => {
+                    let end = match self.state.load(Ordering::Acquire) {
+                        DRAINING | ENDED => ENDED,
+                        _ => FAILED,
+                    };
+                    self.state.store(end, Ordering::Release);
+                    return None;
+                }
+                Err(TryRecvError::Empty) => {
+                    self.silent = usize::from(self.channels) * 32;
+                    self.progress
+                        .silence
+                        .fetch_add(self.silent as u64, Ordering::Relaxed);
+                    self.fade = self.silent;
+                }
+            }
+        }
+        self.publish_at = (self.offset + self.stride).min(self.current.len);
+        Some(())
     }
 }
 
@@ -466,10 +510,13 @@ mod speed_tests {
                 queue,
                 current: Block { data: [0.0; 1024], len: 0 },
                 offset: 0,
+                publish_at: 0,
+                stride: 240,
                 channels: 2,
                 rate: 48000,
                 duration: None,
-                silence: Default::default(),
+                progress: Default::default(),
+                played: 0,
                 silent: 0,
                 fade: 0,
             };
@@ -478,12 +525,52 @@ mod speed_tests {
             }
             audio.state.store(final_state, Ordering::Release);
             assert_eq!(audio.by_ref().take(6).collect::<Vec<_>>(), [0.25, 0.25, 0.125, 0.125]);
-            assert_eq!(audio.silence.load(Ordering::Acquire), 0);
+            assert_eq!(audio.progress.silence.load(Ordering::Acquire), 0);
+            assert_eq!(audio.progress.played.load(Ordering::Acquire), 4);
             let expected = if final_state == DRAINING { ENDED } else { FAILED };
             assert_eq!(audio.state.load(Ordering::Acquire), expected);
             drop(send);
             assert_eq!(audio.next(), None);
         }
+    }
+
+    #[test]
+    fn streaming_silence_stops_the_lyric_clock_until_samples_resume() {
+        let (send, queue) = sync_channel(2);
+        let mut audio = Buffered {
+            head: None,
+            state: Arc::new(AtomicU8::new(DECODING)),
+            queue,
+            current: Block {
+                data: [0.5; 1024],
+                len: 480,
+            },
+            offset: 0,
+            publish_at: 240,
+            stride: 240,
+            channels: 2,
+            rate: 48000,
+            duration: None,
+            progress: Arc::new(Progress {
+                rate: 96000,
+                ..Default::default()
+            }),
+            played: 0,
+            silent: 0,
+            fade: 0,
+        };
+        assert!(audio.by_ref().take(480).all(|x| x == 0.5));
+        assert!(audio.by_ref().take(9600).all(|x| x == 0.0));
+        assert_eq!(audio.progress.elapsed(), 0.005);
+        assert_eq!(audio.progress.silence.load(Ordering::Relaxed), 9600);
+        send.send(Block {
+            data: [0.5; 1024],
+            len: 480,
+        })
+        .unwrap();
+        drop(send);
+        assert_eq!(audio.by_ref().count(), 480);
+        assert_eq!(audio.progress.elapsed(), 0.01);
     }
 
     #[test]
