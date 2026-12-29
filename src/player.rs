@@ -1079,9 +1079,21 @@ impl Engine {
         }
     }
 
+    fn wake_after(&self) -> Option<Duration> {
+        if self.paused && self.audio.is_none() && self.overlap.is_none() && self.mix_probe.is_none() {
+            self.retry_at.map(|retry| retry.at.saturating_duration_since(Instant::now()))
+        } else {
+            Some(self.next_tick)
+        }
+    }
+
     fn run(mut self, rx: Receiver<Msg>) {
         loop {
-            match rx.recv_timeout(self.next_tick) {
+            let message = match self.wake_after() {
+                Some(delay) => rx.recv_timeout(delay),
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match message {
                 Ok(msg) => {
                     let shutdown = matches!(msg, Msg::Shutdown);
                     if matches!(&msg, Msg::Cmd(_)) && self.joining() && self.sink().is_some_and(Sink::empty) {
@@ -1588,6 +1600,7 @@ impl Engine {
 
     fn reset(&mut self) {
         self.stop_audio();
+        self.audio = None;
         self.gen += 1;
         self.paused = true;
         self.errors_in_row = 0;
@@ -4392,6 +4405,46 @@ mod tests {
     }
 
     #[test]
+    fn idle_engine_waits_for_messages_and_keeps_retry_deadlines() {
+        let mut engine = test_engine();
+        assert_eq!(engine.wake_after(), None);
+        engine.retry_at = Some(WaveRetry { at: Instant::now() + Duration::from_secs(3), replace: false });
+        assert!(engine.wake_after().is_some_and(|delay| delay <= Duration::from_secs(3)));
+        engine.retry_at.as_mut().unwrap().at = Instant::now();
+        assert_eq!(engine.wake_after(), Some(Duration::ZERO));
+        engine.tick();
+        assert_eq!(engine.wake_after(), None);
+        attach_mixer(&mut engine);
+        assert!(engine.wake_after().is_some());
+        engine.cmd(Cmd::Logout);
+        assert!(engine.audio.is_none());
+        assert_eq!(engine.wake_after(), None);
+        engine.paused = false;
+        assert_eq!(engine.wake_after(), Some(engine.next_tick));
+    }
+
+    #[test]
+    fn idle_player_wakes_for_controls_and_shutdown() {
+        let (tx, rx) = mpsc::channel();
+        let (events, updates) = mpsc::channel();
+        let engine_sender = tx.clone();
+        let state = Arc::new(Mutex::new(Shared::default()));
+        let snapshot = state.clone();
+        let worker = thread::spawn(move || {
+            let notify = Arc::new(move || { let _ = events.send(()); });
+            Engine::new(engine_sender, snapshot, Default::default(), notify, Default::default()).run(rx);
+        });
+        for volume in [0.4, 0.1, 0.95] {
+            tx.send(Msg::Cmd(Cmd::Volume(volume))).unwrap();
+            updates.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(state.lock().unwrap().volume, volume);
+        }
+        tx.send(Msg::Shutdown).unwrap();
+        assert!(matches!(updates.recv_timeout(Duration::from_secs(2)), Err(RecvTimeoutError::Disconnected)));
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn paused_preload_waits_for_play_without_opening_a_device() {
         for action in 0..4 {
             let mut e = test_engine();
@@ -4402,6 +4455,7 @@ mod tests {
             e.play_loaded((buf.clone(), Decoder::new(buf.reader()).unwrap()));
             e.tick();
             assert!(e.paused && e.loaded && e.audio.is_none() && e.cued.is_some());
+            assert_eq!(e.wake_after(), None);
             assert!(!e.sh().loading);
             assert!(e.sh().audio.upgrade().is_some());
             e.cmd(Cmd::Speed(1.25));
