@@ -454,13 +454,14 @@ pub(crate) struct Route<'a>{
     pub current:&'a Arc<Buf>,
     pub next:&'a Arc<Buf>,
     pub following:Option<Following>,
+    pub inference: Option<&'a super::models::Inference>,
 }
 
 #[cfg(test)]
 pub(crate) fn prepare(
     current:&Arc<Buf>,next:&Arc<Buf>,duration:f32,next_duration:f32,position:f32,seconds:u8,active:impl Fn()->bool,
 )->Result<Prepared>{
-    prepare_route(Route{current,next,following:None},duration,next_duration,position,seconds,active)
+    prepare_route(Route{current,next,following:None,inference:None},duration,next_duration,position,seconds,active)
 }
 
 #[cfg(test)]
@@ -497,7 +498,7 @@ pub(crate) fn render_route(
     active: impl Fn() -> bool,
     mut publish: impl FnMut(Prepared),
 ) -> Result<()> {
-    let Route{current,next,following}=route;
+    let Route{current,next,following,inference}=route;
     let a = song_map::read(current, duration, &active)?;
     let b = song_map::read(next, next_duration, &active)?;
     let from=(duration-30.0).max(0.0);
@@ -529,7 +530,7 @@ pub(crate) fn render_route(
             let source = decoder(current, first).ok()?;
             let (rate, channels) = (source.sample_rate(), source.channels());
             let take = ((end - first) * rate as f32).round() as usize * usize::from(channels);
-            let mut edge=Edge::analyze(source.take(take), rate, channels, first, true)?;
+            let mut edge=Edge::analyze(source.take(take), rate, channels, first, true, &active)?;
             edge.form=Some((a.clone(),0.0));
             edge.beats=tail_grid.clone().map(|b|(b,from));
             Some(edge)
@@ -537,7 +538,7 @@ pub(crate) fn render_route(
         let entering = incoming.entry(base_cue.to_bits()).or_insert_with(|| {
             let source = decoder(next, base_cue).ok()?;
             let (rate, channels) = (source.sample_rate(), source.channels());
-            let mut edge=Edge::analyze(source, rate, channels, 0.0, true)?;
+            let mut edge=Edge::analyze(source, rate, channels, 0.0, true, &active)?;
             edge.form=Some((b.clone(),base_cue));
             edge.beats=start_grid.clone().map(|b|(b,-base_cue));
             Some(edge)
@@ -717,7 +718,8 @@ pub(crate) fn render_route(
         if tried.len() == 1 {
             super::models::schedule_separation(remaining(), seconds);
         }
-        match render_pair(current, next, plan, style, (&a,&b), &mut last_input, (&in_time, &remaining)) {
+        let budget = spectral::Budget { remaining: &remaining, inference };
+        match render_pair(current, next, plan, style, (&a,&b), &mut last_input, (&in_time, budget)) {
             Ok((mix, mut cost, context)) => {
                 let VocalContext { lead, wait, decay, reply, pickup, space, last_line, .. } = context;
                 if tried.len()==1 {
@@ -845,7 +847,7 @@ impl Opening {
         if !self.matches(rate,channels,input) {
             let count=self.duration(rate,channels,input.len(),tail.len());
             let pcm=[input,&tail[..count-input.len()]].concat();
-            let stems=spectral::stems(&pcm,rate,channels,active,remaining)?;
+            let stems=spectral::stems(&pcm,rate,channels,active,Some(remaining))?;
             self.cached=Some((rate,channels,pcm,stems));
         }
         Ok(&self.cached.as_ref().ok_or("Недоступны дорожки вступления")?.3)
@@ -874,9 +876,9 @@ fn render_pair(
     mut style: Style,
     maps: (&Map,&Map),
     last_input: &mut Opening,
-    window: (&impl Fn() -> bool, &dyn Fn() -> Option<Duration>),
+    window: (&impl Fn() -> bool, spectral::Budget<'_>),
 ) -> Result<(Prepared, f32, VocalContext)> {
-    let (active, remaining) = window;
+    let (active, budget) = window;
     let mut intro = decoder(next, plan.cue)?;
     if let Some(tempo) = plan.tempo {
         intro = intro.match_tempo(tempo).ok_or("Не удалось подстроить темп")?;
@@ -956,14 +958,15 @@ fn render_pair(
         use super::arrangement::Deck;
         let closing = last_input.closing;
         let cached = plan.tempo.is_none() && last_input.matches(rate, channels, &input);
-        let exit_budget = || remaining().map(|time| if cached { time } else { time / 2 });
-        let x = spectral::stems(&left, rate, channels, active, Some(&exit_budget))?;
+        let limit = || (budget.remaining)().map(|time| if cached { time } else { time / 2 });
+        let exit = spectral::Budget { remaining: &limit, ..budget };
+        let x = spectral::stems(&left, rate, channels, active, Some(exit))?;
         let stretched;
         let y=if plan.tempo.is_some() {
-            stretched=spectral::stems(&input,rate,channels,active,Some(remaining))?;
+            stretched=spectral::stems(&input,rate,channels,active,Some(budget))?;
             &stretched
         }else{
-            last_input.native(rate,channels,&input,&after_intro,active,Some(remaining))?
+            last_input.native(rate,channels,&input,&after_intro,active,budget)?
         };
         let harmony = |s: &[f32]| super::harmony::Harmony::from_pcm(s, rate, channels);
         let (ha, hb) = (harmony(&x.other), harmony(&y.other[..count]));
@@ -1402,7 +1405,7 @@ pub(super) fn model_playback_check() -> Vec<f32> {
     let slot=Following::default();
     let long = test_track_for(44100, 120.0, 220.0, 90);
     assert!(slot.set((c.clone(),26.0)).is_ok());
-    let route=Route{current:&long,next:&b,following:Some(slot)};
+    let route=Route{current:&long,next:&b,following:Some(slot),inference:None};
     let planned=prepare_route(route,90.0,26.0,2.0,6,||true).unwrap();
     assert_eq!(planned.plan.cue, 0.0);
     let map = song_map::read(&c, 26.0, &|| false).expect("third track was not analysed");

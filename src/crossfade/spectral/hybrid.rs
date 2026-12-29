@@ -189,13 +189,14 @@ fn consensus(
 pub(super) fn split(
     audio: &[f32],
     active: &impl Fn() -> bool,
-    budget: super::Budget<'_>,
+    budget: Option<super::Budget<'_>>,
 ) -> Result<[Vec<f32>; 3], String> {
     let start = std::time::Instant::now();
     let mut tail = SharedTail::mirrored(audio);
-    let mut estimate = pass(audio, active, tail.as_mut())?;
+    let inference = budget.and_then(|b| b.inference);
+    let mut estimate = pass(audio, active, inference, tail.as_mut())?;
     let frames = audio.len() / 2;
-    let left = || budget.and_then(|get| get());
+    let left = || budget.and_then(|b| (b.remaining)());
     let mut cost = start.elapsed();
     if frames == 0 || !time_for_pass(left(), cost, frames, 11173) {
         return Ok(estimate);
@@ -214,7 +215,7 @@ pub(super) fn split(
         dst.copy_from_slice(&[src[1], src[0]]);
     }
     let start = std::time::Instant::now();
-    let mirrored = pass(&shifted, active, tail.as_mut())?;
+    let mirrored = pass(&shifted, active, inference, tail.as_mut())?;
     drop(tail);
     drop(shifted);
     cost = cost.max(start.elapsed());
@@ -233,7 +234,7 @@ pub(super) fn split(
     let start = std::time::Instant::now();
     let mut reversed: Vec<_> = audio.iter().map(|x| -x).collect();
     reversed.resize(audio.len() + 2 * 6679, 0.0);
-    let inverse = pass(&reversed, active, None)?;
+    let inverse = pass(&reversed, active, inference, None)?;
     drop(reversed);
     for (layer, observed) in estimate.iter_mut().zip(inverse) {
         for (x, y) in layer.iter_mut().zip(observed) {
@@ -266,7 +267,7 @@ pub(super) fn split(
         };
         let mut shifted = super::resample(audio, 2, RATE, rate);
         transform(&mut shifted);
-        let observed = pass(&shifted, active, None)?;
+        let observed = pass(&shifted, active, inference, None)?;
         drop(shifted);
         for (target, mut source) in varied.iter_mut().zip(observed) {
             if !active() {
@@ -317,6 +318,7 @@ impl<'a> SharedTail<'a> {
 fn pass(
     audio: &[f32],
     active: &impl Fn() -> bool,
+    inference: Option<&models::Inference>,
     mut tail: Option<&mut SharedTail<'_>>,
 ) -> Result<[Vec<f32>; 3], String> {
     let n = audio.len() / 2;
@@ -357,14 +359,9 @@ fn pass(
             layers
         } else {
             let mag = encode(&input, &fft, &win);
-            models::hybrid(&input, &mag, |xt, xs| {
-                active().then(|| {
-                    std::array::from_fn(|s| {
-                        decode(&xt[s * 2 * N..], &xs[s * 4 * PLANE..], &fft, &win)
-                    })
-                })
+            models::hybrid(&input, &mag, inference, active, |xt, xs| {
+                std::array::from_fn(|s| decode(&xt[s * 2 * N..], &xs[s * 4 * PLANE..], &fft, &win))
             })?
-            .ok_or("Подготовка сведения отменена")?
         };
         for i in 0..len {
             let phase = (i as f32 / end.saturating_sub(at).max(1) as f32).min(1.0);

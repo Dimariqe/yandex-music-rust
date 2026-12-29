@@ -374,6 +374,7 @@ struct PlaybackClock {
     position: AtomicU32,
     paused: AtomicBool,
     ready_at: AtomicU32,
+    interrupt: crate::crossfade::models::Interrupt,
 }
 
 impl PlaybackClock {
@@ -402,7 +403,13 @@ struct MixProbe {
     prepared: Option<PreparedMix>,
 }
 
-fn overlap_headroom(out: &Arc<Buf>, next: &Arc<Buf>, plan: &crate::crossfade::Plan, intro: Option<&Decoder>) -> Option<[u8; 8]> {
+fn overlap_headroom(
+    out: &Arc<Buf>,
+    next: &Arc<Buf>,
+    plan: &crate::crossfade::Plan,
+    intro: Option<&Decoder>,
+    active: &impl Fn() -> bool,
+) -> Option<[u8; 8]> {
     let length = plan.end - plan.start;
     let slices = (length * 80.0).ceil().max(1.0) as usize;
     let hold = (plan.lead_in * 1000.0).round() as u16;
@@ -418,6 +425,7 @@ fn overlap_headroom(out: &Arc<Buf>, next: &Arc<Buf>, plan: &crate::crossfade::Pl
         let count = (length * rate as f32).round() as usize;
         let mut result = Vec::with_capacity(slices);
         for i in 0..slices {
+            if !active() { return None; }
             let frames = (i+1) * count / slices - i * count / slices;
             let peak = audio.by_ref().take(frames * ch).fold(0.0_f32, |p,x| p.max(x.abs()));
             result.push(peak);
@@ -500,16 +508,18 @@ impl MixProbe {
         let alive = Arc::downgrade(&clock);
         let (send, receive) = mpsc::channel();
         thread::spawn(move || {
-            if alive.strong_count() == 0 { return; }
+            let active = || alive.strong_count() > 0;
             let edge = |buf: &Arc<Buf>, start: f32| {
+                if !active() { return None; }
                 let mut decoder = Decoder::new(buf.reader()).ok()?;
                 if start > 0.0 { decoder.try_seek(Duration::from_secs_f32(start)).ok()?; }
                 let rate = decoder.sample_rate();
                 let channels = decoder.channels();
-                Edge::read(decoder, rate, channels, start)
+                Edge::analyze(decoder, rate, channels, start, false, &active)
             };
             let plan = edge(&current, (duration - EDGE_SECONDS).max(0.0)).and_then(|out| {
                 let incoming = edge(&upcoming, 0.0)?;
+                if !active() { return None; }
                 let plan_for = if advanced {analysis::reserve} else {analysis::plan};
                 let mut plan = plan_for(&out, &incoming, duration, next_duration, seconds)?;
                 let prepare = || {
@@ -517,24 +527,32 @@ impl MixProbe {
                     if plan.cue > 0.0 { source.try_seek(Duration::from_secs_f32(plan.cue)).ok()?; }
                     if let Some(tempo) = plan.tempo { source.match_tempo(tempo) } else { Some(source) }
                 };
+                if !active() { return None; }
                 let edited = plan.cue > 0.0 || plan.tempo.is_some();
                 let mut intro = if edited { prepare() } else { None };
                 if edited && intro.is_none() {
                     plan = crate::crossfade::Plan::basic(seconds, duration, next_duration);
                 }
-                if let Some(trim) = overlap_headroom(&current, &upcoming, &plan, intro.as_ref()) {
+                if let Some(trim) = overlap_headroom(&current, &upcoming, &plan, intro.as_ref(), &active) {
                     plan.mix.trim = trim;
                 }
+                if !active() { return None; }
                 if let Some(decoder) = &mut intro { decoder.prime(); }
                 Some(PreparedMix { plan, intro, style: None })
             });
             if send.send(plan).is_err() || alive.strong_count()==0 {return;}
             if advanced {
-                let route=crate::crossfade::advanced::Route{current:&current,next:&upcoming,following};
+                let Some(inference) = alive.upgrade().map(|clock| clock.interrupt.begin()) else { return };
+                let route = crate::crossfade::advanced::Route {
+                    current: &current,
+                    next: &upcoming,
+                    following,
+                    inference: inference.as_deref(),
+                };
                 let result = crate::crossfade::advanced::render_route(
                     route, duration, next_duration,
                     || alive.upgrade().map(|clock| clock.read()), seconds,
-                    || alive.strong_count() > 0,
+                    active,
                     |mix| {
                         let _ = send.send(Some(PreparedMix { plan: mix.plan, intro: Some(mix.intro), style: Some(mix.style) }));
                     },

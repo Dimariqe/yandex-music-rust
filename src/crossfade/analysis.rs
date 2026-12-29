@@ -29,11 +29,19 @@ struct Pulse {
 }
 
 impl Edge {
+    #[cfg(test)]
     pub(crate) fn read(pcm: impl Iterator<Item = f32>, rate: u32, channels: u16, start: f32) -> Option<Self> {
-        Self::analyze(pcm, rate, channels, start, false)
+        Self::analyze(pcm, rate, channels, start, false, &|| true)
     }
 
-    pub(super) fn analyze(mut pcm: impl Iterator<Item = f32>, rate: u32, channels: u16, start: f32, studio: bool) -> Option<Self> {
+    pub(crate) fn analyze(
+        mut pcm: impl Iterator<Item = f32>,
+        rate: u32,
+        channels: u16,
+        start: f32,
+        studio: bool,
+        active: &impl Fn() -> bool,
+    ) -> Option<Self> {
         if !(8_000..=192_000).contains(&rate) || !(1..=8).contains(&channels) { return None; }
         let frames = (rate + 50) / 100;
         let hop = frames as f32 / rate as f32;
@@ -53,6 +61,7 @@ impl Edge {
         let mut bins = Vec::with_capacity(limit);
         let mut eof = false;
         'audio: for _ in 0..limit {
+            if !active() { return None; }
             let (mut sum, mut bass, mut kick, mut mid, mut high) = (0.0, 0.0, 0.0, 0.0, 0.0);
             for _ in 0..frames {
                 let mut sample = [0.0; 2];
@@ -82,9 +91,10 @@ impl Edge {
             let count = (frames * u32::from(channels)) as f32;
             bins.push(Level { rms: (sum / count).sqrt(), bass: (bass / count).sqrt(), kick: (kick / count).sqrt(), mid: (mid / count).sqrt(), high: (high / count).sqrt() });
         }
-        if bins.len() < 12 { return None; }
+        if bins.len() < 12 || !active() { return None; }
         let filtered = filter.map(super::harmony::Tonal::finish);
         let harmony = Harmony::analyze(filtered.as_deref().unwrap_or(&tonal), rate as f32 / stride as f32, studio);
+        if !active() { return None; }
         Some(Self { form:None,beats:None,bins, hop, start, eof, harmony, rhythm: super::rhythm::Rhythm::read(&tonal, rate as f32 / stride as f32) })
     }
 
@@ -987,6 +997,20 @@ pub(super) fn continuity(out: &Edge, incoming: &Edge, plan: &Plan) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_edge_stops_reading_at_the_next_analysis_frame() {
+        for studio in [false, true] {
+            let count = std::cell::Cell::new(0);
+            let audio = std::iter::from_fn(|| {
+                count.set(count.get() + 1);
+                Some(0.125)
+            });
+            let needed = || count.get() < 48_001;
+            assert!(Edge::analyze(audio, 48_000, 2, 0.0, studio, &needed).is_none());
+            assert!((48_001..=48_960).contains(&count.get()));
+        }
+    }
 
     #[test]
     #[ignore = "MUSIC_BEATS contains mono 22050 Hz signed PCM with paired .beats references"]

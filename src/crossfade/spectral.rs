@@ -203,14 +203,18 @@ fn masks([mut v, mut b, mut h, d]: [Vec<f32>; 4], magnitude: &[f32]) -> [Vec<f32
     [v, b, h]
 }
 
-pub(super) type Budget<'a> = Option<&'a dyn Fn() -> Option<std::time::Duration>>;
+#[derive(Clone, Copy)]
+pub(super) struct Budget<'a> {
+    pub remaining: &'a dyn Fn() -> Option<std::time::Duration>,
+    pub inference: Option<&'a super::models::Inference>,
+}
 
-pub(super) fn stems(pcm: &[f32], rate: u32, channels: usize, active: &impl Fn() -> bool, budget: Budget<'_>) -> Result<Stems, String> {
+pub(super) fn stems(pcm: &[f32], rate: u32, channels: usize, active: &impl Fn() -> bool, budget: Option<Budget<'_>>) -> Result<Stems, String> {
     if !(1..=2).contains(&channels) || !(8_000..=96_000).contains(&rate) {
         return Err("Неподдерживаемый формат для разделения".into());
     }
     #[cfg(test)]
-    let replay = if budget.and_then(|get| get()).is_none() && active() && super::models::hybrid_ready() {
+    let replay = if budget.and_then(|b| (b.remaining)()).is_none() && active() && super::models::hybrid_ready() {
         reference::capture_key(pcm, rate, channels)
     } else {
         None
@@ -240,7 +244,7 @@ pub(super) fn stems(pcm: &[f32], rate: u32, channels: usize, active: &impl Fn() 
     let missing=[0,1].map(|i|energy(&layers[i])<0.003*power);
     if super::models::hybrid_ready() && active() {
         let reserve = started.elapsed() + std::time::Duration::from_secs(2);
-        let enough = || budget.and_then(|get| get()).is_none_or(|left| left > reserve);
+        let enough = || budget.and_then(|b| (b.remaining)()).is_none_or(|left| left > reserve);
         let passage = if !missing[0] && enough() {
             rescue::Passage::find(&layers[0], &layers[2])
         } else {

@@ -87,21 +87,56 @@ pub(super) fn beats(spect:Vec<f32>)->Result<(Vec<f32>,Vec<f32>)>{
 }
 const MODELS:[&Model;8]=[&EVENTS,&VOCALS,&BASS,&DRUMS,&OTHER,&HYBRID,&BANK,&TRACKER];
 
-pub(super) fn hybrid<R>(input:&[f32],spectrum:&[f32],decode:impl Fn(&[f32], &[f32])->R)->Result<R>{
+pub(crate) struct Inference(ort::session::RunOptions);
+
+#[derive(Default)]
+pub(crate) struct Interrupt(OnceLock<Arc<Inference>>);
+
+impl Interrupt {
+    pub(crate) fn begin(&self) -> Option<Arc<Inference>> {
+        let options = ort::session::RunOptions::new().ok()?;
+        Some(self.0.get_or_init(|| Arc::new(Inference(options))).clone())
+    }
+}
+
+impl Drop for Interrupt {
+    fn drop(&mut self) {
+        if let Some(run) = self.0.get() {
+            let _ = run.0.terminate();
+        }
+    }
+}
+
+pub(super) fn hybrid<R>(
+    input: &[f32],
+    spectrum: &[f32],
+    inference: Option<&Inference>,
+    active: &impl Fn() -> bool,
+    decode: impl Fn(&[f32], &[f32]) -> R,
+) -> Result<R> {
     if input.iter().chain(spectrum).any(|x|!x.is_finite()){return Err("Неверный вход HTDemucs".into());}
     let generation=GENERATION.load(Ordering::Acquire);
     run(&HYBRID,|session|{
         let mix=TensorRef::from_array_view(([1usize,2,343980],input)).map_err(|e|e.to_string())?;
         let mag=TensorRef::from_array_view(([1usize,4,2048,336],spectrum)).map_err(|e|e.to_string())?;
-        let outputs=session.run(ort::inputs!["mix"=>mix,"mag"=>mag]).map_err(|e|e.to_string())?;
+        if !active() { return Ok(None); }
+        let inputs = ort::inputs!["mix" => mix, "mag" => mag];
+        let outputs = if let Some(run) = inference {
+            session.run_with_options(inputs, &run.0)
+        } else {
+            session.run(inputs)
+        };
+        if !active() { return Ok(None); }
+        let outputs = outputs.map_err(|e| e.to_string())?;
         let read=|name:&str,dims:&[i64]|->Result<&[f32]>{
             let output=outputs.get(name).ok_or("Нет выхода HTDemucs")?;
             let (shape,data)=output.try_extract_tensor::<f32>().map_err(|e|e.to_string())?;
             if shape.as_ref()!=dims || data.iter().any(|v|!v.is_finite()){return Err(format!("Повреждён выход HTDemucs {name}, {shape:?}, нечисловых значений {}",data.iter().filter(|x|!x.is_finite()).count()));}
             Ok(data)
         };
-        Ok(decode(read("xt",&[1,4,2,343980])?,read("xs",&[1,4,4,2048,336])?))
-    }).inspect_err(|error|unavailable(generation,error))
+        Ok(Some(decode(read("xt",&[1,4,2,343980])?,read("xs",&[1,4,4,2048,336])?)))
+    }).inspect_err(|error| unavailable(generation, error))?
+        .ok_or_else(|| "Подготовка сведения отменена".into())
 }
 
 fn verify(bytes: &[u8], model: &Model) -> bool {
@@ -704,6 +739,58 @@ fn estimate(model: &'static Model, magnitude: &[f32], frames: usize) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_a_render_interrupts_only_its_inference() {
+        use onnx_protobuf::{
+            GraphProto, Message, ModelProto, NodeProto, OperatorSetIdProto, TensorShapeProto,
+            TypeProto, ValueInfoProto, tensor_proto::DataType, tensor_shape_proto::Dimension,
+        };
+        let tensor = |name: &str| {
+            let mut dim = Dimension::new();
+            dim.set_dim_value(1);
+            let mut shape = TensorShapeProto::new();
+            shape.dim.push(dim);
+            let mut ty = TypeProto::new();
+            ty.mut_tensor_type().elem_type = DataType::FLOAT as i32;
+            ty.mut_tensor_type().shape = Some(shape).into();
+            ValueInfoProto { name: name.into(), type_: Some(ty).into(), ..Default::default() }
+        };
+        let model = ModelProto {
+            ir_version: 8,
+            opset_import: vec![OperatorSetIdProto { version: 13, ..Default::default() }],
+            graph: Some(GraphProto {
+                name: "test".into(),
+                input: vec![tensor("x")],
+                output: vec![tensor("y")],
+                node: vec![NodeProto {
+                    op_type: "Mul".into(),
+                    input: vec!["x".into(), "x".into()],
+                    output: vec!["y".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }).into(),
+            ..Default::default()
+        };
+        let mut session = Session::builder(environment().unwrap()).unwrap()
+            .with_intra_threads(1).unwrap()
+            .commit_from_memory(&model.write_to_bytes().unwrap()).unwrap();
+        let run = |session: &mut Session, job: &Inference| {
+            let samples = [0.25f32];
+            let input = TensorRef::from_array_view(([1usize], &samples[..])).unwrap();
+            session.run_with_options(ort::inputs![input], &job.0)
+                .map(|out| out[0].try_extract_tensor::<f32>().unwrap().1[0])
+        };
+        let first = Interrupt::default();
+        let cancelled = first.begin().unwrap();
+        let second = Interrupt::default();
+        let current = second.begin().unwrap();
+        assert_eq!(run(&mut session, &cancelled).unwrap(), 0.0625);
+        drop(first);
+        assert!(run(&mut session, &cancelled).is_err());
+        assert_eq!(run(&mut session, &current).unwrap(), 0.0625);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
