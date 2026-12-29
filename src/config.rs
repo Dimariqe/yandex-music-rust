@@ -262,7 +262,38 @@ impl Config {
     }
 
     fn parse_settings(data: &str) -> serde_json::Result<Self> {
-        let mut cfg: Self = serde_json::from_str(data)?;
+        let mut cfg: Self = serde_json::from_str(data).or_else(|error| {
+            let mut fields =
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(data)?;
+            let mut repaired = false;
+            for key in ["volume", "eq_preamp", "eq_gains", "eq_frequencies", "eq_q"] {
+                if fields.get(key).is_some_and(serde_json::Value::is_null) {
+                    fields.remove(key);
+                    repaired = true;
+                }
+            }
+            for (key, defaults) in [
+                ("eq_gains", [0.0; 10]),
+                ("eq_frequencies", crate::eq::FREQS),
+                ("eq_q", [crate::eq::DEFAULT_Q; 10]),
+            ] {
+                if let Some(values) = fields
+                    .get_mut(key)
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    for (value, default) in values.iter_mut().zip(defaults) {
+                        if value.is_null() {
+                            *value = default.into();
+                            repaired = true;
+                        }
+                    }
+                }
+            }
+            if !repaired {
+                return Err(error);
+            }
+            serde_json::from_value(serde_json::Value::Object(fields))
+        })?;
         cfg.volume = if cfg.volume.is_finite() {
             cfg.volume.clamp(0.0, 1.0)
         } else {
@@ -565,6 +596,28 @@ mod tests {
         assert!(restored.close_to_tray && !restored.discord_enabled && restored.eq_on);
         assert_eq!(restored.volume, 0.73);
         assert_eq!(restored.eq_gains, cfg.eq_gains);
+    }
+
+    #[test]
+    fn an_old_null_equalizer_setting_does_not_discard_the_rest_of_the_profile() {
+        let cfg = Config::parse_settings(
+            r#"{
+            "eq_preamp":null,"eq_q":null,"eq_gains":[-3,1,null,2,1.5,1.0,0,0,0,4],
+            "eq_frequencies":[34,140,null,500,700,2450,3000,6000,10000,16000],
+            "volume":0.0,"close_to_tray":true,"discord_enabled":false,"crossfade":false
+        }"#,
+        )
+        .unwrap();
+        assert!(cfg.close_to_tray && !cfg.discord_enabled && !cfg.crossfade);
+        assert_eq!(cfg.volume, 0.0);
+        assert_eq!(cfg.eq_preamp, 1.0);
+        assert_eq!(cfg.eq_gains[2], 0.0);
+        assert_eq!(cfg.eq_gains[3], 2.0);
+        assert_eq!(cfg.eq_frequencies[2], crate::eq::FREQS[2]);
+        assert_eq!(cfg.eq_frequencies[3], 500.0);
+        assert_eq!(cfg.eq_q, [crate::eq::DEFAULT_Q; 10]);
+        assert!(Config::parse_settings(r#"{"volume":null,"theme":[]}"#).is_err());
+        assert!(Config::parse_settings("{").is_err());
     }
 
     #[test]
