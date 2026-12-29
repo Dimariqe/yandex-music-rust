@@ -434,8 +434,19 @@ fn playlist_revision(list: &Value) -> Option<u64> {
     })
 }
 
-fn playlist_entry_track(item: &Value, mut track: Track, revision: Option<u64>, index: usize) -> Track {
-    track.playlist_slot = revision.map(|revision| Box::new(PlaylistSlot { revision, index, album: s(item.get("albumId")) }));
+fn playlist_entry_track(
+    album: Option<String>,
+    mut track: Track,
+    revision: Option<u64>,
+    index: usize,
+) -> Track {
+    track.playlist_slot = revision.map(|revision| {
+        Box::new(PlaylistSlot {
+            revision,
+            index,
+            album,
+        })
+    });
     track
 }
 
@@ -472,73 +483,183 @@ fn ordered_likes(ids: &[String], enabled: bool, fetch: impl FnMut(&[String]) -> 
     }).collect())
 }
 
-fn playlist_tracks(list: &Value, enabled: bool, fetch: impl FnMut(&[String]) -> Res<Vec<Track>>) -> Res<Vec<Track>> {
-    let Some(items) = list["tracks"].as_array() else { return Ok(Vec::new()) };
-    let revision = playlist_revision(list);
-    let mut ids = Vec::new();
-    let mut missing = std::collections::HashMap::new();
-    let mut duplicates = Vec::new();
-    let mut entries = Vec::with_capacity(items.len());
-    let mut slots = Vec::with_capacity(items.len());
-    for (index, item) in items.iter().enumerate() {
+#[derive(serde::Deserialize)]
+struct PlaylistData<T> {
+    tracks: Option<T>,
+    #[serde(flatten)]
+    metadata: Value,
+}
+
+#[derive(Default)]
+struct PlaylistRows {
+    enabled: bool,
+    ids: Vec<String>,
+    missing: std::collections::HashMap<String, usize>,
+    duplicates: Vec<(usize, usize)>,
+    entries: Vec<(usize, Option<String>)>,
+    slots: Vec<Option<Track>>,
+}
+
+impl<'de> serde::Deserialize<'de> for PlaylistRows {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Rows;
+        impl<'de> serde::de::Visitor<'de> for Rows {
+            type Value = PlaylistRows;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("список треков")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<PlaylistRows, A::Error> {
+                let mut rows = PlaylistRows {
+                    enabled: crate::anticensor::enabled(),
+                    ..PlaylistRows::default()
+                };
+                let mut index = 0;
+                while let Some(item) = seq.next_element::<Value>()? {
+                    rows.push(index, &item);
+                    index += 1;
+                }
+                Ok(rows)
+            }
+        }
+        deserializer.deserialize_seq(Rows)
+    }
+}
+
+impl PlaylistRows {
+    fn push(&mut self, index: usize, item: &Value) {
+        let enabled = self.enabled;
         let nested = item.get("track").filter(|r| r.is_object());
-        if advertised(item) || nested.is_some_and(advertised) { continue; }
+        if advertised(item) || nested.is_some_and(advertised) {
+            return;
+        }
         let row = nested.unwrap_or(item);
         let unavailable = item["available"] == false || row["available"] == false;
-        if unavailable && !enabled { continue; }
+        if unavailable && !enabled {
+            return;
+        }
         let own_id = row["id"].is_number() || row["id"].is_string();
         let track = if !unavailable && row["title"].as_str().is_none_or(str::is_empty) {
-            let Some(id) = s(row.get("id")).or_else(|| s(item.get("id"))) else { continue };
-            let first = *missing.entry(id.clone()).or_insert(slots.len());
-            if first == slots.len() {
-                ids.push(id);
+            let Some(id) = s(row.get("id")).or_else(|| s(item.get("id"))) else {
+                return;
+            };
+            let first = *self.missing.entry(id.clone()).or_insert(self.slots.len());
+            if first == self.slots.len() {
+                self.ids.push(id);
             } else {
-                duplicates.push((first, slots.len()));
+                self.duplicates.push((first, self.slots.len()));
             }
             None
         } else if own_id && (!unavailable || row["available"] == false) {
             crate::anticensor::list_track(row, enabled)
         } else {
-            let Some(id) = s(row.get("id")).or_else(|| s(item.get("id"))) else { continue };
+            let Some(id) = s(row.get("id")).or_else(|| s(item.get("id"))) else {
+                return;
+            };
             let mut metadata = row.clone();
             metadata["id"] = json!(id);
             if unavailable { metadata["available"] = json!(false); }
             crate::anticensor::list_track(&metadata, enabled)
         };
-        entries.push(index);
-        slots.push(track);
+        self.entries.push((index, s(item.get("albumId"))));
+        self.slots.push(track);
     }
-    fill_tracks(&ids, &missing, &mut slots, fetch)?;
-    if enabled {
-        for (id, index) in missing {
-            if slots[index].is_none() {
-                slots[index] = crate::anticensor::list_track(&json!({"id":id}), true);
+
+    fn finish(
+        self,
+        revision: Option<u64>,
+        fetch: impl FnMut(&[String]) -> Res<Vec<Track>>,
+    ) -> Res<Vec<Track>> {
+        let Self {
+            enabled,
+            ids,
+            missing,
+            duplicates,
+            entries,
+            mut slots,
+        } = self;
+        fill_tracks(&ids, &missing, &mut slots, fetch)?;
+        if enabled {
+            for (id, index) in missing {
+                if slots[index].is_none() {
+                    slots[index] = crate::anticensor::list_track(&json!({"id":id}), true);
+                }
             }
         }
+        for (first, index) in duplicates {
+            slots[index] = slots[first].clone();
+        }
+        Ok(slots
+            .into_iter()
+            .zip(entries)
+            .filter_map(|(track, (index, album))| {
+                let mut track = track?;
+                if track.album_id.is_none() {
+                    track.album_id = album.clone();
+                }
+                Some(playlist_entry_track(album, track, revision, index))
+            })
+            .collect())
     }
-    for (first, index) in duplicates {
-        slots[index] = slots[first].clone();
-    }
-    Ok(slots.into_iter().zip(entries).filter_map(|(track, index)| {
-        let mut track = track?;
-        let item = &items[index];
-        if track.album_id.is_none() { track.album_id = s(item.get("albumId")); }
-        Some(playlist_entry_track(item, track, revision, index))
-    }).collect())
 }
 
+#[derive(serde::Deserialize)]
+struct PlaylistKey {
+    id: Option<Value>,
+    #[serde(rename = "albumId")]
+    album: Option<Value>,
+    track: Option<FavoriteId>,
+}
+
+impl PlaylistData<Vec<Option<PlaylistKey>>> {
+    fn remove_index(&self, track: &Track) -> Res<usize> {
+        let items = self.tracks.as_ref().ok_or("нет списка треков")?;
+        let slot = track
+            .playlist_slot
+            .as_ref()
+            .ok_or("Нет ревизии показанного плейлиста. Обновите список")?;
+        if playlist_revision(&self.metadata) != Some(slot.revision) {
+            return Err("Плейлист изменился. Выберите трек ещё раз после обновления".into());
+        }
+        let item = items
+            .get(slot.index)
+            .and_then(Option::as_ref)
+            .ok_or("трек уже отсутствует в плейлисте")?;
+        let id = s(item.id.as_ref()).or_else(|| s(item.track.as_ref()?.id.as_ref()));
+        if id.as_ref() != Some(&track.id) || s(item.album.as_ref()) != slot.album {
+            return Err("Запись плейлиста изменилась. Обновите список".into());
+        }
+        Ok(slot.index)
+    }
+}
+
+#[cfg(test)]
+fn playlist_tracks(
+    list: &Value,
+    enabled: bool,
+    fetch: impl FnMut(&[String]) -> Res<Vec<Track>>,
+) -> Res<Vec<Track>> {
+    let mut rows = PlaylistRows {
+        enabled,
+        ..PlaylistRows::default()
+    };
+    if let Some(items) = list["tracks"].as_array() {
+        for (index, item) in items.iter().enumerate() {
+            rows.push(index, item);
+        }
+    }
+    rows.finish(playlist_revision(list), fetch)
+}
+
+#[cfg(test)]
 fn playlist_remove_index(list: &Value, track: &Track) -> Res<usize> {
-    let items = list.get("tracks").and_then(Value::as_array).ok_or("нет списка треков")?;
-    let slot = track.playlist_slot.as_ref().ok_or("Нет ревизии показанного плейлиста. Обновите список")?;
-    if playlist_revision(list) != Some(slot.revision) {
-        return Err("Плейлист изменился. Выберите трек ещё раз после обновления".into());
-    }
-    let item = items.get(slot.index).ok_or("трек уже отсутствует в плейлисте")?;
-    let id = s(item.get("id")).or_else(|| s(item.pointer("/track/id")));
-    if id.as_ref() != Some(&track.id) || s(item.get("albumId")) != slot.album {
-        return Err("Запись плейлиста изменилась. Обновите список".into());
-    }
-    Ok(slot.index)
+    let data: PlaylistData<Vec<Option<PlaylistKey>>> =
+        serde_json::from_value(list.clone()).map_err(|e| e.to_string())?;
+    data.remove_index(track)
 }
 
 #[cfg(test)]
@@ -546,7 +667,12 @@ fn playlist_remove_index(list: &Value, track: &Track) -> Res<usize> {
 fn removal_uses_unfiltered_server_order() {
     let track = parse_track(&json!({"id": 7, "title": "A"})).unwrap();
     let list = json!({"revision":12,"tracks":[{"id":1,"available":false},{"id":7,"albumId":3},{"id":7,"albumId":3}]});
-    let selected = playlist_entry_track(&list["tracks"][2], track.clone(), Some(12), 2);
+    let selected = playlist_entry_track(
+        s(list["tracks"][2].get("albumId")),
+        track.clone(),
+        Some(12),
+        2,
+    );
     assert_eq!(playlist_remove_index(&list, &selected), Ok(2));
     let mut changed = list.clone();
     changed["revision"] = json!("12");
@@ -1020,7 +1146,7 @@ mod playlist_write_tests {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let t = parse_track(&json!({"id": 13, "title": "A"})).unwrap();
-            let t = playlist_entry_track(&json!({"albumId":20}), t, Some(8), 1);
+            let t = playlist_entry_track(Some("20".into()), t, Some(8), 1);
             let _ = tx.send(api.remove_from_playlist("42", "5", &t));
         });
         revision(
@@ -1039,6 +1165,111 @@ mod playlist_write_tests {
         req.respond(412, "{}");
         assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().is_err());
         server.assert_idle();
+    }
+
+    #[test]
+    fn playlist_reader_keeps_original_slots_when_revision_follows_the_tracks() {
+        let server = Server::new();
+        let api = server.api();
+        let read = std::thread::spawn(move || api.playlist("42", "5", &Load::default()));
+        revision(
+            &server,
+            r#"{"result":{"tracks":[
+            {"id":5,"isAd":true},
+            {"track":{"id":8,"title":"first","albums":[{"id":97}]},"albumId":19},
+            {"id":9,"track":{"id":9,"contentType":"advertisement"}},
+            {"id":8,"track":{"id":8,"title":"last"},"albumId":"21"}
+        ],"cover":{"itemsUri":["a","b"]},"kind":5,"owner":{"uid":42},"title":"four","revision":"123"}}"#,
+        );
+        let (playlist, tracks) = read.join().unwrap().unwrap();
+        assert_eq!(playlist.covers, ["a", "b"]);
+        assert_eq!(playlist.title, "four");
+        assert_eq!(playlist.uid, "42");
+        assert_eq!(tracks.len(), 2);
+        for (track, (full, expected, album)) in
+            tracks.iter().zip([("8:97", 1, "19"), ("8:21", 3, "21")])
+        {
+            assert_eq!(track.full_id(), full);
+            let slot = track.playlist_slot.as_ref().unwrap();
+            assert_eq!(slot.revision, 123);
+            assert_eq!(slot.index, expected);
+            assert_eq!(slot.album.as_deref(), Some(album));
+        }
+        server.assert_idle();
+    }
+
+    #[test]
+    fn playlist_writes_reject_truncated_or_declined_acknowledgements_without_retry() {
+        for body in [
+            r#"{"result":{"tracks":[{"id":13}"#,
+            r#"{"error":{"name":"denied"}}"#,
+            "{} trailing",
+        ] {
+            let server = Server::new();
+            let response = start_insert(&server);
+            revision(
+                &server,
+                r#"{"result":{"tracks":[{"id":13}],"revision":"64"}}"#,
+            );
+            insert(&server, "64").respond(200, body);
+            assert!(response
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .is_err());
+            server.assert_idle();
+        }
+    }
+
+    #[test]
+    fn playlist_does_not_remove_a_replaced_or_missing_row_with_a_reused_revision() {
+        for row in [
+            json!({"id":"8","albumId":"4"}),
+            json!({"track":{"id":"7"},"albumId":8}),
+            json!({"id":7}),
+            Value::Null,
+        ] {
+            let server = Server::new();
+            let api = server.api();
+            let mut selected = Track {
+                id: "7".into(),
+                ..Track::default()
+            };
+            selected = playlist_entry_track(Some("4".into()), selected, Some(11), 1);
+            let check = std::thread::spawn(move || api.remove_from_playlist("42", "5", &selected));
+            let list = json!({"result":{"revision":11,"tracks":[{"id":7,"albumId":4},row]}});
+            revision(&server, &list.to_string());
+            assert!(check.join().unwrap().is_err());
+            server.assert_idle();
+        }
+    }
+
+    #[test]
+    fn visibility_checks_the_owner_kind_and_state_in_raw_and_wrapped_replies() {
+        for (body, expected) in [
+            (
+                r#"{"result":{"kind":"5","uid":42,"visibility":"private","tracks":[{}]}}"#,
+                true,
+            ),
+            (
+                r#"{"kind":5,"owner":{"uid":42},"tracks":[{}],"isPublic":false}"#,
+                true,
+            ),
+            (r#"{"kind":5,"uid":42,"visibility":"public"}"#, false),
+            (r#"{"kind":5,"uid":42}"#, false),
+            (r#"{"kind":6,"uid":42,"visibility":"private"}"#, false),
+            (r#"{"kind":5,"uid":43,"visibility":"private"}"#, false),
+        ] {
+            let server = Server::new();
+            let api = server.api();
+            let check = std::thread::spawn(move || api.playlist_visibility("42", "5", false));
+            let post = server.request();
+            assert_eq!(post.method, "POST");
+            assert_eq!(post.path, "/users/42/playlists/5/visibility?value=private");
+            post.respond(200, "{}");
+            revision(&server, body);
+            assert_eq!(check.join().unwrap().is_ok(), expected);
+            server.assert_idle();
+        }
     }
 
     #[test]
@@ -1920,10 +2151,6 @@ impl Api {
         Ok(v.get_mut("result").map(Value::take).unwrap_or(Value::Null))
     }
 
-    fn get(&self, path: &str, query: &[(&str, &str)]) -> Res<Value> {
-        self.send(self.req(Method::GET, path).query(query))
-    }
-
     pub fn account(&self) -> Result<Account, AccountError> {
         let (status, text) = self.send_text(self.req(Method::GET, "/account/status"))
             .map_err(AccountError::Unavailable)?;
@@ -2389,19 +2616,42 @@ impl Api {
         })
     }
 
-    async fn favorites<T: serde::de::DeserializeOwned>(&self, uid: &str, kind: &str) -> Res<T> {
+    fn typed_result<T: serde::de::DeserializeOwned>(
+        (status, text): (reqwest::StatusCode, String),
+    ) -> Res<T> {
         #[derive(serde::Deserialize)]
         struct Answer<T> {
             result: T,
         }
-        let request = self.req(Method::GET, &format!("/users/{uid}/likes/{kind}"));
-        let (status, text) = Load::get_text(request, 64 << 20).await?;
         if !status.is_success() {
             Self::parse_result(status, &text)?;
         }
         serde_json::from_str::<Answer<T>>(&text)
             .map(|v| v.result)
             .map_err(|error| error.to_string())
+    }
+
+    fn playlist_commit((status, text): (reqwest::StatusCode, String)) -> Res<()> {
+        if !status.is_success() {
+            return Self::parse_result(status, &text).map(drop);
+        }
+        #[derive(serde::Deserialize)]
+        struct Answer {
+            error: Option<Value>,
+        }
+        let response = serde_json::from_str::<Answer>(&text)
+            .map_err(|_| format!("HTTP {status}: {}", short(&text)))?;
+        if let Some(error) = response.error {
+            return Err(s(error.get("message"))
+                .or_else(|| s(error.get("name")))
+                .unwrap_or_else(|| "Сервер отклонил изменение".into()));
+        }
+        Ok(())
+    }
+
+    async fn favorites<T: serde::de::DeserializeOwned>(&self, uid: &str, kind: &str) -> Res<T> {
+        let request = self.req(Method::GET, &format!("/users/{uid}/likes/{kind}"));
+        Self::typed_result(Load::get_text(request, 64 << 20).await?)
     }
 
     /// Понравившиеся плейлисты как цели: playlist:UID:KIND.
@@ -2825,10 +3075,15 @@ impl Api {
     }
 
     pub fn playlist(&self, uid: &str, kind: &str, load: &Load) -> Res<(Playlist, Vec<Track>)> {
-        let v = load.wait(self.get_result(&format!("/users/{uid}/playlists/{kind}"), 128 << 20))?;
-        let pl = parse_playlist(&v).ok_or("нет данных о плейлисте")?;
-        let enabled = crate::anticensor::enabled();
-        let tracks = playlist_tracks(&v, enabled, |chunk| self.track_page(chunk, enabled, load))?;
+        let request = self.req(Method::GET, &format!("/users/{uid}/playlists/{kind}"));
+        let data: PlaylistData<PlaylistRows> =
+            Self::typed_result(load.wait(Load::get_text(request, 128 << 20))?)?;
+        let pl = parse_playlist(&data.metadata).ok_or("нет данных о плейлисте")?;
+        let rows = data.tracks.unwrap_or_default();
+        let enabled = rows.enabled;
+        let tracks = rows.finish(playlist_revision(&data.metadata), |chunk| {
+            self.track_page(chunk, enabled, load)
+        })?;
         Ok((pl, tracks))
     }
 
@@ -2844,8 +3099,26 @@ impl Api {
         let path = format!("/users/{uid}/playlists/{kind}");
         let (status, _) = self.send_text(self.desktop_req(Method::POST, &format!("{path}/visibility")).query(&[("value", target)]))?;
         if !status.is_success() { return Err(format!("HTTP {status}")); }
-        let saved = self.get_raw(&path)?;
-        if parse_playlist(&saved).and_then(|p| p.public) != Some(public) {
+        #[derive(serde::Deserialize)]
+        struct Response {
+            result: Option<PlaylistData<serde::de::IgnoredAny>>,
+            #[serde(rename = "tracks")]
+            _tracks: Option<serde::de::IgnoredAny>,
+            #[serde(flatten)]
+            metadata: Value,
+        }
+        let (status, text) = self.send_text(self.desktop_req(Method::GET, &path))?;
+        if !status.is_success() {
+            return Err(format!("HTTP {status}: {}", short(&text)));
+        }
+        let response = serde_json::from_str::<Response>(&text).map_err(|e| e.to_string())?;
+        let data = response
+            .result
+            .map(|item| item.metadata)
+            .unwrap_or(response.metadata);
+        if !parse_playlist(&data)
+            .is_some_and(|p| p.public == Some(public) && p.uid == uid && p.kind == kind)
+        {
             return Err("Сервер не подтвердил доступ к плейлисту".into());
         }
         Ok(())
@@ -2891,7 +3164,9 @@ impl Api {
         .map_err(|e| e.to_string())?;
         let path = format!("/users/{uid}/playlists/{kind}");
         let insert = || {
-            let revision = playlist_revision(&self.get(&path, &[])?)
+            let saved: PlaylistData<serde::de::IgnoredAny> =
+                Self::typed_result(self.send_text(self.req(Method::GET, &path))?)?;
+            let revision = playlist_revision(&saved.metadata)
                 .ok_or("нет ревизии плейлиста")?
                 .to_string();
             self.send_text(
@@ -2904,40 +3179,63 @@ impl Api {
             )
         };
         let response = insert()?;
-        let (status, text) = if response.0.as_u16() == 412 {
-            insert()?
+        if response.0.as_u16() == 412 {
+            drop(response);
+            Self::playlist_commit(insert()?)
         } else {
-            response
-        };
-        Self::parse_result(status, &text).map(|_| ())
+            Self::playlist_commit(response)
+        }
     }
 
     /// Индекс и ревизия должны относиться к одному снимку плейлиста.
     pub fn remove_from_playlist(&self, uid: &str, kind: &str, t: &Track) -> Res<()> {
-        let v = self.get(&format!("/users/{uid}/playlists/{kind}"), &[])?;
-        let revision = playlist_revision(&v)
+        let request = self.req(Method::GET, &format!("/users/{uid}/playlists/{kind}"));
+        let data: PlaylistData<Vec<Option<PlaylistKey>>> =
+            Self::typed_result(self.send_text(request)?)?;
+        let revision = playlist_revision(&data.metadata)
             .ok_or("нет ревизии плейлиста")?
             .to_string();
-        let at = playlist_remove_index(&v, t)?;
+        let at = data.remove_index(t)?;
+        drop(data);
         let mut item = json!({ "id": t.id });
         if let Some(a) = t.playlist_slot.as_ref().and_then(|slot| slot.album.as_ref()).or(t.album_id.as_ref()) {
             item["albumId"] = json!(a);
         }
-        let diff = json!([{ "op": "delete", "from": at, "to": at + 1, "tracks": [item] }]).to_string();
-        self.send(
-            self.req(Method::POST, &format!("/users/{uid}/playlists/{kind}/change-relative"))
-                .form(&[("kind", kind), ("revision", revision.as_str()), ("diff", diff.as_str())]),
+        let diff =
+            json!([{ "op": "delete", "from": at, "to": at + 1, "tracks": [item] }]).to_string();
+        Self::playlist_commit(
+            self.send_text(
+                self.req(
+                    Method::POST,
+                    &format!("/users/{uid}/playlists/{kind}/change-relative"),
+                )
+                .form(&[
+                    ("kind", kind),
+                    ("revision", revision.as_str()),
+                    ("diff", diff.as_str()),
+                ]),
+            )?,
         )
-        .map(|_| ())
     }
 
     /// Название (`name`) или описание (`description`) плейлиста.
     pub fn set_playlist_field(&self, uid: &str, kind: &str, field: &str, value: &str) -> Res<()> {
-        self.send(self.req(Method::POST, &format!("/users/{uid}/playlists/{kind}/{field}")).query(&[("value", value)])).map(|_| ())
+        Self::playlist_commit(
+            self.send_text(
+                self.req(
+                    Method::POST,
+                    &format!("/users/{uid}/playlists/{kind}/{field}"),
+                )
+                .query(&[("value", value)]),
+            )?,
+        )
     }
 
     pub fn delete_playlist(&self, uid: &str, kind: &str) -> Res<()> {
-        self.send(self.req(Method::POST, &format!("/users/{uid}/playlists/{kind}/delete"))).map(|_| ())
+        Self::playlist_commit(self.send_text(self.req(
+            Method::POST,
+            &format!("/users/{uid}/playlists/{kind}/delete"),
+        ))?)
     }
 
     fn playlist_cover_body(file: &str, boundary: &str) -> Res<Vec<u8>> {
