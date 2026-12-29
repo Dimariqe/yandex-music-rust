@@ -798,6 +798,12 @@ struct PendingSeek {
     cancel: crate::stream::ReadCancel,
 }
 
+#[derive(Clone, Copy)]
+struct WaveRetry {
+    at: Instant,
+    replace: bool,
+}
+
 struct Engine {
     tx: Sender<Msg>,
     bg: Sender<Job>,
@@ -853,7 +859,8 @@ struct Engine {
     listen: Option<Listen>,
     fetching: bool,
     batch_gen: u64,
-    retry_at: Option<Instant>,
+    retry_at: Option<WaveRetry>,
+    refresh_pending: bool,
     rules: crate::playback_rules::PlaybackRules,
     wave_history: crate::playback_rules::WaveHistory,
     recorded_current: bool,
@@ -944,6 +951,7 @@ impl Engine {
             fetching: false,
             batch_gen: 0,
             retry_at: None,
+            refresh_pending: false,
             rules: Default::default(),
             wave_history: Default::default(),
             recorded_current: false,
@@ -1427,6 +1435,7 @@ impl Engine {
         self.fetching = false;
         self.batch_gen += 1;
         self.retry_at = None;
+        self.refresh_pending = false;
         self.empty_batches = 0;
         self.filtered_cursor = None;
         self.batch_id.clear();
@@ -1539,11 +1548,9 @@ impl Engine {
         }
         #[cfg(windows)]
         self.check_output();
-        if let Some(at) = self.retry_at {
-            if Instant::now() >= at {
-                self.retry_at = None;
-                self.fetch_batch();
-            }
+        if let Some(retry) = self.retry_at.filter(|retry| Instant::now() >= retry.at) {
+            self.retry_at = None;
+            self.fetch_batch_with(retry.replace);
         }
         if self.overlap.as_ref().is_some_and(|overlap| self.prefetch_target().is_none_or(|t| t.id != overlap.track_id)) {
             self.cancel_overlap(OverlapExit::Resume);
@@ -1679,12 +1686,21 @@ impl Engine {
                 }
                 self.fetching = false;
                 match res {
-                    Ok(b) => self.on_batch(b, replace),
+                    Ok(b) => {
+                        let refresh = std::mem::take(&mut self.refresh_pending);
+                        self.on_batch(b, replace);
+                        if refresh && !self.fetching {
+                            self.refresh_wave();
+                        }
+                    }
                     Err(e) => {
                         feedbacks.append(&mut self.deferred);
                         self.deferred = feedbacks;
                         self.error(format!("Не удалось получить треки волны: {e}"));
-                        self.retry_at = Some(Instant::now() + Duration::from_secs(5));
+                        self.retry_at = Some(WaveRetry {
+                            at: Instant::now() + Duration::from_secs(5),
+                            replace,
+                        });
                     }
                 }
             }
@@ -2138,6 +2154,7 @@ impl Engine {
         let Some(api) = self.api.clone() else { return };
         self.fetching = true;
         self.retry_at = None;
+        self.refresh_pending = false;
         if self.played_station != station {
             self.played_station = station.clone();
             if matches!(self.source, Source::Wave) {
@@ -2191,7 +2208,7 @@ impl Engine {
         }
         self.merge_likes(b.liked);
         if replace {
-            self.queue.clear();
+            self.queue.retain(|t| t.user_requested && t.batch_id.is_empty());
             self.prefetch = None;
         }
         let cursor = b.tracks.last().map(Track::full_id);
@@ -2208,13 +2225,19 @@ impl Engine {
             self.filtered_cursor = cursor;
             self.empty_batches += 1;
             if self.empty_batches < 4 {
-                self.retry_at = Some(Instant::now() + Duration::from_millis(450));
+                self.retry_at = Some(WaveRetry {
+                    at: Instant::now() + Duration::from_millis(450),
+                    replace: false,
+                });
             } else {
                 self.error("Волна пока не нашла треков с этими фильтрами");
             }
         } else {
             self.empty_batches = 0;
             self.filtered_cursor = None;
+            if replace && before > 0 {
+                self.queue.make_contiguous()[..=before].rotate_right(1);
+            }
         }
         if replace {
             self.advance(End::Restart);
@@ -2264,6 +2287,9 @@ impl Engine {
     fn refresh_wave(&mut self) {
         if self.list.is_some() || self.source.station().is_none() || self.session.is_empty() {
             return;
+        }
+        if self.fetching && !self.deferred.is_empty() {
+            self.refresh_pending = true;
         }
         self.queue.retain(|t| t.batch_id.is_empty() || t.revisiting);
         if let Some((id, _)) = &self.prefetch {
@@ -3195,6 +3221,83 @@ mod tests {
         assert_eq!(engine.session, "same-session");
         assert_eq!(engine.deferred, vec![older, newer]);
         assert!(!engine.fetching && engine.retry_at.is_some());
+    }
+
+
+    #[test]
+    fn retry_keeps_wave_replacement_until_the_listener_changes_source() {
+        for replace in [false, true] {
+            let mut e = test_engine();
+            e.current = Some(test_song(1));
+            e.fetching = true;
+            let gen = e.batch_gen;
+            e.handle(Msg::Batch {
+                res: Err("offline".into()), feedbacks: Vec::new(), replace, gen,
+            });
+            let retry = e.retry_at.unwrap();
+            assert_eq!(retry.replace, replace);
+            e.cmd(Cmd::TrackWave(test_song(2)));
+            assert!(e.retry_at.is_none());
+            e.handle(Msg::Batch {
+                res: Ok(wave_batch(&[3, 4])), feedbacks: Vec::new(), replace, gen,
+            });
+            assert_eq!(e.current.as_ref().unwrap().id, "2");
+            assert!(e.queue.is_empty());
+        }
+    }
+
+    fn wave_batch(ids: &[u32]) -> Batch {
+        Batch {
+            tracks: ids.iter().map(|&id| {
+                let mut track = test_song(id);
+                track.batch_id = "batch".into();
+                track
+            }).collect(),
+            batch_id: "batch".into(),
+            liked: Vec::new(),
+            session: "fixture".into(),
+            seeds: None,
+        }
+    }
+
+    #[test]
+    fn replacing_wave_preserves_the_manual_queue_created_during_loading() {
+        for stop in [true, false] {
+            let mut e = test_engine();
+            e.rules.stop_at_end = stop;
+            e.current = Some(test_song(1));
+            e.queue.push_back(test_song(2));
+            e.cmd(Cmd::Wave(Source::Wave));
+            e.cmd(Cmd::Enqueue { track: test_song(91), next: false });
+            e.cmd(Cmd::Enqueue { track: test_song(92), next: true });
+            e.on_batch(wave_batch(&[3, 4, 5, 92]), true);
+            assert_eq!(e.current.as_ref().unwrap().id, "3");
+            assert_eq!(e.queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["92", "91", "4", "5"]);
+            for id in ["92", "91"] {
+                e.advance(End::Finished);
+                assert_eq!(e.current.as_ref().unwrap().id, id);
+            }
+            e.advance(End::Finished);
+            assert_eq!(e.current.as_ref().map(|t| t.id.as_str()), (!stop).then_some("4"));
+        }
+    }
+
+    #[test]
+    fn skipping_during_refill_starts_one_track_before_refreshing_suggestions() {
+        let mut e = test_engine();
+        e.session = "fixture".into();
+        e.current = Some(test_song(2));
+        e.fetching = true;
+        e.deferred.push(serde_json::json!({"event":{"type":"skip","trackId":"2"}}));
+        e.cmd(Cmd::Next);
+        assert!(e.current.is_none() && e.fetching);
+        e.handle(Msg::Batch {
+            res: Ok(wave_batch(&[3, 4, 5])), feedbacks: Vec::new(), replace: false, gen: e.batch_gen,
+        });
+        assert_eq!(e.current.as_ref().unwrap().id, "3");
+        assert!(e.queue.is_empty());
+        assert_eq!(e.deferred.len(), 1);
+        assert_eq!(e.rotor_queue(), ["3"]);
     }
 
     #[test]
