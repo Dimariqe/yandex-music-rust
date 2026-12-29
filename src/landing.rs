@@ -2,7 +2,7 @@
 //! Скелет (`/landing/skeleton/<id>`) задаёт порядок блоков и вкладки, каждый блок
 //! грузится отдельно по своему `source.uri`, как у официального приложения.
 
-use crate::api::{album_kind_word, hex_color, merged, parse_album, parse_artist, parse_playlist, parse_track, str_of, Track};
+use crate::api::{album_kind_word, hex_color, parse_album, parse_album_fields, parse_artist, parse_playlist, parse_playlist_fields, parse_track, str_of, Track};
 use serde_json::Value;
 
 /// Блок скелета: что за блок и откуда брать данные.
@@ -86,28 +86,22 @@ pub struct Banner {
     pub ad: bool,
 }
 
-fn defs(v: &Value) -> Vec<BlockDef> {
-    v.as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|b| {
-                    let d = b.get("data").cloned().unwrap_or(Value::Null);
-                    if crate::api::advertised(b) || crate::api::advertised(&d)
-                        || matches!(b.get("type")?.as_str()?, "SPECIAL" | "EDITORIAL_PROMOTIONS" | "PLUS" | "PLUS_PROMO") {
-                        return None;
-                    }
-                    Some(BlockDef {
-                        id: str_of(b, "id"),
-                        kind: b.get("type")?.as_str()?.to_string(),
-                        title: str_of(&d, "title").trim().to_string(),
-                        desc: str_of(&d, "description"),
-                        uri: d.pointer("/source/uri").and_then(|u| u.as_str()).map(String::from),
-                        more: d.get("viewAllAction").is_some(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+fn block_def(block: &Value) -> Option<BlockDef> {
+    let kind = block.get("type")?.as_str()?;
+    let data = block.get("data").unwrap_or(&Value::Null);
+    if matches!(kind, "SPECIAL" | "EDITORIAL_PROMOTIONS" | "PLUS" | "PLUS_PROMO")
+        || crate::api::advertised(block) || crate::api::advertised(data)
+    {
+        return None;
+    }
+    Some(BlockDef {
+        id: str_of(block, "id"),
+        kind: kind.to_owned(),
+        title: str_of(data, "title").trim().to_owned(),
+        desc: str_of(data, "description"),
+        uri: data.pointer("/source/uri").and_then(Value::as_str).map(str::to_owned),
+        more: data.get("viewAllAction").is_some(),
+    })
 }
 
 /// Скелет страницы; вкладки с подписями и обложками приходят отдельным запросом.
@@ -115,10 +109,10 @@ pub fn parse_skeleton(v: &Value, tabs: Option<&Value>) -> Skeleton {
     let mut sk = Skeleton::default();
     for b in v.get("blocks").and_then(|b| b.as_array()).into_iter().flatten() {
         if b.get("type").and_then(|t| t.as_str()) != Some("TABS") {
-            sk.head.extend(defs(&Value::Array(vec![b.clone()])));
+            sk.head.extend(block_def(b));
             continue;
         }
-        let d = b.get("data").cloned().unwrap_or(Value::Null);
+        let d = b.get("data").unwrap_or(&Value::Null);
         sk.selected = d.get("selectedTabIndex").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
         for t in d.get("tabs").and_then(|t| t.as_array()).into_iter().flatten() {
             let id = str_of(t, "id");
@@ -131,7 +125,7 @@ pub fn parse_skeleton(v: &Value, tabs: Option<&Value>) -> Skeleton {
                     .and_then(|c| c.as_array())
                     .map(|a| a.iter().filter_map(|c| c.as_str().map(String::from)).collect())
                     .unwrap_or_default(),
-                blocks: defs(t.get("blocks").unwrap_or(&Value::Null)),
+                blocks: t.get("blocks").and_then(Value::as_array).into_iter().flatten().filter_map(block_def).collect(),
             });
         }
     }
@@ -189,14 +183,15 @@ fn concert_date(iso: &str) -> Option<(String, String, String)> {
     Some((MONTHS_SHORT[m as usize - 1].into(), d.to_string(), WEEKDAYS[weekday(y, m, d)].into()))
 }
 
-fn album_lcard(v: &Value) -> Option<LCard> {
-    let a = parse_album(v)?;
+fn album_lcard(data: &Value) -> Option<LCard> {
+    let v = data.get("album")?;
+    let a = parse_album_fields(v, data)?;
     let explicit = v.get("contentWarning").and_then(|c| c.as_str()) == Some("explicit");
     Some(LCard {
-        title: a.title.clone(),
-        subtitle: a.artists.clone(),
+        title: a.title,
+        subtitle: a.artists,
         sub2: if a.kind == "single" { "Сингл".into() } else { String::new() },
-        covers: a.cover.iter().cloned().collect(),
+        covers: a.cover.into_iter().collect(),
         explicit,
         target: format!("album:{}", a.id),
         ..Default::default()
@@ -207,20 +202,20 @@ fn album_lcard(v: &Value) -> Option<LCard> {
 fn item_card(it: &Value) -> Option<LCard> {
     let d = it.get("data").unwrap_or(it);
     match it.get("type").and_then(|t| t.as_str()).unwrap_or("") {
-        "album_item" => album_lcard(&merged(d, "album")?),
+        "album_item" => album_lcard(d),
         "non_music_album_item" => {
-            let mut c = album_lcard(&merged(d, "album")?)?;
+            let mut c = album_lcard(d)?;
             c.likes = d.get("likesCount").and_then(|x| x.as_u64());
             c.sub2 = String::new();
             Some(c)
         }
         "liked_playlist_item" | "playlist_item" | "personal_playlist_item" => {
-            let p = parse_playlist(&merged(d, "playlist")?)?;
+            let p = parse_playlist_fields(d.get("playlist")?, d)?;
             Some(LCard {
-                title: p.title.clone(),
+                title: p.title,
                 subtitle: str_of(d, "description"),
                 likes: d.get("likesCount").and_then(|x| x.as_u64()),
-                covers: p.covers.clone(),
+                covers: p.covers,
                 target: format!("playlist:{}:{}", p.uid, p.kind),
                 ..Default::default()
             })
@@ -251,9 +246,9 @@ fn item_card(it: &Value) -> Option<LCard> {
         "track_item" => {
             let t = parse_track(d.get("track")?)?;
             Some(LCard {
-                title: t.title.clone(),
-                subtitle: t.artists.clone(),
-                covers: t.cover.iter().cloned().collect(),
+                title: t.title,
+                subtitle: t.artists,
+                covers: t.cover.into_iter().collect(),
                 explicit: t.explicit,
                 target: t.album_id.as_ref().map(|a| format!("album:{a}")).unwrap_or_default(),
                 ..Default::default()
@@ -288,10 +283,10 @@ fn release_lcard(r: &Value) -> Option<LCard> {
     let kind = al.get("albumType").or_else(|| al.get("type")).and_then(|k| k.as_str()).unwrap_or("");
     let date = release_day(&str_of(r, "releaseDate"));
     Some(LCard {
-        title: a.title.clone(),
+        title: a.title,
         subtitle: names.join(", "),
         sub2: [album_kind_word(kind).to_lowercase(), date].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" • "),
-        covers: [uri(r, "/cover/uri"), a.cover.clone()].into_iter().flatten().collect(),
+        covers: [uri(r, "/cover/uri"), a.cover].into_iter().flatten().collect(),
         explicit: al.get("contentWarning").and_then(|c| c.as_str()) == Some("explicit"),
         bg: hex_color(al.pointer("/cover/color")).or_else(|| hex_color(r.pointer("/cover/color"))),
         bg2: hex_color(r.pointer("/cover/color")),
@@ -330,7 +325,7 @@ pub fn parse_block(kind: &str, v: &Value) -> LBlock {
     let mut b = LBlock::default();
     if crate::api::advertised(v) { return b; }
     let items = |key: &str| v.get(key).and_then(Value::as_array).into_iter().flatten()
-        .filter(|item| !crate::api::advertised(item)).cloned().collect::<Vec<_>>();
+        .filter(|item| !crate::api::advertised(item));
     match kind {
         "LIKES_AND_HISTORY" => {
             if let Some(f) = v.get("favorites") {
@@ -355,12 +350,11 @@ pub fn parse_block(kind: &str, v: &Value) -> LBlock {
         }
         "ALBUM_PROMO" | "SIMPLE_ALBUM_PROMO" | "ARTIST_RECOMMENDATIONS_PROMO" | "SIMPLE_ARTIST_RECOMMENDATIONS_PROMO" => {
             for it in items("albumBanners") {
-                let Some(album) = merged(&it, "album") else { continue };
-                let Some(mut c) = album_lcard(&album) else { continue };
+                let Some(mut c) = album_lcard(it) else { continue };
                 // [обложка альбома, фото исполнителя]
                 c.covers = vec![
-                    uri(&it, "/album/cover/uri").or_else(|| uri(&it, "/album/coverUri")).unwrap_or_default(),
-                    uri(&it, "/cover/uri").unwrap_or_default(),
+                    uri(it, "/album/cover/uri").or_else(|| uri(it, "/album/coverUri")).unwrap_or_default(),
+                    uri(it, "/cover/uri").unwrap_or_default(),
                 ];
                 c.bg = hex_color(it.pointer("/album/cover/color")).or_else(|| hex_color(it.pointer("/cover/color")));
                 b.cards.push(c);
@@ -383,10 +377,10 @@ pub fn parse_block(kind: &str, v: &Value) -> LBlock {
         "SETS_BY_WAVES" | "WAVES" => {
             for t in items("waves") {
                 let cards = t.get("items").and_then(|i| i.as_array()).into_iter().flatten().filter_map(vibe_card).collect();
-                b.tabs.push((str_of(&t, "title"), None, cards));
+                b.tabs.push((str_of(t, "title"), None, cards));
             }
         }
-        "NEW_RELEASES" | "EDITORIAL_NEW_RELEASES" => b.cards = items("newReleases").iter().filter_map(release_lcard).collect(),
+        "NEW_RELEASES" | "EDITORIAL_NEW_RELEASES" => b.cards = items("newReleases").filter_map(release_lcard).collect(),
         "IN_STYLE" => {
             for t in items("inStyleTabs") {
                 let cards = t
@@ -394,15 +388,15 @@ pub fn parse_block(kind: &str, v: &Value) -> LBlock {
                     .and_then(|i| i.as_array())
                     .into_iter()
                     .flatten()
-                    .filter_map(|it| album_lcard(&merged(it, "album")?))
+                    .filter_map(album_lcard)
                     .collect();
-                b.tabs.push((str_of(&t, "title"), uri(&t, "/cover/uri"), cards));
+                b.tabs.push((str_of(t, "title"), uri(t, "/cover/uri"), cards));
             }
         }
         "CONCERTS_PERSONAL" | "CONCERTS_TOP" | "VIEWED_CONCERTS" => {
-            b.cards = items("concerts").iter().filter_map(concert_card).collect();
+            b.cards = items("concerts").filter_map(concert_card).collect();
             if b.cards.is_empty() {
-                b.cards = items("items").iter().filter_map(item_card).collect();
+                b.cards = items("items").filter_map(item_card).collect();
             }
         }
         "SMART_OPEN_PLAYLIST" | "OPEN_PLAYLIST" | "NON_MUSIC_OPEN_PLAYLIST" => {
@@ -424,7 +418,7 @@ pub fn parse_block(kind: &str, v: &Value) -> LBlock {
         }
         "DONATIONS" => {
             for it in items("donations") {
-                let d = it.get("data").unwrap_or(&it);
+                let d = it.get("data").unwrap_or(it);
                 let Some(a) = d.get("artist").and_then(parse_artist) else { continue };
                 b.cards.push(LCard {
                     title: a.name,
@@ -439,22 +433,21 @@ pub fn parse_block(kind: &str, v: &Value) -> LBlock {
         "NEUROMUSIC" => {
             for it in items("items") {
                 b.cards.push(LCard {
-                    title: str_of(&it, "title"),
+                    title: str_of(it, "title"),
                     bg: hex_color(it.pointer("/style/backgroundColor")),
                     fg: hex_color(it.pointer("/style/titleColor")),
-                    target: format!("station:{}", str_of(&it, "stationId")),
+                    target: format!("station:{}", str_of(it, "stationId")),
                     ..Default::default()
                 });
             }
         }
         "CHART_ALBUMS" => {
             for it in items("items") {
-                let d = it.get("data").unwrap_or(&it);
-                let Some(al) = merged(d, "album") else { continue };
-                let Some(mut c) = album_lcard(&al) else { continue };
+                let d = it.get("data").unwrap_or(it);
+                let Some(mut c) = album_lcard(d) else { continue };
                 c.pos = d.pointer("/chart/position").and_then(|p| p.as_u64()).unwrap_or(0) as u32;
                 c.trend = trend(d.pointer("/chart/progress").and_then(|p| p.as_str()).unwrap_or("same"));
-                c.likes = d.get("likesCount").or_else(|| al.get("likesCount")).and_then(|l| l.as_u64());
+                c.likes = d.get("likesCount").or_else(|| d.pointer("/album/likesCount")).and_then(|l| l.as_u64());
                 c.sub2 = String::new();
                 b.cards.push(c);
             }
@@ -462,9 +455,9 @@ pub fn parse_block(kind: &str, v: &Value) -> LBlock {
         "EDITORIAL_PROMOTIONS" => {
             for d in items("promotions") {
                 b.cards.push(LCard {
-                    title: str_of(&d, "title"),
-                    subtitle: str_of(&d, "subtitle"),
-                    covers: uri(&d, "/imageUrl").into_iter().collect(),
+                    title: str_of(d, "title"),
+                    subtitle: str_of(d, "subtitle"),
+                    covers: uri(d, "/imageUrl").into_iter().collect(),
                     target: d.pointer("/action/weblink").and_then(|w| w.as_str()).map(web_target).unwrap_or_default(),
                     ..Default::default()
                 });
@@ -504,7 +497,7 @@ pub fn parse_block(kind: &str, v: &Value) -> LBlock {
             }
         }
         _ => {
-            b.cards = items("items").iter().filter_map(item_card).collect();
+            b.cards = items("items").filter_map(item_card).collect();
         }
     }
     b
@@ -569,6 +562,53 @@ fn webview_url(link: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn skeleton_preserves_tab_order_and_skips_promotions_in_both_levels() {
+        let v = json!({"blocks": [
+            {"type":"CHART_TRACKS","id":9,"data":{"title":" Топ ","source":{"uri":"/chart"}}},
+            {"type":"PLUS_PROMO"},
+            {"type":"TABS","data":{"selectedTabIndex":1,"tabs":[
+                {"id":41,"title":"Раздел","blocks":[
+                    {"type":"CHART_ALBUMS","data":{"isAd":true}},
+                    {"type":"WAVES","data":{"title":"Сегодня","viewAllAction":"next"}},
+                    {"type":"CONCERTS_TOP","isAdvertisement":true}
+                ]},
+                {"id":"42","title":"Ещё","blocks":[]}
+            ]}}
+        ]});
+        let extra = json!({"tabs":[{"id":"41","subtitle":"Новинки","covers":["cover"]}]});
+        let result = parse_skeleton(&v, Some(&extra));
+        assert_eq!(result.head.len(), 1);
+        assert_eq!(result.head[0].title, "Топ");
+        assert_eq!(result.head[0].uri.as_deref(), Some("/chart"));
+        assert_eq!(result.selected, 1);
+        assert_eq!(result.tabs.len(), 2);
+        let tab = &result.tabs[0];
+        assert_eq!(tab.covers, ["cover"]);
+        assert_eq!(tab.subtitle, "Новинки");
+        assert_eq!(tab.blocks.len(), 1);
+        assert!(tab.blocks[0].more);
+        assert_eq!(tab.blocks[0].kind, "WAVES");
+    }
+
+    #[test]
+    fn chart_rows_preserve_artist_overrides_rank_and_likes() {
+        let v = json!({"items":[
+            {"data":{"album":{"id":12,"title":"Первый","likesCount":3},"artists":[{"name":"А"}],
+                "chart":{"position":1,"progress":"up"}}},
+            {"isAd":true,"data":{"album":{"id":90,"title":"Реклама"}}},
+            {"data":{"album":{"id":14,"title":"Второй","artists":[{"name":"Б"}],"likesCount":2},
+                "artists":[{"name":"В"}],"likesCount":7,"chart":{"position":2,"progress":"down"}}}
+        ]});
+        let result = parse_block("CHART_ALBUMS", &v);
+        assert_eq!(result.cards.len(), 2);
+        let a = &result.cards[0];
+        let b = &result.cards[1];
+        assert_eq!((a.subtitle.as_str(), a.pos, a.likes), ("А", 1, Some(3)));
+        assert_eq!((b.subtitle.as_str(), b.pos, b.likes), ("Б", 2, Some(7)));
+        assert_eq!(b.target, "album:14");
+    }
 
     #[test]
     fn artist_recommendations_promos_read_album_banners() {

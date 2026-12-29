@@ -641,7 +641,12 @@ pub(crate) fn parse_artist(v: &Value) -> Option<Artist> {
 }
 
 pub(crate) fn parse_album(v: &Value) -> Option<Album> {
-    let artist_list = artists_of(v);
+    parse_album_fields(v, &Value::Null)
+}
+
+pub(crate) fn parse_album_fields(v: &Value, parent: &Value) -> Option<Album> {
+    let artists = if v.get("artists").is_some() { v } else { parent };
+    let artist_list = artists_of(artists);
     Some(Album {
         id: s(v.get("id"))?,
         title: v.get("title")?.as_str()?.to_string(),
@@ -650,20 +655,25 @@ pub(crate) fn parse_album(v: &Value) -> Option<Album> {
         year: v
             .get("year")
             .and_then(|y| y.as_u64())
-            .or_else(|| v.get("releaseDate").and_then(|d| d.as_str()).and_then(|d| d.get(..4)).and_then(|y| y.parse().ok())),
+            .or_else(|| v.get("releaseDate").or_else(|| parent.get("releaseDate"))
+                .and_then(Value::as_str).and_then(|d| d.get(..4)).and_then(|y| y.parse().ok())),
         kind: s(v.get("type")).or_else(|| s(v.get("albumType"))).unwrap_or_default(),
         cover: v
             .get("coverUri")
             .or_else(|| v.pointer("/cover/uri"))
             .and_then(|c| c.as_str())
             .map(String::from),
-        likes: v.get("likesCount").and_then(|c| c.as_u64()).unwrap_or(0),
+        likes: v.get("likesCount").or_else(|| parent.get("likesCount")).and_then(Value::as_u64).unwrap_or(0),
         label: v.pointer("/labels/0/name").and_then(|l| l.as_str()).unwrap_or("").to_string(),
-        artist_cover: v.pointer("/artists/0/cover/uri").and_then(|u| u.as_str()).map(String::from),
+        artist_cover: artists.pointer("/artists/0/cover/uri").and_then(|u| u.as_str()).map(String::from),
     })
 }
 
 pub(crate) fn parse_playlist(v: &Value) -> Option<Playlist> {
+    parse_playlist_fields(v, &Value::Null)
+}
+
+pub(crate) fn parse_playlist_fields(v: &Value, parent: &Value) -> Option<Playlist> {
     let cover = v.get("cover");
     let mut covers: Vec<String> = Vec::new();
     if let Some(c) = cover {
@@ -693,7 +703,7 @@ pub(crate) fn parse_playlist(v: &Value) -> Option<Playlist> {
         description: str_of(v, "description"),
         modified: str_of(v, "modified"),
         color: hex_color(v.pointer("/derivedColors/average")),
-        likes: v.get("likesCount").and_then(|c| c.as_u64()).unwrap_or(0),
+        likes: v.get("likesCount").or_else(|| parent.get("likesCount")).and_then(Value::as_u64).unwrap_or(0),
         login: owner.map(|o| str_of(o, "login")).unwrap_or_default(),
     })
 }
@@ -1436,18 +1446,17 @@ pub fn artist_card(a: &Artist) -> Card {
 /// Блок «Новый релиз» исполнителя: `{ release: { album, artists, releaseDate } }`.
 fn release_card(v: &Value) -> Option<Card> {
     let rel = v.get("release")?;
-    let al = merged(rel, "album")?;
-    let a = parse_album(&al)?;
+    let a = parse_album_fields(rel.get("album")?, rel)?;
     let meta: Vec<String> = [release_date(&str_of(rel, "releaseDate")), album_kind_word(&a.kind).to_string()]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect();
     Some(Card {
-        title: a.title.clone(),
-        subtitle: a.artists.clone(),
+        title: a.title,
+        subtitle: a.artists,
         year: meta.join(" · "),
         likes: None,
-        covers: a.cover.iter().cloned().collect(),
+        covers: a.cover.into_iter().collect(),
         round: false,
         explicit: false,
         target: format!("album:{}", a.id),
@@ -1503,21 +1512,6 @@ fn parse_pin(v: &Value) -> Option<Pin> {
     })
 }
 
-/// В блоках лендинга исполнители и дата релиза лежат рядом с сущностью, а не внутри неё.
-pub(crate) fn merged(data: &Value, key: &str) -> Option<Value> {
-    let mut v = data.get(key)?.clone();
-    if let Some(obj) = v.as_object_mut() {
-        for k in ["artists", "releaseDate", "likesCount", "trackCount"] {
-            if !obj.contains_key(k) {
-                if let Some(x) = data.get(k) {
-                    obj.insert(k.to_string(), x.clone());
-                }
-            }
-        }
-    }
-    Some(v)
-}
-
 /// Карточка из блока лендинга: альбом, плейлист, исполнитель, подборка.
 #[derive(Clone, Debug)]
 pub struct Card {
@@ -1537,28 +1531,27 @@ pub fn parse_card(it: &Value) -> Option<Card> {
     let explicit = |v: &Value| v.get("contentWarning").and_then(|c| c.as_str()) == Some("explicit");
     Some(match it.get("type")?.as_str()? {
         "album_item" => {
-            let v = merged(d, "album")?;
-            let a = parse_album(&v)?;
+            let v = d.get("album")?;
+            let a = parse_album_fields(v, d)?;
             Card {
-                title: a.title.clone(),
-                subtitle: a.artists.clone(),
+                title: a.title,
+                subtitle: a.artists,
                 year: a.year.map(|y| y.to_string()).unwrap_or_default(),
                 likes: None,
-                covers: a.cover.iter().cloned().collect(),
+                covers: a.cover.into_iter().collect(),
                 round: false,
-                explicit: explicit(&v),
+                explicit: explicit(v),
                 target: format!("album:{}", a.id),
             }
         }
         "liked_playlist_item" | "playlist_item" => {
-            let v = merged(d, "playlist")?;
-            let p = parse_playlist(&v)?;
+            let p = parse_playlist_fields(d.get("playlist")?, d)?;
             Card {
-                title: p.title.clone(),
+                title: p.title,
                 subtitle: String::new(),
                 year: String::new(),
                 likes: d.get("likesCount").and_then(|x| x.as_u64()),
-                covers: p.covers.clone(),
+                covers: p.covers,
                 round: false,
                 explicit: false,
                 target: format!("playlist:{}:{}", p.uid, p.kind),
@@ -1567,11 +1560,11 @@ pub fn parse_card(it: &Value) -> Option<Card> {
         "artist_item" => {
             let a = parse_artist(d.get("artist")?)?;
             Card {
-                title: a.name.clone(),
+                title: a.name,
                 subtitle: String::new(),
                 year: String::new(),
                 likes: None,
-                covers: a.cover.iter().cloned().collect(),
+                covers: a.cover.into_iter().collect(),
                 round: true,
                 explicit: false,
                 target: format!("artist:{}", a.id),
@@ -1580,11 +1573,11 @@ pub fn parse_card(it: &Value) -> Option<Card> {
         "track_item" => {
             let t = parse_track(d.get("track")?)?;
             Card {
-                title: t.title.clone(),
-                subtitle: t.artists.clone(),
+                title: t.title,
+                subtitle: t.artists,
                 year: String::new(),
                 likes: None,
-                covers: t.cover.iter().cloned().collect(),
+                covers: t.cover.into_iter().collect(),
                 round: false,
                 explicit: t.explicit,
                 target: match &t.album_id {
@@ -1677,7 +1670,29 @@ fn familiar_collects_both_sources_and_album_links() {
     assert!(parse_familiar(&Value::Null).is_err());
 }
 
-fn tabs<T>(v: &Value, key: &str, f: fn(&Value) -> Option<T>) -> Vec<(String, Vec<T>)> {
+#[test]
+fn collection_tabs_read_adjacent_fields_only_when_missing() {
+    let v = json!({"tabs":[{"title":"Раздел","items":[
+        {"data":{"album":{"title":"Один","id":1},"artists":[{"name":"А","cover":{"uri":"a"}}],
+            "likesCount":18,"releaseDate":"2024-01-05","playlist":{"kind":4,"title":"Песни","uid":11}}},
+        {"data":{"album":{"title":"Два","id":2,"artists":[],"likesCount":0,"releaseDate":null},
+            "artists":[{"name":"Б"}],"likesCount":77,"releaseDate":"2020-05-01",
+            "playlist":{"kind":2,"title":"Музыка","uid":18,"likesCount":35}}},
+        {"data":{"album":null}},{}
+    ]}]});
+    let albums = tabs(&v, "album", parse_album_fields);
+    let list = &albums[0].1;
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].artists, "А");
+    assert_eq!(list[0].artist_cover.as_deref(), Some("a"));
+    assert_eq!(list[0].year, Some(2024));
+    assert_eq!(list[0].likes, 18);
+    assert_eq!((list[1].artists.as_str(), list[1].year, list[1].likes), ("", None, 0));
+    let playlists = tabs(&v, "playlist", parse_playlist_fields);
+    assert_eq!(playlists[0].1.iter().map(|p| p.likes).collect::<Vec<_>>(), [18, 35]);
+}
+
+fn tabs<T>(v: &Value, key: &str, f: fn(&Value, &Value) -> Option<T>) -> Vec<(String, Vec<T>)> {
     v.get("tabs")
         .and_then(|t| t.as_array())
         .map(|tabs| {
@@ -1686,7 +1701,10 @@ fn tabs<T>(v: &Value, key: &str, f: fn(&Value) -> Option<T>) -> Vec<(String, Vec
                     let items = t
                         .get("items")
                         .and_then(|i| i.as_array())
-                        .map(|a| a.iter().filter_map(|i| f(&merged(i.get("data")?, key)?)).collect())
+                        .map(|a| a.iter().filter_map(|item| {
+                            let data = item.get("data")?;
+                            f(data.get(key)?, data)
+                        }).collect())
                         .unwrap_or_default();
                     (str_of(t, "title"), items)
                 })
@@ -1996,8 +2014,8 @@ impl Api {
             likes_cover,
             likes_preview: likes.get("tracks").and_then(|t| t.as_array()).map(|a| a.iter().filter_map(parse_track).collect()).unwrap_or_default(),
             top_artists: top.get("artists").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(parse_top_artist).collect()).unwrap_or_default(),
-            playlist_tabs: tabs(&pls, "playlist", parse_playlist),
-            album_tabs: tabs(&albums, "album", parse_album),
+            playlist_tabs: tabs(&pls, "playlist", parse_playlist_fields),
+            album_tabs: tabs(&albums, "album", parse_album_fields),
         })
     }
 
@@ -2136,9 +2154,9 @@ impl Api {
     pub fn collection_tabs(&self, block: &str) -> Res<Vec<(String, Vec<Card>)>> {
         let v = self.get_raw(&format!("/landing-blocks/collection/{block}?count=500"))?;
         Ok(if block.starts_with("albums") {
-            tabs(&v, "album", parse_album).into_iter().map(|(t, a)| (t, a.iter().map(album_card).collect())).collect()
+            tabs(&v, "album", parse_album_fields).into_iter().map(|(t, a)| (t, a.iter().map(album_card).collect())).collect()
         } else {
-            tabs(&v, "playlist", parse_playlist).into_iter().map(|(t, p)| (t, p.iter().map(playlist_card).collect())).collect()
+            tabs(&v, "playlist", parse_playlist_fields).into_iter().map(|(t, p)| (t, p.iter().map(playlist_card).collect())).collect()
         })
     }
 
