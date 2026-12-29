@@ -2656,17 +2656,21 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
     } else {
         ctx.login_start();
     }
-    slint::run_event_loop_until_quit()?;
+    let result = slint::run_event_loop_until_quit();
+    ctx.player.shutdown();
     ctx.discord.set_enabled(false);
     ctx.st.borrow().transfers.stop();
     if ctx.volume_save.running() || ctx.eq_save.running() {
         ctx.st.borrow().cfg.save();
     }
     save_places(&ui, &places);
-    crate::config::flush();
+    if !crate::config::flush_on_exit(Duration::from_secs(5)) {
+        eprintln!("Не удалось дождаться записи настроек при выходе");
+    }
     #[cfg(any(windows, target_os = "macos"))]
     drop(media);
     sys::cleanup();
+    result?;
     // Фоновые потоки (аудио, сеть, обложки) не ждём: иначе процесс может остаться
     // без окна и держать мьютекс, и следующий запуск молча закроется.
     std::process::exit(0)

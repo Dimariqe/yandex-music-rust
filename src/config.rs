@@ -209,9 +209,18 @@ pub(crate) fn enqueue_write(path:PathBuf,task:impl FnOnce()->std::io::Result<()>
     }
 }
 
-pub(crate) fn flush(){
-    let (tx,rx)=std::sync::mpsc::channel();
-    if WRITER.send(SaveRequest::Flush(tx)).is_ok(){let _=rx.recv();}
+fn pending_writes() -> std::sync::mpsc::Receiver<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = WRITER.send(SaveRequest::Flush(tx));
+    rx
+}
+
+pub(crate) fn flush() {
+    let _ = pending_writes().recv();
+}
+
+pub(crate) fn flush_on_exit(timeout: std::time::Duration) -> bool {
+    pending_writes().recv_timeout(timeout).is_ok()
 }
 
 pub(crate) fn write_failed()->bool{
@@ -444,6 +453,23 @@ pub fn now_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shutdown_limits_waiting_for_a_stalled_write() {
+        let timeout = std::time::Duration::from_secs(3);
+        let (started, ready) = std::sync::mpsc::channel();
+        let (finish, release) = std::sync::mpsc::channel();
+        let dir = tempfile::tempdir().unwrap();
+        super::enqueue_write(dir.path().join("blocked"), move || {
+            started.send(()).unwrap();
+            let _ = release.recv_timeout(timeout);
+            Ok(())
+        });
+        ready.recv_timeout(timeout).unwrap();
+        assert!(!super::flush_on_exit(std::time::Duration::from_millis(10)));
+        finish.send(()).unwrap();
+        assert!(super::flush_on_exit(timeout));
+    }
+
     #[test]
     fn flushing_saves_latest_snapshot_for_each_file() {
         let root = tempfile::tempdir().unwrap();

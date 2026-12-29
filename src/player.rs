@@ -147,6 +147,7 @@ pub enum Cmd {
 }
 
 enum Msg {
+    Shutdown,
     Cmd(Cmd),
     Likes(u64, Res<Vec<String>>),
     LikeSaved { session: u64, track: Track, liked: bool, result: Res<()> },
@@ -200,6 +201,10 @@ impl Player {
             self.select();
         }
         let _ = self.tx.send(Msg::Cmd(c));
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.tx.send(Msg::Shutdown);
     }
 
     pub fn state(&self) -> Shared {
@@ -859,8 +864,10 @@ impl Engine {
         loop {
             match rx.recv_timeout(self.next_tick) {
                 Ok(msg) => {
+                    let shutdown = matches!(msg, Msg::Shutdown);
                     self.handle(msg);
                     self.sync();
+                    if shutdown { break; }
                     (self.notify)();
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -1451,6 +1458,13 @@ impl Engine {
 
     fn handle(&mut self, msg: Msg) {
         match msg {
+            Msg::Shutdown => {
+                self.paused = true;
+                self.overlap = None;
+                self.stop_audio();
+                self.audio = None;
+                self.sh().loading = false;
+            }
             Msg::Cmd(c) => self.cmd(c),
             Msg::Likes(session, res) => {
                 if session != self.account_generation { return; }
@@ -3333,6 +3347,42 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(!engine.loaded);
+    }
+
+    #[test]
+    fn shutdown_stops_both_sinks_and_rejects_late_commands() {
+        let (tx, rx) = mpsc::channel();
+        let mut engine = Engine::new(tx.clone(), Default::default(), Default::default(), Arc::new(|| panic!("unexpected update")), Default::default());
+        let (input, _mixer) = rodio::dynamic_mixer::mixer::<f32>(2, 48000);
+        let outgoing = rodio::source::Zero::<f32>::new(2, 48000);
+        let output = PlaybackOutput::Mixer(input);
+        let main = output.connect(&outgoing).unwrap();
+        let next = output.connect(&outgoing).unwrap();
+        main.append(outgoing);
+        next.append(rodio::source::Zero::<f32>::new(2, 48000));
+        engine.audio = Some((output, main));
+        engine.loaded = true;
+        engine.paused = false;
+        engine.current = Some(test_song(1));
+        let buffer = Buf::completed_bytes(Vec::new());
+        engine.overlap = Some(Overlap {
+            track_id: "2".into(), sink: next, control: Default::default(),
+            tempo: None, outgoing: None, cue: 0.0, buffer: buffer.clone(),
+            duration: Duration::from_secs(8), media_seconds: 30.0, rendered: true,
+        });
+        engine.sync();
+        let player = Player {
+            tx, shared: engine.shared.clone(), likes: engine.likes.clone(),
+            eq: engine.eq.clone(), selection: Default::default(),
+        };
+        assert!(player.state().playing);
+        player.shutdown();
+        player.send(Cmd::Resume);
+        engine.run(rx);
+        assert!(player.tx.send(Msg::Cmd(Cmd::Resume)).is_err());
+        let state = player.state();
+        assert!(!state.playing && !state.loading && state.position == 0.0);
+        assert_eq!(Arc::strong_count(&buffer), 1);
     }
 
     #[test]
