@@ -357,7 +357,13 @@ impl Iterator for Buffered {
             self.head = None;
         }
         if self.offset == self.current.len && self.silent == 0 {
-            match self.queue.try_recv() {
+            let next = match self.queue.try_recv() {
+                Err(TryRecvError::Empty) if self.state.load(Ordering::Acquire) != DECODING => {
+                    self.queue.try_recv().map_err(|_| TryRecvError::Disconnected)
+                }
+                next => next,
+            };
+            match next {
                 Ok(block) => {
                     self.current = block;
                     self.offset = 0;
@@ -441,6 +447,36 @@ mod speed_tests {
                 * 88200.0
                 / middle.len() as f32;
             assert!((hz - 440.0).abs() < 4.0, "{speed}×: {hz} Hz");
+        }
+    }
+
+    #[test]
+    fn last_samples_do_not_wait_for_the_decoder_thread_to_drop_its_sender() {
+        for final_state in [DRAINING, FAILED] {
+            let (send, queue) = sync_channel(2);
+            let mut audio = Buffered {
+                head: None,
+                state: Arc::new(AtomicU8::new(DECODING)),
+                queue,
+                current: Block { data: [0.0; 1024], len: 0 },
+                offset: 0,
+                channels: 2,
+                rate: 48000,
+                duration: None,
+                silence: Default::default(),
+                silent: 0,
+                fade: 0,
+            };
+            for level in [0.25, 0.125] {
+                send.send(Block { data: [level; 1024], len: 2 }).unwrap();
+            }
+            audio.state.store(final_state, Ordering::Release);
+            assert_eq!(audio.by_ref().take(6).collect::<Vec<_>>(), [0.25, 0.25, 0.125, 0.125]);
+            assert_eq!(audio.silence.load(Ordering::Acquire), 0);
+            let expected = if final_state == DRAINING { ENDED } else { FAILED };
+            assert_eq!(audio.state.load(Ordering::Acquire), expected);
+            drop(send);
+            assert_eq!(audio.next(), None);
         }
     }
 
