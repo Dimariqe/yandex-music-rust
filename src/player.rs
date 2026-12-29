@@ -1422,6 +1422,9 @@ impl Engine {
     /// Состояние движка → Shared для UI.
     fn sync(&mut self) {
         let playing = self.loaded && !self.paused && self.sink().map(|s| !s.is_paused()).unwrap_or(false);
+        if playing && self.crossfade_seconds > 0 && self.repeat != Repeat::One && self.speed == 1.0 {
+            crate::crossfade::models::mark_playback();
+        }
         let pos = if self.loaded { self.pos() } else { 0.0 };
         let upcoming = self.queue.iter().take(30);
         let mut s = self.shared.lock().unwrap();

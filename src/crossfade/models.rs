@@ -159,6 +159,7 @@ fn unavailable(generation:u64,error:&str){
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static READY: AtomicU64 = AtomicU64::new(0);
+static PLAYBACK: AtomicBool = AtomicBool::new(false);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static STATUS: Mutex<String> = Mutex::new(String::new());
 
@@ -206,6 +207,12 @@ pub(crate) fn restore(enabled: bool) {
     });
 }
 
+pub(crate) fn mark_playback() {
+    if cfg!(target_os = "macos") && ENABLED.load(Ordering::Relaxed) {
+        PLAYBACK.store(true, Ordering::Relaxed);
+    }
+}
+
 pub(crate) fn playback_started() {
     let mut startup = STARTUP.lock().unwrap();
     if std::mem::take(&mut startup.deferred) {
@@ -250,11 +257,17 @@ fn configure(enabled: bool, request: &mut Weak<Job>) {
                 READY.store(generation, Ordering::Release);
                 drop(job);
                 if hybrid_ready(){report(generation, "Готово".into());}
+                let mut last_play = std::time::Instant::now();
                 while active(generation).is_ok() {
                     std::thread::sleep(Duration::from_secs(10));
+                    if active(generation).is_err() { break; }
+                    let now = std::time::Instant::now();
+                    if PLAYBACK.swap(false, Ordering::Relaxed) {
+                        last_play = now;
+                    }
                     if let Ok(mut loaded) = sessions().try_lock() {
                         if active(generation).is_ok() {
-                            release_idle(&mut loaded, std::time::Instant::now());
+                            release_idle(&mut loaded, now, last_play);
                         }
                     }
                 }
@@ -274,12 +287,14 @@ fn configure(enabled: bool, request: &mut Weak<Job>) {
 
 const IDLE: Duration = Duration::from_secs(60);
 
-fn release_idle(loaded: &mut HashMap<&'static str, Loaded>, now: std::time::Instant) {
+fn release_idle(
+    loaded: &mut HashMap<&'static str, Loaded>,
+    now: std::time::Instant,
+    last_play: std::time::Instant,
+) {
     if loaded.values().all(|model| now.saturating_duration_since(model.used) >= IDLE) {
-        #[cfg(target_os = "macos")]
-        loaded.retain(|_, model| model.fallback.is_some());
-        #[cfg(not(target_os = "macos"))]
-        loaded.clear();
+        let playing = now.saturating_duration_since(last_play) < IDLE;
+        loaded.retain(|_, model| playing && model.cpu_threads == 0);
     }
 }
 
@@ -460,7 +475,13 @@ fn load_session(
                 Some(folder) => ep.with_model_cache_dir(folder.to_string_lossy()),
                 None => ep,
             }.build().error_on_failure();
-            builder = builder.with_execution_providers([ep]).map_err(|e| e.to_string())?;
+            if model.name == HYBRID.name {
+                let cpu = ort::ep::CPU::default().with_arena_allocator(false).build().error_on_failure();
+                builder = builder.with_memory_pattern(false).map_err(|e| e.to_string())?
+                    .with_execution_providers([ep, cpu]).map_err(|e| e.to_string())?;
+            } else {
+                builder = builder.with_execution_providers([ep]).map_err(|e| e.to_string())?;
+            }
         }
         if !accelerate {
             builder = builder
@@ -632,8 +653,14 @@ pub(super) fn schedule_separation(left: Option<Duration>, seconds: u8) {
         }
     }
     let file = model_dir().join(HYBRID.name);
-    loaded.remove(HYBRID.name);
-    let result = environment().and_then(|env| load_session(env, &file, &HYBRID, generation, true, threads));
+    let cpu_only = loaded.remove(HYBRID.name).is_some() || !cfg!(target_os = "macos");
+    let result = environment().and_then(|env| {
+        if !cpu_only && !valid_file(&file, &HYBRID) {
+            return Err("Неверная модель HTDemucs".into());
+        }
+        active(generation)?;
+        load_session(env, &file, &HYBRID, generation, cpu_only, threads)
+    });
     if active(generation).is_err() { return; }
     match result {
         Ok(model) => { loaded.insert(HYBRID.name, model); }
@@ -740,8 +767,7 @@ fn estimate(model: &'static Model, magnitude: &[f32], frames: usize) -> Result<V
 mod tests {
     use super::*;
 
-    #[test]
-    fn dropping_a_render_interrupts_only_its_inference() {
+    fn test_session() -> Session {
         use onnx_protobuf::{
             GraphProto, Message, ModelProto, NodeProto, OperatorSetIdProto, TensorShapeProto,
             TypeProto, ValueInfoProto, tensor_proto::DataType, tensor_shape_proto::Dimension,
@@ -773,9 +799,32 @@ mod tests {
             }).into(),
             ..Default::default()
         };
-        let mut session = Session::builder(environment().unwrap()).unwrap()
+        Session::builder(environment().unwrap()).unwrap()
             .with_intra_threads(1).unwrap()
-            .commit_from_memory(&model.write_to_bytes().unwrap()).unwrap();
+            .commit_from_memory(&model.write_to_bytes().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn idle_sessions_are_released_after_playback_and_inference_stop() {
+        let mut models = HashMap::from([(EVENTS.name, Loaded::cpu(test_session(), 1))]);
+        #[cfg(target_os = "macos")]
+        models.insert(HYBRID.name, Loaded::accelerated(test_session(), std::path::Path::new(HYBRID.name)));
+        let last = models.values().map(|model| model.used).max().unwrap();
+        let active = last + IDLE;
+        release_idle(&mut models, active - Duration::from_millis(1), last);
+        assert!(models.contains_key(EVENTS.name));
+        release_idle(&mut models, active, active);
+        assert!(!models.contains_key(EVENTS.name));
+        assert_eq!(models.contains_key(HYBRID.name), cfg!(target_os = "macos"));
+        release_idle(&mut models, active + IDLE - Duration::from_millis(1), active);
+        assert_eq!(models.contains_key(HYBRID.name), cfg!(target_os = "macos"));
+        release_idle(&mut models, active + IDLE, active);
+        assert!(models.is_empty());
+    }
+
+    #[test]
+    fn dropping_a_render_interrupts_only_its_inference() {
+        let mut session = test_session();
         let run = |session: &mut Session, job: &Inference| {
             let samples = [0.25f32];
             let input = TensorRef::from_array_view(([1usize], &samples[..])).unwrap();
@@ -892,11 +941,15 @@ mod tests {
         {
             let mut loaded = sessions().lock().unwrap();
             let last = loaded.values().map(|m| m.used).max().unwrap();
-            release_idle(&mut loaded, last + IDLE - Duration::from_secs(1));
+            let accelerated = loaded.get(HYBRID.name).is_some_and(|s| s.cpu_threads == 0);
+            release_idle(&mut loaded, last + IDLE - Duration::from_secs(1), last);
             assert!(loaded.contains_key(DRUMS.name));
-            release_idle(&mut loaded, last + IDLE);
+            release_idle(&mut loaded, last + IDLE, last + IDLE);
             assert!(!loaded.contains_key(EVENTS.name));
             assert!(!loaded.contains_key(TRACKER.name));
+            assert_eq!(loaded.contains_key(HYBRID.name), accelerated);
+            release_idle(&mut loaded, last + IDLE * 2, last + IDLE);
+            assert!(loaded.is_empty());
         }
         assert!(ready());
         let resumed = events(&vec![0.0; 48_000]).unwrap();
