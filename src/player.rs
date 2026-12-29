@@ -105,6 +105,7 @@ pub struct Shared {
     pub position: f32,
     pub duration: f32,
     pub volume: f32,
+    pub speed: f32,
     pub repeat: Repeat,
     pub shuffle: bool,
     pub mix_transition: String,
@@ -174,7 +175,7 @@ pub struct Player {
 impl Player {
     pub fn spawn(notify: Notify) -> Player {
         let (tx, rx) = mpsc::channel();
-        let shared = Arc::new(Mutex::new(Shared { volume: 0.6, ..Default::default() }));
+        let shared = Arc::new(Mutex::new(Shared { volume: 0.6, speed: 1.0, ..Default::default() }));
         let likes: Likes = Default::default();
         let eq: Arc<EqParams> = Default::default();
         let p = Player { tx: tx.clone(), shared: shared.clone(), likes: likes.clone(), eq: eq.clone(), selection: Default::default() };
@@ -1346,6 +1347,7 @@ impl Engine {
         s.playing = playing;
         s.position = pos;
         s.volume = self.volume;
+        s.speed = self.speed;
         s.repeat = self.repeat;
         s.shuffle = self.shuffle;
         if !upcoming.clone().eq(s.upcoming.iter()) {
@@ -3365,6 +3367,8 @@ mod tests {
         e.cmd(Cmd::Speed(1.25));
         assert!((e.pos()-0.8).abs()<0.15);
         assert_eq!(e.health.speed,1.25);
+        e.sync();
+        assert_eq!(e.sh().speed,1.25);
         e.cmd(Cmd::Speed(f32::NAN));
         assert_eq!(e.speed,1.25);
         e.cmd(Cmd::Speed(1.0));

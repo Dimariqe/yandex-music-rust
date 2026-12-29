@@ -2657,6 +2657,7 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
         ctx.login_start();
     }
     slint::run_event_loop_until_quit()?;
+    ctx.discord.set_enabled(false);
     ctx.st.borrow().transfers.stop();
     if ctx.volume_save.running() || ctx.eq_save.running() {
         ctx.st.borrow().cfg.save();
@@ -3812,7 +3813,7 @@ impl Ctx {
             "discord" => {
                 let on = !app.get_discord_on();
                 app.set_discord_on(on);
-                self.discord.cfg.lock().unwrap().enabled = on;
+                self.discord.set_enabled(on);
                 let mut st = self.st.borrow_mut();
                 st.cfg.discord_enabled = on;
                 st.cfg.save();

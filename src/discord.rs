@@ -3,10 +3,11 @@
 
 use crate::api::Track;
 use crate::config::log;
-use crate::player::{Player, Status};
+use crate::player::{Player, Shared, Status};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,9 +24,22 @@ pub struct DiscordCfg {
     pub app_id: String,
 }
 
+#[derive(Default)]
 pub struct Discord {
-    pub cfg: Mutex<DiscordCfg>,
-    pub status: Mutex<String>,
+    control: Arc<Control>,
+}
+
+#[derive(Default)]
+struct Control {
+    state: Mutex<ConnectionState>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct ConnectionState {
+    session: Option<Arc<AtomicBool>>,
+    status: String,
+    closed: bool,
 }
 
 #[cfg(windows)]
@@ -36,6 +50,7 @@ type Pipe = std::os::unix::net::UnixStream;
 struct Conn {
     pipe: Pipe,
     nonce: u64,
+    stop: Arc<AtomicBool>,
 }
 
 #[cfg(windows)]
@@ -106,18 +121,23 @@ fn read_available(pipe: &mut Pipe, dst: &mut [u8]) -> std::io::Result<usize> {
 }
 
 impl Conn {
+    #[cfg(test)]
     fn connect(app_id: &str) -> Result<Conn, String> {
-        Self::connect_using(app_id, open_pipe)
+        Self::connect_using(app_id, open_pipe, &Default::default())
     }
 
     fn connect_using(
         app_id: &str,
         mut open: impl FnMut(u32) -> Option<Pipe>,
+        stop: &Arc<AtomicBool>,
     ) -> Result<Self, String> {
         let mut last = "Откройте Discord, чтобы показать трек в профиле".to_string();
         for i in 0..10 {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
             let Some(pipe) = open(i) else { continue };
-            match Self::handshake(pipe, app_id) {
+            match Self::handshake_with(pipe, app_id, stop.clone()) {
                 Ok(conn) => return Ok(conn),
                 Err(error) => last = error,
             }
@@ -125,7 +145,12 @@ impl Conn {
         Err(last)
     }
 
+    #[cfg(all(test, unix))]
     fn handshake(pipe: Pipe, app_id: &str) -> Result<Self, String> {
+        Self::handshake_with(pipe, app_id, Default::default())
+    }
+
+    fn handshake_with(pipe: Pipe, app_id: &str, stop: Arc<AtomicBool>) -> Result<Self, String> {
         #[cfg(unix)]
         pipe.set_nonblocking(true).map_err(|e| e.to_string())?;
         #[cfg(windows)]
@@ -144,7 +169,11 @@ impl Conn {
                 return Err(std::io::Error::last_os_error().to_string());
             }
         }
-        let mut conn = Self { pipe, nonce: 0 };
+        let mut conn = Self {
+            pipe,
+            nonce: 0,
+            stop,
+        };
         conn.send(0, &json!({ "v": 1, "client_id": app_id }))?;
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -182,6 +211,9 @@ impl Conn {
         let deadline = Instant::now() + TIMEOUT;
         let mut pending = buf.as_slice();
         while !pending.is_empty() {
+            if self.stop.load(Ordering::Acquire) {
+                return Err("Выключено".into());
+            }
             if Instant::now() >= deadline {
                 return Err("Discord не отвечает".into());
             }
@@ -205,6 +237,9 @@ impl Conn {
         mut idle: bool,
     ) -> Result<bool, String> {
         while !dst.is_empty() {
+            if self.stop.load(Ordering::Acquire) {
+                return Err("Выключено".into());
+            }
             if Instant::now() >= deadline {
                 return Err("Discord не отвечает".into());
             }
@@ -335,7 +370,7 @@ fn activity(t: &Track, start: i64, end: Option<i64>, with_display_type: bool) ->
 
 struct Presence {
     client: Conn,
-    shown: Option<(String, i64)>,
+    shown: Option<(String, i64, Option<i64>)>,
     display_type: bool,
 }
 
@@ -363,11 +398,15 @@ impl Presence {
             self.shown = None;
             return Ok(Some("Включите трек, чтобы он появился в профиле"));
         };
-        if self
-            .shown
-            .as_ref()
-            .is_some_and(|(id, at)| id == &track.id && at.abs_diff(start) <= 3000)
-        {
+        if self.shown.as_ref().is_some_and(|(id, at, until)| {
+            id == &track.id
+                && at.abs_diff(start) <= 3000
+                && match (*until, end) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a.abs_diff(b) <= 3000,
+                    _ => false,
+                }
+        }) {
             return Ok(None);
         }
         let mut rejection =
@@ -384,91 +423,142 @@ impl Presence {
         if let Some(error) = rejection {
             return Err(format!("Discord не принял статус: {error}"));
         }
-        self.shown = Some((track.id.clone(), start));
+        self.shown = Some((track.id.clone(), start, end));
         Ok(Some("Статус отправлен в Discord"))
     }
 }
 
 impl Discord {
     pub fn spawn(player: Player, cfg: DiscordCfg) -> Arc<Discord> {
-        let d = Arc::new(Discord {
-            cfg: Mutex::new(cfg),
-            status: Mutex::new(String::new()),
-        });
-        let me = d.clone();
+        let d = Arc::new(Self::default());
+        d.set_enabled(cfg.enabled);
+        let control = d.control.clone();
         thread::Builder::new()
             .name("discord".into())
-            .spawn(move || me.run(player))
+            .spawn(move || control.run(&cfg.app_id, || player.state(), open_pipe))
             .expect("discord thread");
         d
     }
 
-    fn set_status(&self, s: impl Into<String>) {
-        *self.status.lock().unwrap() = s.into();
+    pub fn set_enabled(&self, enabled: bool) {
+        let mut state = self.control.state.lock().unwrap();
+        if enabled == state.session.is_some() {
+            return;
+        }
+        if let Some(stop) = state.session.take() {
+            stop.store(true, Ordering::Release);
+        }
+        state.session = enabled.then(Default::default);
+        state.status = if enabled {
+            String::new()
+        } else {
+            "Выключено".into()
+        };
+        self.control.wake.notify_one();
     }
 
     pub fn status(&self) -> String {
-        self.status.lock().unwrap().clone()
+        self.control.state.lock().unwrap().status.clone()
+    }
+}
+
+impl Drop for Discord {
+    fn drop(&mut self) {
+        let mut state = self.control.state.lock().unwrap();
+        if let Some(stop) = state.session.take() {
+            stop.store(true, Ordering::Release);
+        }
+        state.closed = true;
+        self.control.wake.notify_one();
+    }
+}
+
+fn current(s: &Shared, now: i64) -> Option<(&Track, i64, Option<i64>)> {
+    let t = s.track.as_ref()?;
+    if s.status != Status::Ready
+        || !s.playing
+        || s.loading
+        || t.local.is_some()
+        || !s.position.is_finite()
+    {
+        return None;
+    }
+    let speed = if s.speed.is_finite() && s.speed > 0.0 {
+        s.speed
+    } else {
+        1.0
+    };
+    let ms =
+        |seconds: f32| (f64::from(seconds.max(0.0)) * 1000.0 / f64::from(speed)).round() as i64;
+    let start = now.saturating_sub(ms(s.position));
+    let end =
+        (s.duration.is_finite() && s.duration > 1.0).then(|| start.saturating_add(ms(s.duration)));
+    Some((t, start, end))
+}
+
+impl Control {
+    fn session(&self) -> Option<Arc<AtomicBool>> {
+        let state = self.state.lock().unwrap();
+        self.wake
+            .wait_while(state, |s| s.session.is_none() && !s.closed)
+            .unwrap()
+            .session
+            .clone()
     }
 
-    fn run(&self, player: Player) {
-        let mut conn = None;
-        let mut conn_app = String::new();
-        let mut next_try = Instant::now();
-        loop {
-            thread::sleep(Duration::from_secs(1));
-            let cfg = self.cfg.lock().unwrap().clone();
-            let app = match cfg.app_id.trim() {
-                "" => APP_ID,
-                own => own,
-            };
-            if !cfg.enabled || app != conn_app {
-                conn = None;
-                conn_app = app.to_owned();
-                next_try = Instant::now();
-            }
-            if !cfg.enabled {
-                self.set_status("Выключено");
-                continue;
-            }
-            if conn.is_none() {
-                if Instant::now() < next_try {
+    fn wait(&self, stop: &AtomicBool, delay: Duration) {
+        let state = self.state.lock().unwrap();
+        drop(
+            self.wake
+                .wait_timeout_while(state, delay, |_| !stop.load(Ordering::Acquire))
+                .unwrap(),
+        );
+    }
+
+    fn report(&self, stop: &AtomicBool, message: impl Into<String>) {
+        let mut state = self.state.lock().unwrap();
+        if !stop.load(Ordering::Acquire) {
+            state.status = message.into();
+        }
+    }
+
+    fn run(
+        &self,
+        app_id: &str,
+        mut snapshot: impl FnMut() -> Shared,
+        mut open: impl FnMut(u32) -> Option<Pipe>,
+    ) {
+        let app = match app_id.trim() {
+            "" => APP_ID,
+            own => own,
+        };
+        while let Some(stop) = self.session() {
+            let client = match Conn::connect_using(app, &mut open, &stop) {
+                Ok(client) => client,
+                Err(error) => {
+                    self.report(&stop, error);
+                    self.wait(&stop, Duration::from_secs(15));
                     continue;
                 }
-                match Conn::connect(app) {
-                    Ok(c) => {
-                        conn = Some(Presence::new(c));
-                        self.set_status("Включите трек, чтобы он появился в профиле");
-                    }
-                    Err(e) => {
-                        self.set_status(e);
-                        next_try = Instant::now() + Duration::from_secs(15);
-                        continue;
+            };
+            self.report(&stop, "Включите трек, чтобы он появился в профиле");
+            let mut presence = Presence::new(client);
+            while !stop.load(Ordering::Acquire) {
+                let state = snapshot();
+                match presence.update(current(&state, now_ms())) {
+                    Ok(Some(status)) => self.report(&stop, status),
+                    Ok(None) => {}
+                    Err(error) => {
+                        drop(presence);
+                        if !stop.load(Ordering::Acquire) {
+                            log(format!("discord: {error}"));
+                            self.report(&stop, "Связь с Discord потеряна, переподключение…");
+                            self.wait(&stop, Duration::from_secs(5));
+                        }
+                        break;
                     }
                 }
-            }
-            let Some(c) = conn.as_mut() else { continue };
-            let s = player.state();
-            let want = s
-                .track
-                .as_ref()
-                .filter(|track| {
-                    s.status == Status::Ready && s.playing && !s.loading && track.local.is_none()
-                })
-                .map(|track| {
-                    let start = now_ms() - (s.position * 1000.0) as i64;
-                    let end = (s.duration > 1.0).then(|| start + (s.duration * 1000.0) as i64);
-                    (track, start, end)
-                });
-            match c.update(want) {
-                Ok(Some(status)) => self.set_status(status),
-                Ok(None) => {}
-                Err(error) => {
-                    log(format!("discord: {error}"));
-                    conn = None;
-                    self.set_status("Связь с Discord потеряна, переподключение…");
-                    next_try = Instant::now() + Duration::from_secs(5);
-                }
+                self.wait(&stop, Duration::from_secs(1));
             }
         }
     }
@@ -553,6 +643,145 @@ mod tests {
         }
     }
 
+    fn playing_track() -> Shared {
+        let mut state = Shared::default();
+        state.status = Status::Ready;
+        state.track = crate::api::parse_track(&json!({
+            "id": "42", "title": "Track", "artists": [{"name": "Artist"}]
+        }));
+        state.playing = true;
+        state.duration = 180.0;
+        state.speed = 1.0;
+        state
+    }
+
+    #[test]
+    fn timestamps_follow_speed_and_exclude_local_tracks_and_pending_playback() {
+        let mut state = playing_track();
+        for speed in [0.75, 1.0, 1.25, 1.5, 2.0] {
+            state.speed = speed;
+            state.position = 40.0 * speed;
+            let (_, start, end) = current(&state, 50_000).unwrap();
+            assert_eq!(start, 10_000);
+            assert_eq!(end, Some(10_000 + (180_000.0 / speed) as i64));
+            state.position += 15.0 * speed;
+            let (_, next, until) = current(&state, 65_000).unwrap();
+            assert_eq!((next, until), (start, end));
+        }
+        state.loading = true;
+        assert!(current(&state, 0).is_none());
+        state.loading = false;
+        state.playing = false;
+        assert!(current(&state, 0).is_none());
+        state.playing = true;
+        state.track = Some(Track::on_device(
+            "music/offline.wav".into(),
+            "Private".into(),
+            "Artist".into(),
+        ));
+        assert!(current(&state, 0).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disabling_discord_interrupts_handshake_pending_ack_and_idle_wait() {
+        let discord = Discord::default();
+        let control = discord.control.clone();
+        let (clients, mut servers): (Vec<_>, Vec<_>) =
+            (0..3).map(|_| Pipe::pair().unwrap()).unzip();
+        let mut clients = clients.into_iter();
+        let worker =
+            thread::spawn(move || control.run("  12345  ", playing_track, |_| clients.next()));
+        for (i, server) in servers.iter_mut().enumerate() {
+            discord.set_enabled(true);
+            let hello: Value = serde_json::from_slice(&receive(server, 0)).unwrap();
+            assert_eq!(hello["client_id"], "12345");
+            if i > 0 {
+                server.write_all(&frame(1, br#"{"evt":"READY"}"#)).unwrap();
+                let req: Value = serde_json::from_slice(&receive(server, 1)).unwrap();
+                assert_eq!(req["args"]["activity"]["details"], "Track");
+                if i == 2 {
+                    server.write_all(&frame(1, br#"{"nonce":"1"}"#)).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while discord.status() != "Статус отправлен в Discord" {
+                        assert!(Instant::now() < deadline);
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+            discord.set_enabled(false);
+            server
+                .set_read_timeout(Some(Duration::from_millis(800)))
+                .unwrap();
+            assert_eq!(server.read(&mut [0u8; 1]).unwrap(), 0);
+            assert_eq!(discord.status(), "Выключено");
+        }
+        drop(discord);
+        worker.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changing_sessions_interrupts_reconnect_backoff_without_stale_status() {
+        use std::sync::mpsc;
+        let discord = Discord::default();
+        let control = discord.control.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            control.run("", playing_track, |index| {
+                if index == 9 {
+                    tx.send(()).unwrap();
+                }
+                None
+            })
+        });
+        for _ in 0..5 {
+            discord.set_enabled(true);
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            discord.set_enabled(false);
+            assert_eq!(discord.status(), "Выключено");
+        }
+        drop(discord);
+        worker.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn known_duration_updates_existing_status_even_when_start_is_unchanged() {
+        let track = crate::api::parse_track(&json!({
+            "id": "42", "title": "Title", "artists": [{"name": "Artist"}]
+        }))
+        .unwrap();
+        let (client, mut server) = Pipe::pair().unwrap();
+        let peer = thread::spawn(move || {
+            receive(&mut server, 0);
+            server.write_all(&frame(1, br#"{"evt":"READY"}"#)).unwrap();
+            for expected in [None, Some(65000)] {
+                let request: Value = serde_json::from_slice(&receive(&mut server, 1)).unwrap();
+                let times = &request["args"]["activity"]["timestamps"];
+                assert_eq!(times["end"].as_i64(), expected);
+                let ack = json!({"nonce":request["nonce"]});
+                server
+                    .write_all(&frame(1, ack.to_string().as_bytes()))
+                    .unwrap();
+            }
+        });
+        let mut presence = Presence::new(Conn::handshake(client, APP_ID).unwrap());
+        assert!(presence
+            .update(Some((&track, 5000, None)))
+            .unwrap()
+            .is_some());
+        assert!(presence
+            .update(Some((&track, 5250, None)))
+            .unwrap()
+            .is_none());
+        assert!(presence
+            .update(Some((&track, 5000, Some(65000))))
+            .unwrap()
+            .is_some());
+        peer.join().unwrap();
+    }
+
     #[cfg(unix)]
     fn frame(op: u32, body: &[u8]) -> Vec<u8> {
         [
@@ -625,7 +854,8 @@ mod tests {
         let (good, mut server) = Pipe::pair().unwrap();
         server.write_all(&frame(1, br#"{"evt":"READY"}"#)).unwrap();
         let mut sockets = [stale, good].into_iter();
-        let mut conn = Conn::connect_using(APP_ID, |_| sockets.next()).unwrap();
+        let mut conn =
+            Conn::connect_using(APP_ID, |_| sockets.next(), &Default::default()).unwrap();
         receive(&mut server, 0);
         conn.poll().unwrap();
         server.write_all(&frame(3, b"heartbeat")).unwrap();
@@ -646,6 +876,7 @@ mod tests {
             let mut conn = Conn {
                 pipe: client,
                 nonce: 0,
+                stop: Default::default(),
             };
             server.write_all(&bad).unwrap();
             let deadline = Instant::now() + Duration::from_millis(50);
