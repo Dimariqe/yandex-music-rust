@@ -2536,7 +2536,13 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
             let _ = weak.upgrade_in_event_loop(|ui| reveal(&ui));
         });
         #[cfg(target_os = "linux")]
-        install_mpris(&ui, &player);
+        {
+            install_mpris(&ui, &player);
+            ui.window().on_close_requested(|| {
+                quit();
+                slint::CloseRequestResponse::HideWindow
+            });
+        }
     }
 
     #[cfg(target_os = "macos")]
