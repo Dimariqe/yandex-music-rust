@@ -280,6 +280,7 @@ impl Ctx {
         let s = self.player.state();
         let ui = self.ui();
         let app = ui.global::<App>();
+        if !s.uid.is_empty() && s.uid != self.st.borrow().uid { return; }
 
         if app.get_page() == Page::Settings {
             app.set_discord_status(self.discord.status().into());
@@ -400,21 +401,8 @@ impl Ctx {
         self.sync_lyric_timer(visible && s.playing && app.get_fullscreen()
             && app.get_fs_mode() == 2 && !self.st.borrow().lyrics.is_empty());
         let Some(t) = s.track.filter(|_| started) else {
-            self.st.borrow_mut().track_id=None;
-            app.set_list_current(-1);
-            app.set_ar_current(-1);
-            if !app.get_track_id().is_empty() {
-                self.set_player_artwork(None);
-            }
-            app.set_track_id(SharedString::new());
-            app.set_title(SharedString::new());
-            app.set_artists(SharedString::new());
-            if self.st.borrow_mut().wave_art_track.take().is_some() {
-                app.set_wave_artwork(Image::default());
-                app.set_wave_artwork_is_artist(false);
-            }
-            if self.st.borrow_mut().wave_words_for.take().is_some() {
-                app.set_wave_message(WaveMessage::default());
+            if !app.get_track_id().is_empty() || self.st.borrow().track_id.is_some() {
+                self.clear_current_track(&app);
             }
             return;
         };
@@ -460,6 +448,31 @@ impl Ctx {
             Page::Artist => self.show_artist_current(&s.source, Some(&t)),
             _ => {}
         }
+    }
+
+    fn clear_current_track(&self, app: &App) {
+        {
+            let mut st = self.st.borrow_mut();
+            st.track_id = None;
+            st.wave_art_track = None;
+            st.wave_words_for = None;
+        }
+        app.set_list_current(-1);
+        app.set_ar_current(-1);
+        app.set_track_id(SharedString::new());
+        app.set_title(SharedString::new());
+        app.set_artists(SharedString::new());
+        app.set_artist_list(ModelRc::default());
+        app.set_artists_longest(SharedString::new());
+        app.set_track_version(SharedString::new());
+        app.set_track_explicit(false);
+        app.set_has_lyrics(false);
+        app.set_liked(false);
+        app.set_cover(Image::default());
+        app.set_cover_big(Image::default());
+        app.set_wave_artwork(Image::default());
+        app.set_wave_artwork_is_artist(false);
+        app.set_wave_message(WaveMessage::default());
     }
 
     fn window_visible(&self, ui: &AppWindow) -> bool {
@@ -3200,7 +3213,19 @@ impl Ctx {
             self.toast("Не удалось удалить данные входа. Повторите выход");
             return;
         }
-        if self.ui().global::<App>().get_quick_open() { self.quick_toggle(); }
+        self.end_session();
+        if let Some(token) = token {
+            std::thread::spawn(move || match crate::auth::revoke(&token) {
+                Ok(()) => log("выход: токен отозван"),
+                Err(e) => log(format!("выход: токен не отозван: {e}")),
+            });
+        }
+        self.login_start();
+    }
+
+    fn end_session(self: &Rc<Self>) {
+        self.player.send(Cmd::Logout);
+        self.reset_lyrics();
         self.library_open(-1);
         self.st.borrow_mut().transfers.reset();
         self.leave_downloads();
@@ -3211,16 +3236,20 @@ impl Ctx {
         app.set_transfer_progress(0.0);
         app.set_transfer_retry(SharedString::new());
         app.set_downloads_status(SharedString::new());
-        self.player.send(Cmd::Logout);
         {
             let mut st = self.st.borrow_mut();
-            if let Some(token) = token {
-                std::thread::spawn(move || match crate::auth::revoke(&token) {
-                    Ok(()) => log("выход: токен отозван"),
-                    Err(e) => log(format!("выход: токен не отозван: {e}")),
-                });
+            if let Some(net) = st.net.take() {
+                net.retain_searches(None, None);
+                net.cancel_lyrics();
             }
-            if let Some(net) = st.net.take() { net.retain_searches(None, None); }
+            st.queue_snapshot = None;
+            st.wave_filters = WaveFilters::default();
+            st.rename_key = None;
+            st.quick = Default::default();
+            st.toast_timer = None;
+            st.grid_tab = 0;
+            st.album_tab = 0;
+            st.pl_tab = 0;
             st.pending_list = None;
             st.liked_artists.clear();
             st.liked_albums.clear();
@@ -3259,9 +3288,56 @@ impl Ctx {
             st.history.clear();
             st.forward.clear();
         }
-        let ui = self.ui();
-        let app = ui.global::<App>();
+        self.images.end_session();
+        self.clear_current_track(&app);
+        app.set_logged_out(true);
         app.set_login(SharedString::new());
+        app.set_plus(false);
+        app.set_account_open(false);
+        app.set_account_sub(-1);
+        app.set_star_prompt(false);
+        app.set_has_track(false);
+        app.set_playing(false);
+        app.set_loading(false);
+        app.set_can_prev(false);
+        app.set_local_track(false);
+        app.set_duration(0.0);
+        app.set_position(0.0);
+        app.set_source_title(SharedString::new());
+        app.set_wave_context(false);
+        app.set_queue_title(SharedString::new());
+        app.set_queue_header(SharedString::new());
+        app.set_queue(ModelRc::default());
+        app.set_toast(SharedString::new());
+        app.set_toast_has_cover(false);
+        app.set_toast_cover(Image::default());
+        app.set_cover_view(Image::default());
+        app.set_menu_items(ModelRc::default());
+        app.set_menu_playlists(ModelRc::default());
+        app.set_submenu_open(-1);
+        app.set_quick_open(false);
+        app.set_quick_text(SharedString::new());
+        app.set_quick_status(SharedString::new());
+        app.set_quick_items(ModelRc::default());
+        app.set_pinned(false);
+        app.set_list_title(SharedString::new());
+        app.set_list_filter(SharedString::new());
+        app.set_list_edit(0);
+        app.set_list_own(false);
+        app.set_list_liked(false);
+        app.set_list_desc(SharedString::new());
+        app.set_list_desc_raw(SharedString::new());
+        app.set_list_meta(SharedString::new());
+        app.set_list_artists(ModelRc::default());
+        app.set_likes_subtitle(SharedString::new());
+        app.set_playlist_tabs(ModelRc::default());
+        app.set_album_tabs(ModelRc::default());
+        app.set_wave_fact_open(false);
+        app.set_wave_fact_backdrop(Image::default());
+        app.set_wave_filters_loading(false);
+        app.set_wave_filters_error(SharedString::new());
+        app.set_wave_filter_groups(ModelRc::default());
+        app.set_wave_rooms_error(SharedString::new());
         app.set_wheel(ModelRc::default());
         app.set_search_text(SharedString::new());
         app.set_searching(false);
@@ -3279,7 +3355,6 @@ impl Ctx {
         app.set_search_suggest_loading(false);
         app.set_fullscreen(false);
         self.navigate(Page::Wave, None, false);
-        self.login_start();
     }
 
     fn menu_entry(&self, id: &str, text: &str, icon: Image, submenu: bool) -> MenuEntry {

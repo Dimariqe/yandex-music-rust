@@ -1366,3 +1366,133 @@ fn stale_lyrics_close_the_connection_then_fall_back_to_plain_text_and_retry() {
     assert_eq!(app.get_lyrics().row_count(), 2);
     worker.join().unwrap();
 }
+
+#[test]
+fn end_session_releases_views_and_rejects_late_results_from_the_previous_player() {
+    let (ctx, ui, net, commands) = test_view(Api::local("127.0.0.1:1".parse().unwrap()));
+    let app = ui.global::<App>();
+    let persona = "Account1";
+    let mut item = view_track(107);
+    item.artists = persona.into();
+    item.artist_list.push(crate::api::Named {
+        id: "76".into(),
+        name: persona.into(),
+    });
+    item.version = persona.into();
+    item.lyrics = true;
+    item.cover = Some("artwork/107/%%".into());
+    net.seed(
+        "lyrics:107",
+        Some(Ok(Data::Lyrics(crate::api::Lyrics {
+            text: vec![persona.into()],
+            writers: persona.into(),
+            source: persona.into(),
+            ..Default::default()
+        }))),
+    );
+    net.seed(
+        "album:42",
+        Some(Ok(tracks_page(ListKind::Album, vec![item.clone()]))),
+    );
+    ctx.player.set_snapshot(|s| {
+        s.track = Some(item.clone());
+        s.source = Source::List {
+            kind: ListKind::Album,
+            id: "42".into(),
+            title: persona.into(),
+        };
+        s.duration = 168.0;
+        s.position = 57.0;
+        s.volume = 0.65;
+        s.login = persona.into();
+        s.uid = "42".into();
+        s.playing = true;
+        s.has_plus = true;
+        s.upcoming = (0..24).map(view_track).collect::<Vec<_>>().into();
+    });
+    ctx.navigate(Page::List, Some("album:42".into()), true);
+    app.set_login(persona.into());
+    app.set_plus(true);
+    app.set_search_text(persona.into());
+    app.set_list_filter(persona.into());
+    app.set_list_title(persona.into());
+    app.set_wave_fact_open(true);
+    app.set_wave_filters_error(persona.into());
+    app.set_pinned(true);
+    app.set_wave_rooms_error(persona.into());
+    app.set_quick_text(persona.into());
+    app.set_toast(persona.into());
+    app.set_account_open(true);
+    ctx.sync_player();
+    app.invoke_open_fullscreen(1);
+    app.invoke_open_fullscreen(2);
+    ctx.open_track_menu(1., 1.);
+    let volume = ctx.st.borrow().cfg.volume;
+    assert_eq!(app.get_lyrics_source(), persona);
+    assert_eq!(app.get_queue().row_count(), 24);
+    assert_eq!(app.get_list_filter(), persona);
+    assert!(app.get_menu_items().row_count() > 0);
+    ctx.end_session();
+    assert!(matches!(commands().as_slice(), [Cmd::Logout]));
+    assert!(app.get_logged_out());
+    let clean = || {
+        assert!(!ctx.current_session(&net));
+        assert!(ctx.st.borrow().queue_snapshot.is_none());
+        assert!(ctx.st.borrow().lyrics_track.is_none());
+        assert_eq!(ctx.st.borrow().cfg.volume, volume);
+        for s in [
+            app.get_title(),
+            app.get_artists(),
+            app.get_artists_longest(),
+            app.get_track_version(),
+            app.get_source_title(),
+            app.get_queue_title(),
+            app.get_list_title(),
+            app.get_list_filter(),
+            app.get_search_text(),
+            app.get_quick_text(),
+            app.get_lyrics_source(),
+            app.get_lyrics_writers(),
+            app.get_toast(),
+            app.get_wave_rooms_error(),
+            app.get_wave_filters_error(),
+        ] {
+            assert!(!s.contains(persona));
+        }
+        assert!(!app.get_playing() && !app.get_has_track() && !app.get_has_lyrics());
+        assert!(
+            !app.get_plus()
+                && !app.get_pinned()
+                && !app.get_account_open()
+                && !app.get_wave_fact_open()
+        );
+        assert_eq!(app.get_artist_list().row_count(), 0);
+        assert_eq!(app.get_queue().row_count(), 0);
+        assert_eq!(app.get_lyrics().row_count(), 0);
+        assert_eq!(app.get_menu_items().row_count(), 0);
+        assert_eq!(app.get_tracks().row_count(), 0);
+        assert_eq!(app.get_cover().size().width, 0);
+    };
+    clean();
+    ctx.sync_player();
+    ctx.images.paint_pending();
+    clean();
+    let next = Net::new(
+        Api::local("127.0.0.1:1".parse().unwrap()),
+        "43".into(),
+        Arc::new(|| {}),
+    );
+    ctx.st.borrow_mut().net = Some(next.clone());
+    ctx.st.borrow_mut().uid = "43".into();
+    app.set_logged_out(false);
+    app.set_login("Account2".into());
+    ctx.sync_player();
+    assert!(ctx.current_session(&next));
+    clean();
+    ctx.player.set_snapshot(|s| *s = Default::default());
+    ctx.sync_player();
+    view_time(310);
+    assert_eq!(app.get_login(), "Account2");
+    clean();
+    assert!(commands().is_empty());
+}

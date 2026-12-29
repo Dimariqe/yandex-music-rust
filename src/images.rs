@@ -390,6 +390,11 @@ impl Images {
         inner.bytes = inner.cache.values().map(|item| item.bytes).sum();
     }
 
+    pub fn end_session(&self) {
+        self.retain(|_| false);
+        self.clear();
+    }
+
     pub fn clear(&self) {
         let mut inner = self.inner.borrow_mut();
         inner.cache.clear();

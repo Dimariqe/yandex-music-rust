@@ -1463,7 +1463,13 @@ impl Engine {
         let mut s = self.sh();
         s.track = None;
         s.source = Source::Wave;
+        s.audio = Default::default();
         s.loading = false;
+        s.playing = false;
+        s.duration = 0.0;
+        s.position = 0.0;
+        s.upcoming = Arc::default();
+        s.mix_transition.clear();
     }
 
     fn set_source(&mut self, src: Source) {
@@ -1804,6 +1810,8 @@ impl Engine {
                 s.status = Status::LoggedOut;
                 s.login.clear();
                 s.uid.clear();
+                s.has_plus = false;
+                s.error = None;
             }
             Cmd::Resume => self.resume(),
             Cmd::PlayPause if self.paused => self.resume(),
@@ -4126,6 +4134,39 @@ mod tests {
         }
         assert!(!e.can_prefetch(&t));
         assert!(e.can_prefetch(&test_song(2)));
+    }
+
+
+    #[test]
+    fn logout_erases_the_identity_and_transport_state_before_the_next_tick() {
+        let mut engine = test_engine();
+        {
+            let mut s = engine.sh();
+            s.uid = "42".into();
+            s.login = "previous".into();
+            s.has_plus = true;
+            s.track = Some(test_song(1));
+            s.upcoming = vec![test_song(2)].into();
+            s.playing = true;
+            s.loading = true;
+            s.duration = 360.0;
+            s.position = 45.0;
+            s.error = Some(("previous".into(), Instant::now()));
+            s.mix_transition = "mix".into();
+        }
+        engine.cmd(Cmd::Logout);
+        for _ in 0..2 {
+            {
+                let s = engine.sh();
+                assert!(s.uid.is_empty() && s.login.is_empty() && !s.has_plus);
+                assert!(s.track.is_none() && s.upcoming.is_empty());
+                assert!(!s.playing && !s.loading);
+                assert_eq!((s.duration, s.position), (0.0, 0.0));
+                assert!(s.error.is_none());
+                assert!(s.mix_transition.is_empty());
+            }
+            engine.sync();
+        }
     }
 
     #[test]
