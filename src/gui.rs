@@ -2846,6 +2846,8 @@ fn install_mpris(ui: &AppWindow, player: &Player) {
                 Event::Play => play_from_controls(false),
                 Event::Pause => p.send(Cmd::Pause),
                 Event::Speed(index) => set_speed(&app, &p, index),
+                Event::Repeat(mode) => p.send(Cmd::Repeat(mode)),
+                Event::Shuffle(on) => p.send(Cmd::Shuffle(on)),
                 Event::Next => p.send(Cmd::Next),
                 Event::Prev => p.send(Cmd::Prev),
                 Event::Seek { id, seconds } => p.send(Cmd::SeekTrack { id, seconds }),

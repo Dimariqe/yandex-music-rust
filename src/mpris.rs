@@ -4,9 +4,9 @@
 
 use crate::api::Track;
 use crate::config::log;
-use crate::player::{MediaClock, Player, Shared};
+use crate::player::{MediaClock, Player, Repeat, Shared};
 use async_io::Timer;
-use mpris_server::{Metadata, PlaybackStatus, Player as Server, Time, TrackId};
+use mpris_server::{LoopStatus, Metadata, PlaybackStatus, Player as Server, Time, TrackId};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,8 @@ pub enum Event {
     Prev,
     Seek { id: String, seconds: f32 },
     Speed(usize),
+    Repeat(Repeat),
+    Shuffle(bool),
     SeekBy(f32),
     Volume(f32),
     Raise,
@@ -83,6 +85,17 @@ async fn run(player: Player, on_event: impl Fn(Event) + 'static) -> mpris_server
         }
     });
     let f = on_event.clone();
+    server.connect_set_loop_status(move |_, mode| {
+        let repeat = match mode {
+            LoopStatus::None => Repeat::Off,
+            LoopStatus::Track => Repeat::One,
+            LoopStatus::Playlist => Repeat::All,
+        };
+        f(Event::Repeat(repeat));
+    });
+    let f = on_event.clone();
+    server.connect_set_shuffle(move |_, on| f(Event::Shuffle(on)));
+    let f = on_event;
     server.connect_set_volume(move |_, v| {
         if v.is_finite() { f(Event::Volume(v.clamp(0.0, 1.0) as f32)); }
     });
@@ -126,6 +139,13 @@ async fn follow(server: &Server, player: &Player) {
         }
         let _ = server.set_can_seek(s.track.is_some() && !s.loading && s.duration > 0.0).await;
         let _ = server.set_rate(f64::from(s.speed)).await;
+        let mode = match s.repeat {
+            Repeat::Off => LoopStatus::None,
+            Repeat::One => LoopStatus::Track,
+            Repeat::All => LoopStatus::Playlist,
+        };
+        let _ = server.set_loop_status(mode).await;
+        let _ = server.set_shuffle(s.shuffle).await;
         let _ = server.set_playback_status(status(&s)).await;
         let _ = server.set_volume(f64::from(s.volume)).await;
         server.set_position(time(s.position));

@@ -1,6 +1,6 @@
 use crate::api::Track;
 use crate::images::{ImageTarget, Images};
-use crate::player::{Cmd, MediaClock, Player, Shared, SPEEDS};
+use crate::player::{Cmd, MediaClock, Player, Repeat, Shared, SPEEDS};
 use block2::RcBlock;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::AnyObject;
@@ -8,12 +8,13 @@ use objc2::{AnyThread, Message};
 use objc2_app_kit::{NSBitmapFormat, NSBitmapImageRep, NSDeviceRGBColorSpace, NSImage};
 use objc2_foundation::{NSArray, NSMutableDictionary, NSNumber, NSSize, NSString};
 use objc2_media_player::{
-    MPChangePlaybackPositionCommandEvent, MPChangePlaybackRateCommandEvent, MPMediaItemArtwork,
+    MPChangePlaybackPositionCommandEvent, MPChangePlaybackRateCommandEvent,
+    MPChangeRepeatModeCommandEvent, MPChangeShuffleModeCommandEvent, MPMediaItemArtwork,
     MPMediaItemPropertyAlbumTitle, MPMediaItemPropertyArtist, MPMediaItemPropertyArtwork,
     MPMediaItemPropertyPlaybackDuration, MPMediaItemPropertyTitle, MPNowPlayingInfoCenter,
     MPNowPlayingInfoPropertyElapsedPlaybackTime, MPNowPlayingInfoPropertyPlaybackRate,
     MPNowPlayingPlaybackState, MPRemoteCommand, MPRemoteCommandCenter, MPRemoteCommandEvent,
-    MPRemoteCommandHandlerStatus,
+    MPRemoteCommandHandlerStatus, MPRepeatType, MPShuffleType,
 };
 use slint::Image;
 use std::cell::Cell;
@@ -109,6 +110,23 @@ fn seek(current: &Current, pos: f64) -> Option<Cmd> {
         .map(|id| Cmd::SeekTrack { id, seconds })
 }
 
+fn repeat_command(value: MPRepeatType) -> Option<Cmd> {
+    Some(Cmd::Repeat(match value {
+        MPRepeatType::Off => Repeat::Off,
+        MPRepeatType::One => Repeat::One,
+        MPRepeatType::All => Repeat::All,
+        _ => return None,
+    }))
+}
+
+fn shuffle_command(value: MPShuffleType) -> Option<Cmd> {
+    match value {
+        MPShuffleType::Off => Some(Cmd::Shuffle(false)),
+        MPShuffleType::Items => Some(Cmd::Shuffle(true)),
+        _ => None,
+    }
+}
+
 fn bind(player: &Player, current: Current) -> Vec<Target> {
     let center = unsafe { MPRemoteCommandCenter::sharedCommandCenter() };
     let send = |command: &MPRemoteCommand, make: fn() -> Cmd| {
@@ -137,6 +155,30 @@ fn bind(player: &Player, current: Current) -> Vec<Target> {
         speed.send(Cmd::Speed(value));
         true
     });
+    let p = player.clone();
+    let repeat = unsafe { center.changeRepeatModeCommand() };
+    let set_repeat = Target::new(&repeat, move |event| {
+        let Some(event) = event.downcast_ref::<MPChangeRepeatModeCommandEvent>() else {
+            return false;
+        };
+        let Some(command) = repeat_command(unsafe { event.repeatType() }) else {
+            return false;
+        };
+        p.send(command);
+        true
+    });
+    let p = player.clone();
+    let shuffle = unsafe { center.changeShuffleModeCommand() };
+    let set_shuffle = Target::new(&shuffle, move |event| {
+        let Some(event) = event.downcast_ref::<MPChangeShuffleModeCommandEvent>() else {
+            return false;
+        };
+        let Some(command) = shuffle_command(unsafe { event.shuffleType() }) else {
+            return false;
+        };
+        p.send(command);
+        true
+    });
     let command = unsafe { center.changePlaybackPositionCommand() };
     let jump = Target::new(&command, move |event| {
         let Some(event) = event.downcast_ref::<MPChangePlaybackPositionCommandEvent>() else {
@@ -157,6 +199,8 @@ fn bind(player: &Player, current: Current) -> Vec<Target> {
             send(&center.nextTrackCommand(), || Cmd::Next),
             send(&center.previousTrackCommand(), || Cmd::Prev),
             set_rate,
+            set_repeat,
+            set_shuffle,
             jump,
         ]
     }
@@ -252,6 +296,7 @@ pub struct Session {
     center: Retained<MPNowPlayingInfoCenter>,
     targets: Vec<Target>,
     current: Current,
+    modes: Option<(Repeat, bool)>,
     card: Card,
 }
 
@@ -262,12 +307,36 @@ impl Session {
             center: unsafe { MPNowPlayingInfoCenter::defaultCenter() },
             targets: bind(player, current.clone()),
             current,
+            modes: None,
             card: Card::default(),
         }
     }
 
     pub fn sync(&mut self, state: &Shared, images: &Images) {
         autoreleasepool(|_| {
+            let modes = (state.repeat, state.shuffle);
+            if self.modes != Some(modes) {
+                let repeat = match state.repeat {
+                    Repeat::Off => MPRepeatType::Off,
+                    Repeat::One => MPRepeatType::One,
+                    Repeat::All => MPRepeatType::All,
+                };
+                let shuffle = if state.shuffle {
+                    MPShuffleType::Items
+                } else {
+                    MPShuffleType::Off
+                };
+                unsafe {
+                    let center = MPRemoteCommandCenter::sharedCommandCenter();
+                    center
+                        .changeRepeatModeCommand()
+                        .setCurrentRepeatType(repeat);
+                    center
+                        .changeShuffleModeCommand()
+                        .setCurrentShuffleType(shuffle);
+                }
+                self.modes = Some(modes);
+            }
             if !self.card.update(state, images, Instant::now()) {
                 return;
             }
@@ -348,6 +417,27 @@ mod tests {
             assert!(art.load().is_none());
         }
         assert!(artwork(&Image::default()).is_none());
+    }
+
+    #[test]
+    fn remote_modes_only_accept_supported_playback_options() {
+        for (value, mode) in [
+            (MPRepeatType::Off, Repeat::Off),
+            (MPRepeatType::One, Repeat::One),
+            (MPRepeatType::All, Repeat::All),
+        ] {
+            assert!(matches!(repeat_command(value), Some(Cmd::Repeat(r)) if r == mode));
+        }
+        assert!(repeat_command(MPRepeatType(63)).is_none());
+        assert!(matches!(
+            shuffle_command(MPShuffleType::Off),
+            Some(Cmd::Shuffle(false))
+        ));
+        assert!(matches!(
+            shuffle_command(MPShuffleType::Items),
+            Some(Cmd::Shuffle(true))
+        ));
+        assert!(shuffle_command(MPShuffleType::Collections).is_none());
     }
 
     #[test]
