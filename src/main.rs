@@ -43,7 +43,7 @@ mod sys;
 #[cfg(test)]
 mod test_server;
 mod tags;
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 mod tray;
 mod update;
 mod yandex_id;
@@ -111,9 +111,8 @@ fn launch() -> Result<(), slint::PlatformError> {
     // По app_id (Wayland) и WM_CLASS (X11) окружение находит .desktop и значок.
     #[cfg(target_os = "linux")]
     slint::set_xdg_app_id(env!("CARGO_PKG_NAME"))?;
-    sys::refresh_autostart();
-    // Без трея на Linux спрятанное окно было бы не вернуть.
-    let start_hidden = cfg!(windows) && std::env::args().any(|a| a == "--tray");
+    sys::refresh_autostart(cfg.start_in_tray);
+    let start_hidden = cfg.tray && std::env::args().any(|a| a == "--tray");
     gui::run(start_hidden, cfg)
 
 }
