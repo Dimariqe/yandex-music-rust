@@ -22,7 +22,10 @@ pub enum Event {
 }
 
 /// Что показать в меню: окно свёрнуто или спрятано, играет ли трек, есть ли соседние.
+#[cfg_attr(target_os = "linux", derive(Clone, PartialEq, Eq))]
 pub struct MenuState {
+    #[cfg(target_os = "linux")]
+    pub lang: slint::SharedString,
     pub minimized: bool,
     pub playing: bool,
     pub can_prev: bool,

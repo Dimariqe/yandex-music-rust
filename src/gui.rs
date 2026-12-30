@@ -2159,6 +2159,8 @@ fn reveal(ui: &AppWindow) {
         log(format!("окно не показалось: {e}"));
         return;
     }
+    #[cfg(target_os = "linux")]
+    crate::tray::window_shown();
     finish_reveal(ui.as_weak(), first, 0);
 }
 
@@ -3153,8 +3155,10 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
         });
     });
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     let start_hidden = start_hidden && crate::tray::ensure_icon();
+    #[cfg(target_os = "linux")]
+    let start_hidden = start_hidden && crate::tray::begin_hidden_start();
     if !start_hidden {
         reveal(&ui);
     }
@@ -3347,7 +3351,7 @@ fn install_tray(ui: &AppWindow, player: &Player, places: &Rc<Places>) -> TrayWin
                         sys::raise(ui.window());
                     } else if cfg!(windows) {
                         ui.window().set_minimized(true);
-                    } else {
+                    } else if crate::tray::ensure_icon() {
                         hide_to_tray(&ui, &places);
                     }
                 }
@@ -3366,15 +3370,27 @@ fn install_tray(ui: &AppWindow, player: &Player, places: &Rc<Places>) -> TrayWin
         },
         {
             let weak = ui.as_weak();
+            #[cfg(windows)]
             let p = player.clone();
             move || {
-                let minimized = weak.upgrade().is_none_or(|ui| !sys::is_shown(ui.window()) || sys::is_minimized(ui.window()));
-                let s = p.state();
+                let ui = weak.upgrade();
+                #[cfg(windows)]
+                let (playing, track) = {
+                    let state = p.state();
+                    (state.playing, state.track.is_some())
+                };
+                #[cfg(target_os = "linux")]
+                let (playing, track, lang) = ui.as_ref().map(|ui| {
+                    let app = ui.global::<App>();
+                    (app.get_playing(), app.get_has_track(), app.get_lang())
+                }).unwrap_or_default();
                 crate::tray::MenuState {
-                    minimized,
-                    playing: s.playing,
-                    can_prev: s.track.is_some(),
-                    can_next: s.track.is_some(),
+                    #[cfg(target_os = "linux")]
+                    lang,
+                    minimized: ui.as_ref().is_none_or(|ui| !sys::is_shown(ui.window()) || sys::is_minimized(ui.window())),
+                    playing,
+                    can_prev: track,
+                    can_next: track,
                 }
             }
         },

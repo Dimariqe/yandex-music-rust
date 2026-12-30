@@ -112,9 +112,20 @@ fn launch() -> Result<(), slint::PlatformError> {
     #[cfg(target_os = "linux")]
     slint::set_xdg_app_id(env!("CARGO_PKG_NAME"))?;
     sys::refresh_autostart(cfg.start_in_tray);
-    let start_hidden = cfg.tray && std::env::args().any(|a| a == "--tray");
+    let start_hidden = tray_start_requested(cfg.tray, std::env::args_os());
     gui::run(start_hidden, cfg)
+}
 
+fn tray_start_requested(enabled: bool, mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    cfg!(any(windows, target_os = "linux")) && enabled && args.any(|arg| arg == "--tray")
+}
+
+#[test]
+fn tray_start_requires_platform_support_icon_and_explicit_flag() {
+    let args = || ["music-rust", "--tray"].into_iter().map(std::ffi::OsString::from);
+    assert_eq!(tray_start_requested(true, args()), cfg!(any(windows, target_os = "linux")));
+    assert!(!tray_start_requested(false, args()));
+    assert!(!tray_start_requested(true, args().take(1)));
 }
 
 #[cfg(windows)]

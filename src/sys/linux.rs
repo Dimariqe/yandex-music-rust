@@ -58,8 +58,9 @@ pub fn is_minimized(w: &slint::Window) -> bool {
 
 /// На Wayland Slint при этом уничтожает окно, `show()` создаёт новое.
 pub fn hide(w: &slint::Window) {
-    if let Err(e) = w.hide() {
-        crate::config::log(format!("окно не спряталось: {e}"));
+    match w.hide() {
+        Ok(()) => crate::tray::window_hidden(),
+        Err(e) => crate::config::log(format!("окно не спряталось: {e}")),
     }
 }
 
